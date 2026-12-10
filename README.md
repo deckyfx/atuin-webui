@@ -82,19 +82,26 @@ volumes:
 The dashboard finds the server's database from **atuin's own `ATUIN_DB_URI`**,
 so the path is configured once, for both services. If the variable isn't
 shared, it reads `db_uri` from `/config/server.toml`, then falls back to
-`/config/atuin.db`. If `ATUIN_DB_URI` and `server.toml` name different
-databases, the dashboard refuses to pick one: which wins depends on the server
-version (`server.toml` before atuin v18.24.2, the environment since). The two
-paths are compared after URI decoding (so `%61tuin.db` matches `atuin.db`, and
-file-mode options such as `?mode=rwc` or `?mode=ro` are ignored; `?mode=memory`
-is not, since it means an in-memory database the dashboard cannot open) but
-without any path normalisation, so `/config/./atuin.db` and `/config/atuin.db` still count as a
-conflict: spell the path the same way in both. `ATUIN_SERVER_DB_PATH` (or the legacy `ATUIN_DB_PATH`) overrides all of
-this, conflict check included, so set it only when you are sure which file the
-server uses. Both
-containers run as uid 1000, so keep the server's data
-directory owned by 1000. A Postgres-backed server is detected and reported, but
-the admin pages read SQLite only.
+`/config/atuin.db`. A Postgres-backed server is detected and reported, but
+the admin pages read SQLite only. Both containers run as uid 1000, so keep the
+server's data directory owned by 1000.
+
+If `ATUIN_DB_URI` and `server.toml` both set a database and they disagree, the
+dashboard refuses to pick one, because which wins depends on the server version
+(`server.toml` before atuin v18.24.2, the environment since). They agree when:
+
+- both are file-backed SQLite URIs whose paths are identical after URI decoding
+  (`%61tuin.db` = `atuin.db`; file-mode options such as `?mode=rwc` are
+  ignored). There is no path normalisation, so `/config/./atuin.db` and
+  `/config/atuin.db` disagree: spell the path the same way in both; or
+- both are in-memory (`sqlite::memory:` or `?mode=memory`), which Doctor then
+  reports, since there is no file to open; or
+- both use the same non-SQLite backend (e.g. both Postgres, whatever the host),
+  which Doctor reports too, since the admin pages read SQLite only.
+
+`ATUIN_SERVER_DB_PATH` (or the legacy `ATUIN_DB_PATH`) overrides all of this,
+conflict check included, so set it only when you are sure which file the server
+uses.
 
 [`docker-compose.yml`](docker-compose.yml) is the full, commented version.
 
