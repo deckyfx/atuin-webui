@@ -14,6 +14,8 @@ import { installAtuin } from "../services/atuin-binary";
 import { envConfig } from "../env-config";
 import { isAuthorised } from "../services/auth";
 import { APP_VERSION } from "../version";
+import { InsightsStore } from "../stores/insights-store";
+import { insightsGuard, insightsQuerySchema, topCommandsQuerySchema } from "./insights-params";
 
 /** Body schema for a batch-selection rule. Mirrors {@link SearchRule}. */
 /**
@@ -714,4 +716,32 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
     },
     // t.Numeric rejects "12abc" and "" outright; parseInt accepted both.
     { params: t.Object({ id: t.Numeric() }) }
+  )
+
+  // ─── Insights (analytics) ───────────────────────────────────────────────
+  // Read-only analytics over the client history, bucketed in the browser's
+  // IANA zone (lib/zone-clock.ts explains why a zone and not an offset) and
+  // optionally scoped to human- or agent-authored commands.
+  .get("/insights/authors", () => InsightsStore.authorSplit())
+  .get(
+    "/insights/patterns",
+    ({ query, set }) =>
+      insightsGuard(query, set, (tz, author) => InsightsStore.timePatterns(tz, author)),
+    { query: insightsQuerySchema }
+  )
+  .get(
+    "/insights/failures",
+    ({ query, set }) =>
+      insightsGuard(query, set, (tz, author) => InsightsStore.failures(tz, author)),
+    { query: insightsQuerySchema }
+  )
+  .get(
+    "/insights/top-commands",
+    ({ query, set }) =>
+      // No zone in this one; the guard's UTC default is never read.
+      insightsGuard({ author: query.author }, set, (_tz, author) =>
+        InsightsStore.topCommands(author, query.limit ?? 20)
+      ),
+    { query: topCommandsQuerySchema }
   );
+  // ─── /Insights (analytics) ──────────────────────────────────────────────

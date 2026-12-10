@@ -10,6 +10,7 @@ import {
   Keyboard,
   ChartPie,
   Stethoscope,
+  Lightbulb,
 } from "lucide-react";
 import { toHash, useRouteStore } from "../stores/route-store";
 import { useStatusStore } from "../stores/status-store";
@@ -40,6 +41,7 @@ export const NAV_GROUPS: NavGroupDef[] = [
     items: [
       { id: "overview", label: "Overview", icon: LayoutDashboard },
       { id: "analysis", label: "Analysis", icon: ChartPie },
+      { id: "insights", label: "Insights", icon: Lightbulb },
       { id: "history", label: "History", icon: Terminal, rest: ["list"] },
       { id: "prune", label: "Batch Prune", icon: Scissors },
       { id: "audit", label: "Audit Log", icon: ScrollText },

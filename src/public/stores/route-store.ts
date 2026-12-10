@@ -5,6 +5,7 @@ import { flushSync } from "react-dom";
 const SECTIONS = [
   "overview",
   "analysis",
+  "insights",
   "history",
   "prune",
   "audit",

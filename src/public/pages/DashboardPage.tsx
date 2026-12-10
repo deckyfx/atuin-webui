@@ -5,8 +5,10 @@ import { Card, Skeleton } from "../components/Card";
 import { ActivityChart } from "../components/ActivityChart";
 import { BarList } from "../components/BarList";
 import { seriesColor } from "../components/viz";
-import { getJson, errorMessage, isArray, hasNumber } from "../lib/http";
+import { getJson, errorMessage, isArray, hasNumber, isAbort } from "../lib/http";
 import { NOISE_VERBS } from "../lib/noise";
+import { KpiRow } from "../components/KpiRow";
+import { insightsQuery, type TimePatterns, type TopCommandsResult } from "../lib/insights";
 
 interface ClientOverview {
   profile: string;
@@ -67,6 +69,33 @@ export function DashboardPage() {
       .finally(() => setLoaded(true));
   }, []);
 
+  // Loaded apart from the overview above: these are extras, and a failure in
+  // either (an unknown zone, a slow config read) should cost its own tile or
+  // card, not blank the whole page through the shared Promise.all.
+  const [patterns, setPatterns] = useState<TimePatterns | null>(null);
+  const [top, setTop] = useState<TopCommandsResult | null>(null);
+  const [topError, setTopError] = useState<string | null>(null);
+  useEffect(() => {
+    const ctrl = new AbortController();
+    getJson<TimePatterns>(`/api/insights/patterns?${insightsQuery("all")}`, {
+      signal: ctrl.signal,
+      expect: (v) => typeof (v as Partial<TimePatterns> | null)?.kpis === "object",
+    })
+      .then(setPatterns)
+      .catch(() => {
+        // The tiles stay at "—"; the Insights page reports the error in full.
+      });
+    getJson<TopCommandsResult>("/api/insights/top-commands?limit=10", {
+      signal: ctrl.signal,
+      expect: (v) => Array.isArray((v as Partial<TopCommandsResult> | null)?.top),
+    })
+      .then(setTop)
+      .catch((e) => {
+        if (!isAbort(e)) setTopError(errorMessage(e, "Could not load the most-run commands"));
+      });
+    return () => ctrl.abort();
+  }, []);
+
   const noiseCount = verbs
     .filter((v) => NOISE.has(v.verb))
     .reduce((sum, v) => sum + v.count, 0);
@@ -125,6 +154,8 @@ export function DashboardPage() {
         />
       </div>
 
+      <KpiRow kpis={patterns?.kpis ?? null} />
+
       <Card title="Daily activity" sub="Commands recorded per day, last 30 days">
         {!loaded ? (
           <Skeleton height={160} />
@@ -134,11 +165,22 @@ export function DashboardPage() {
       </Card>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <Card title="Most-run commands" sub="By first word — the batch-prune targets">
-          {!loaded ? (
+        <Card
+          title="Most-run commands"
+          // Counted as `atuin stats` counts them, so the two agree: prefixes
+          // like sudo dropped, `git commit` kept whole, ignored commands out.
+          sub={
+            top?.settings.source === "config"
+              ? "Normalised like `atuin stats`, using your [stats] config"
+              : "Normalised like `atuin stats`, with its default [stats] settings"
+          }
+        >
+          {topError ? (
+            <p className="text-sm text-danger">{topError}</p>
+          ) : !top ? (
             <Skeleton height={200} />
           ) : (
-            <BarList items={verbs.slice(0, 10).map((v) => ({ label: v.verb, value: v.count }))} />
+            <BarList items={top.top.map((c) => ({ label: c.command, value: c.count }))} />
           )}
         </Card>
 

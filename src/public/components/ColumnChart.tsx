@@ -1,0 +1,141 @@
+import React, { useState } from "react";
+import { ACCENT, GRID } from "./viz";
+
+/** One column. */
+export interface Column {
+  /** Stable React key. */
+  key: string;
+  value: number;
+  /** Axis text; omit to leave the slot unlabelled. */
+  tick?: string;
+  /** Full accessible name, e.g. "09:00–10:00: 1,204 commands". */
+  description: string;
+}
+
+interface Props {
+  columns: Column[];
+  /** Accessible name for the whole chart. */
+  label: string;
+  height?: number;
+  /** Shown instead of the plot when every value is zero. */
+  emptyText?: string;
+}
+
+/**
+ * Magnitude over ordered buckets (hours of the day, recent dates).
+ *
+ * The same anatomy as ActivityChart — one series in the accent hue, no legend,
+ * two labelled gridlines, focusable columns with an exact value on hover or
+ * focus — but with caller-supplied ticks and accessible names, since the
+ * buckets here are not always days.
+ */
+export function ColumnChart({ columns, label, height = 160, emptyText = "Nothing recorded." }: Props) {
+  const [hover, setHover] = useState<number | null>(null);
+
+  if (columns.every((c) => c.value === 0)) {
+    return (
+      <div style={{ height }} className="flex items-center justify-center text-ink-subtle text-sm">
+        {emptyText}
+      </div>
+    );
+  }
+
+  const max = Math.max(...columns.map((c) => c.value), 1);
+  const GAP = 0.5;
+  const slot = 100 / columns.length;
+  const barW = Math.max(slot - GAP, 0.5);
+  const PLOT = 0.86;
+  const ticks = [
+    { id: "top", value: max, top: (1 - PLOT) * height },
+    { id: "mid", value: Math.round(max / 2), top: (1 - PLOT / 2) * height },
+  ];
+  const active = hover === null ? null : columns[hover];
+
+  return (
+    <div className="relative pl-10">
+      {ticks.map((t) => (
+        <span
+          key={t.id}
+          className="absolute left-0 -translate-y-1/2 text-[10px] tabular-nums text-ink-subtle"
+          style={{ top: t.top }}
+        >
+          {t.value.toLocaleString()}
+        </span>
+      ))}
+      <svg
+        width="100%"
+        height={height}
+        viewBox={`0 0 100 ${height}`}
+        preserveAspectRatio="none"
+        className="block overflow-visible"
+        role="group"
+        aria-label={label}
+      >
+        {[0.5, 1].map((f) => (
+          <line
+            key={f}
+            x1={0}
+            x2={100}
+            y1={height - f * height * PLOT}
+            y2={height - f * height * PLOT}
+            style={{ stroke: GRID }}
+            strokeWidth={1}
+            vectorEffect="non-scaling-stroke"
+          />
+        ))}
+        {columns.map((c, i) => {
+          const h = Math.max((c.value / max) * height * PLOT, c.value > 0 ? 2 : 0);
+          const x = i * slot;
+          return (
+            <g key={c.key}>
+              {/* Hit target spans the full slot, larger than the mark, and is
+                  the focus stop that carries the exact value. */}
+              <rect
+                x={x}
+                y={0}
+                width={slot}
+                height={height}
+                fill="transparent"
+                tabIndex={0}
+                role="img"
+                aria-label={c.description}
+                onMouseEnter={() => setHover(i)}
+                onMouseLeave={() => setHover(null)}
+                onFocus={() => setHover(i)}
+                onBlur={() => setHover(null)}
+              />
+              <rect
+                x={x}
+                y={height - h}
+                width={barW}
+                height={h}
+                rx={1.5}
+                style={{ fill: ACCENT }}
+                opacity={hover === null || hover === i ? 1 : 0.45}
+                pointerEvents="none"
+              />
+            </g>
+          );
+        })}
+      </svg>
+
+      {/* Ticks sit in equal-width cells aligned with the slots above, so a
+          label is always under its own column whatever the width. */}
+      <div className="flex mt-2 text-[11px] tabular-nums text-ink-subtle" aria-hidden="true">
+        {columns.map((c) => (
+          <span key={c.key} className="flex-1 min-w-0 overflow-visible whitespace-nowrap">
+            {c.tick ?? ""}
+          </span>
+        ))}
+      </div>
+
+      {active && (
+        <div className="absolute -top-1 left-0 right-0 flex justify-center pointer-events-none">
+          <div className="rounded-md bg-hover border border-line-strong px-2.5 py-1 text-xs tabular-nums text-ink shadow-lg">
+            {active.description}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
