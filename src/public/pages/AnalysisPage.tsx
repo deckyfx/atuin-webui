@@ -28,6 +28,25 @@ interface Analysis {
   categories: Category[];
 }
 
+/**
+ * True when a purge round made no progress and the loop must stop: every
+ * command refused, or the server handed back the batch it just processed.
+ *
+ * "Already gone" counts as progress, since those commands have left history;
+ * the producers read live rows only, so they do not come back. The repeat
+ * check is the backstop if one ever did: without it a batch reported as gone
+ * but still listed would loop forever, and the near-duplicate purge has no
+ * Stop button.
+ */
+export function purgeStalled(
+  body: { deleted?: number; alreadyGone?: number },
+  batch: readonly string[],
+  previous: readonly string[] | null
+): boolean {
+  if (!body.deleted && !body.alreadyGone) return true;
+  return previous !== null && previous.length === batch.length && previous.every((c, i) => c === batch[i]);
+}
+
 /** How long an exact-delete category takes, roughly, at ~2 CLI calls each. */
 function estimateMinutes(distinct: number): number {
   return Math.max(1, Math.round((distinct * 2 * 0.35) / 60));
@@ -92,6 +111,8 @@ export function AnalysisPage() {
     setProgress(null);
     try {
       let removed = 0;
+      // Set when the loop ends early; the toast there says how, so no success follows.
+      let halted = false;
 
       if (c.mechanism === "dedup") {
         const pre = await getJson<{ removable: number; fingerprint: string }>(
@@ -120,9 +141,11 @@ export function AnalysisPage() {
         // Smaller batches than the cap: progress is only visible between
         // requests, and a 200-command batch left the UI silent for minutes.
         cancelRef.current = false;
+        let previous: string[] | null = null;
         for (;;) {
           if (cancelRef.current) {
             push("info", `Stopped after ${removed.toLocaleString()}.`);
+            halted = true;
             break;
           }
           const batch = await getJson<{ commands: string[]; distinct: number }>(
@@ -132,21 +155,23 @@ export function AnalysisPage() {
           setProgress(
             `${removed.toLocaleString()} removed · ${batch.distinct.toLocaleString()} distinct left`
           );
-          const body = await postJson<{ deleted: number; refused?: unknown[] }>(
+          const body = await postJson<{ deleted: number; alreadyGone?: number; refused?: unknown[] }>(
             "/api/history/delete-batch",
             { commands: batch.commands }
           );
           removed += body.deleted ?? 0;
           // Every command in the batch refused means the remainder cannot be
           // removed either — stop rather than re-fetch the same head forever.
-          if (!body.deleted) {
+          if (purgeStalled(body, batch.commands, previous)) {
             push("error", `Stopped: ${batch.commands.length} commands could not be removed.`);
+            halted = true;
             break;
           }
+          previous = batch.commands;
         }
       }
 
-      push("success", `Removed ${removed.toLocaleString()} from ${c.label}.`);
+      if (!halted) push("success", `Removed ${removed.toLocaleString()} from ${c.label}.`);
       setConfirming(null);
       load();
     } catch (err) {
@@ -180,18 +205,33 @@ export function AnalysisPage() {
     setFuzzyBusy(true);
     try {
       let removed = 0;
+      let stalled = 0;
+      let previous: string[] | null = null;
       for (;;) {
         const batch = await getJson<{ commands: string[] }>(
           `/api/history/near-duplicates/commands?threshold=${threshold}`
         );
         if (batch.commands.length === 0) break;
-        const body = await postJson<{ deleted: number }>("/api/history/delete-batch", {
+        const body = await postJson<{ deleted: number; alreadyGone?: number }>("/api/history/delete-batch", {
           commands: batch.commands,
         });
-        if (!body.deleted) break;
         removed += body.deleted;
+        if (purgeStalled(body, batch.commands, previous)) {
+          stalled = batch.commands.length;
+          break;
+        }
+        previous = batch.commands;
       }
-      push("success", `Removed ${removed.toLocaleString()} near-duplicates.`);
+      // A stalled purge is reported as one, as the category purge does:
+      // "Removed 0 near-duplicates." read as a success.
+      if (stalled > 0) {
+        push(
+          "error",
+          `Stopped after ${removed.toLocaleString()}: ${stalled} near-duplicates could not be removed.`
+        );
+      } else {
+        push("success", `Removed ${removed.toLocaleString()} near-duplicates.`);
+      }
       setFuzzy(null);
       setFuzzyConfirm(false);
       load();

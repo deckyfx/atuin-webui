@@ -5,6 +5,13 @@
  * `split_common_prefix`, `split_at_pipe`, `strip_leading_env_vars`, `is_ignored`,
  * `compute`) and the `[stats]` defaults in `crates/atuin-client/src/settings.rs`.
  *
+ * Ported from atuin v18.25.0, unchanged through v18.27.0. Clients before
+ * 18.25 count differently in two places: `make |& tee log` counts `&` rather
+ * than `tee`, and of two equally long `common_subcommands` the first listed
+ * wins rather than the last. That includes 18.23.0, the dashboard's default
+ * ATUIN_VERSION — but that binary only runs the dashboard's own CLI work, not
+ * these counts, so it is not what a user's `atuin stats` is compared with.
+ *
  * The point of porting rather than approximating is that the dashboard's "most
  * run" list and the user's own `atuin stats` output should agree. Two quirks
  * are therefore kept on purpose, because upstream's tests pin them:
@@ -96,7 +103,10 @@ function isStringList(value: TomlValue | undefined): value is string[] {
 export function resolveStatsSettings(doc: TomlTable | null): ResolvedStatsSettings {
   const stats = doc ? doc["stats"] : undefined;
   if (!isTable(stats)) {
-    return { settings: DEFAULT_STATS_SETTINGS, source: "defaults", invalidKeys: [] };
+    // `stats = "custom"` parses, but is not the section it looks like: name
+    // it, or the page reads exactly as it does for a config with no [stats].
+    const invalidKeys = stats === undefined ? [] : ["stats"];
+    return { settings: DEFAULT_STATS_SETTINGS, source: "defaults", invalidKeys };
   }
 
   const invalidKeys: string[] = [];
@@ -150,24 +160,40 @@ export function parseStatsSettings(text: string | null): ResolvedStatsSettings {
  * `trim()`. Everything else — the ASCII token scans — stays ASCII, as
  * upstream's does.
  */
-const RUST_TRIM = /^\p{White_Space}+|\p{White_Space}+$/gu;
-const RUST_TRIM_START = /^\p{White_Space}+/u;
+const WHITE_SPACE = /^\p{White_Space}$/u;
 
 /** True when JS `trim()` and Rust's `trim()` could differ on `s`. */
 function trimMayDiffer(s: string): boolean {
   return s.includes("\u0085") || s.includes("\uFEFF");
 }
 
+/**
+ * Index of the first non-whitespace unit, or `s.length`. Every White_Space
+ * character is in the BMP, so one code unit at a time is exact: a surrogate
+ * half is never whitespace.
+ */
+function leadingWhiteSpace(s: string): number {
+  let i = 0;
+  while (i < s.length && WHITE_SPACE.test(s[i]!)) i++;
+  return i;
+}
+
 /** Rust's `str::trim`. */
 export function rustTrim(s: string): string {
   // Nearly every command has neither character, and `trim()` is far cheaper
-  // than a Unicode-property regex over every distinct command.
-  return trimMayDiffer(s) ? s.replace(RUST_TRIM, "") : s.trim();
+  // than a Unicode-property test over every distinct command.
+  if (!trimMayDiffer(s)) return s.trim();
+  // Scanned inward from each end rather than with `\p{White_Space}+$`: that
+  // pattern retries from every space of an inner run, quadratic in its length.
+  const start = leadingWhiteSpace(s);
+  let end = s.length;
+  while (end > start && WHITE_SPACE.test(s[end - 1]!)) end--;
+  return s.slice(start, end);
 }
 
 /** Rust's `str::trim_start`. */
 function rustTrimStart(s: string): string {
-  return trimMayDiffer(s) ? s.replace(RUST_TRIM_START, "") : s.trimStart();
+  return trimMayDiffer(s) ? s.slice(leadingWhiteSpace(s)) : s.trimStart();
 }
 
 /** Rust's `char::is_ascii_whitespace`: space, \t, \n, \x0C, \r — not \x0B. */

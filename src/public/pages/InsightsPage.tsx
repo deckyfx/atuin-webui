@@ -110,13 +110,18 @@ export function InsightsPage() {
     setFailuresError(null);
     // Independent rather than Promise.all, which discarded one response when
     // the other failed and left every card on its skeleton.
+    //
+    // Staleness is read off the signal, not the error: an abort that lands
+    // while an error response's body is being read surfaces as an HttpError
+    // (toError in lib/http swallows it), so isAbort missed it and the old
+    // filter's error appeared after this effect had cleared it.
     getJson<TimePatterns>(`/api/insights/patterns?${q}`, {
       signal: ctrl.signal,
       expect: (v) => Array.isArray((v as Partial<TimePatterns> | null)?.hourly),
     })
       .then(setPatterns)
       .catch((e) => {
-        if (!isAbort(e)) setPatternsError(errorMessage(e, "Failed to load usage patterns"));
+        if (!ctrl.signal.aborted) setPatternsError(errorMessage(e, "Failed to load usage patterns"));
       });
     getJson<FailureStats>(`/api/insights/failures?${q}`, {
       signal: ctrl.signal,
@@ -124,7 +129,7 @@ export function InsightsPage() {
     })
       .then(setFailures)
       .catch((e) => {
-        if (!isAbort(e)) setFailuresError(errorMessage(e, "Failed to load failure stats"));
+        if (!ctrl.signal.aborted) setFailuresError(errorMessage(e, "Failed to load failure stats"));
       });
     return () => ctrl.abort();
   }, [author]);

@@ -30,7 +30,7 @@ export interface HistoryFilters {
   from?: number;
   /** Exclusive upper bound, epoch milliseconds. */
   to?: number;
-  /** Ignored when the database predates `author_kind`. */
+  /** Ignored when the database has neither `author_kind` nor `author`. */
   author?: AuthorFilter;
 }
 
@@ -94,10 +94,22 @@ export function historyCapabilities(db: HistoryDb): HistoryCapabilities {
   return { authorKind: columns.includes("author_kind"), author: columns.includes("author") };
 }
 
-/** Milliseconds to atuin's nanoseconds, as an exact integer. A double loses
- *  precision past 2^53, and 1.7e18 is well beyond it. */
-function msToNs(ms: number): bigint {
-  return BigInt(Math.trunc(ms)) * 1_000_000n;
+/** The largest value SQLite's INTEGER holds. */
+const INT64_MAX = 2n ** 63n - 1n;
+
+/**
+ * Milliseconds to atuin's nanoseconds, as an exact integer, or null past
+ * SQLite's int64. A double loses precision past 2^53, and 1.7e18 is well
+ * beyond it.
+ *
+ * Null rather than clamped: SQLite wraps a larger bound to a negative number,
+ * so a lower bound in 2300 matched today's history, and clamping instead
+ * makes a row stamped exactly int64-max match a bound beyond it. The caller
+ * knows which way the comparison goes, so it decides.
+ */
+function msToNs(ms: number): bigint | null {
+  const ns = BigInt(Math.trunc(ms)) * 1_000_000n;
+  return ns > INT64_MAX ? null : ns;
 }
 
 /**
@@ -127,24 +139,27 @@ export function historyWhere(filters: HistoryFilters, caps: HistoryCapabilities)
     );
   }
   if (filters.from !== undefined) {
-    conds.push(sql`${clientHistory.timestamp} >= ${msToNs(filters.from)}`);
+    // Past every storable timestamp: nothing can be at or after it.
+    const from = msToNs(filters.from);
+    conds.push(from === null ? sql`0` : sql`${clientHistory.timestamp} >= ${from}`);
   }
   if (filters.to !== undefined) {
-    conds.push(sql`${clientHistory.timestamp} < ${msToNs(filters.to)}`);
+    // Past every storable timestamp: every row is before it, so no bound.
+    const to = msToNs(filters.to);
+    if (to !== null) conds.push(sql`${clientHistory.timestamp} < ${to}`);
   }
-  // Dropped rather than failing when the column is absent: the UI does not
+  // Dropped rather than failing when neither column exists: the UI does not
   // offer the filter then, and an old link carrying it should still load.
-  if (filters.author && caps.authorKind) {
-    if (caps.author) {
-      // Insights' classification, not `author_kind = n`: rows with no kind
-      // (older clients) or a kind newer than this code fall back to the
-      // author name there, and an equality test here dropped them from both
-      // filters while Insights counted them.
-      const agent = agentPredicate("kind");
-      conds.push(sql.raw(filters.author === "agent" ? agent : `not ${agent}`));
-    } else {
-      conds.push(sql`author_kind = ${AUTHOR_KIND[filters.author]}`);
-    }
+  if (filters.author && caps.author) {
+    // Insights' classification, not `author_kind = n`: rows with no kind
+    // (older clients) or a kind newer than this code fall back to the author
+    // name there, and an equality test here dropped them from both filters
+    // while Insights counted them. With `author` alone, as the 2026-02-24
+    // schema has, the name is all there is to go on, as in Insights.
+    const agent = agentPredicate(caps.authorKind ? "kind" : "name");
+    conds.push(sql.raw(filters.author === "agent" ? agent : `not ${agent}`));
+  } else if (filters.author && caps.authorKind) {
+    conds.push(sql`author_kind = ${AUTHOR_KIND[filters.author]}`);
   }
   return and(...conds);
 }

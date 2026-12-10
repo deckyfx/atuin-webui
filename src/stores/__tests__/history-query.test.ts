@@ -61,6 +61,14 @@ for (const modern of [true, false]) {
       expect(await ids({ to: T0 + 1000 })).toEqual(["a1"]);
     });
 
+    test("a bound past SQLite's int64 nanoseconds is not wrapped negative", async () => {
+      // Year 2300: in nanoseconds past 2^63, which SQLite received as a
+      // negative number, so "from 2300" listed today's history.
+      const y2300 = Date.UTC(2300, 0, 1);
+      expect(await ids({ from: y2300 })).toEqual([]);
+      expect(await ids({ to: y2300 })).toHaveLength(7);
+    });
+
     test("sorts by duration, longest first", async () => {
       expect((await ids({ sort: "duration" }))[0]).toBe("a2");
     });
@@ -88,6 +96,25 @@ for (const modern of [true, false]) {
         // falls back to the name too, and "jane" is human.
         expect(await q("agent")).toEqual(["k2", "k0"]);
         expect(await q("human")).toEqual(["k9"]);
+      });
+    }
+
+    if (modern) {
+      test("author filter uses the name alone where only `author` exists", async () => {
+        const db2 = historyFixture(
+          [
+            { id: "n0", at: T0, command: "ls", author: "codex", hostname: "box:me" },
+            { id: "n1", at: T0 + 1, command: "ls", author: "jane", hostname: "box:jane" },
+          ],
+          true
+        );
+        // The 2026-02-24 schema: `author` without `author_kind`.
+        db2.run(sql`alter table history drop column author_kind`);
+        expect(historyCapabilities(db2)).toEqual({ authorKind: false, author: true });
+        const q = async (author: "agent" | "human") =>
+          (await searchHistory(db2, { author })).rows.map((r) => r.id);
+        expect(await q("agent")).toEqual(["n0"]);
+        expect(await q("human")).toEqual(["n1"]);
       });
     }
 

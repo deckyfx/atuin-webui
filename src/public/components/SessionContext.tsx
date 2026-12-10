@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import { X, ListFilter } from "lucide-react";
-import { getJson, errorMessage, isAbort, isArray } from "../lib/http";
+import { getJson, errorMessage, isArray } from "../lib/http";
 
 /** One entry as the context endpoint returns it. */
 export interface ContextRow {
@@ -51,6 +51,7 @@ const isContext = (v: unknown): boolean => {
 export function SessionContext({ entryId, onClose, onFilterSession, span = 10 }: Props) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const anchorRef = useRef<HTMLLIElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
   const titleId = useId();
   const [data, setData] = useState<ContextData | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -67,7 +68,16 @@ export function SessionContext({ entryId, onClose, onFilterSession, span = 10 }:
     setError(null);
     // showModal, never show() or `open`: only the modal form makes the page
     // inert and puts the dialog in the top layer.
-    if (!dialog.open) dialog.showModal();
+    if (!dialog.open) {
+      dialog.showModal();
+      // The dialog's own initial focus would land on its first button, and
+      // on a reopen that is the previous entry's "Filter to this session",
+      // still rendered because setData(null) has not committed yet. Its
+      // removal then drops focus to <body>. React's autoFocus cannot help: it
+      // focuses on mount, when the dialog was still closed. So place it here,
+      // on the one button that is always rendered and always safe.
+      closeRef.current?.focus();
+    }
 
     // Aborted when the entry changes: a slow response for the previous entry
     // would otherwise replace the context of the one now open.
@@ -78,7 +88,10 @@ export function SessionContext({ entryId, onClose, onFilterSession, span = 10 }:
     )
       .then(setData)
       .catch((err) => {
-        if (!isAbort(err)) setError(errorMessage(err, "Could not load the session."));
+        // The signal, not isAbort: an abort during an error body's read
+        // arrives as an HttpError, and would show the previous entry's
+        // failure beside the context of the one now open.
+        if (!controller.signal.aborted) setError(errorMessage(err, "Could not load the session."));
       });
     return () => controller.abort();
   }, [entryId, span]);
@@ -126,10 +139,10 @@ export function SessionContext({ entryId, onClose, onFilterSession, span = 10 }:
             </button>
           )}
           <form method="dialog">
-            {/* autoFocus: the dialog has no field to start in, and its one
-                safe action is closing it. */}
+            {/* Focused on open (see the effect): the dialog has no field to
+                start in, and its one safe action is closing it. */}
             <button
-              autoFocus
+              ref={closeRef}
               aria-label="Close"
               className="rounded-md p-1.5 text-ink-subtle hover:bg-hover hover:text-ink"
             >
@@ -157,9 +170,17 @@ export function SessionContext({ entryId, onClose, onFilterSession, span = 10 }:
                     ref={isAnchor ? anchorRef : undefined}
                     // Marked by shape and text as well as colour, so the
                     // selected entry is findable without colour vision.
+                    // Hover, not brand-soft, under the row: on dark brand-soft
+                    // the subtle ink fell to 3.79:1 and the failure red to
+                    // 3.51:1. On hover every ink here clears 4.5:1 in both
+                    // themes (worst: subtle, 4.94 light). The brand bar is the
+                    // sidebar's current-page mark, and unlike the old
+                    // brand/40 ring (1.8:1 on light) it clears 3:1 on its own.
                     aria-current={isAnchor ? "true" : undefined}
-                    className={`grid grid-cols-[auto_1fr_auto] items-baseline gap-3 rounded-lg px-3 py-1.5 ${
-                      isAnchor ? "bg-brand-soft ring-1 ring-brand/40" : ""
+                    className={`relative grid grid-cols-[auto_1fr_auto] items-baseline gap-3 rounded-lg px-3 py-1.5 ${
+                      isAnchor
+                        ? "bg-hover before:absolute before:inset-y-1.5 before:start-0 before:w-0.5 before:rounded-full before:bg-brand"
+                        : ""
                     }`}
                   >
                     <time

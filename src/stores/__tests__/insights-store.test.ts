@@ -261,6 +261,30 @@ describe("InsightsStore edge rows", () => {
     expect(f.byCommand.map((c) => c.label)).toContain("git\tpush");
   });
 
+  test("failing programs end at an unquoted control operator", () => {
+    const db = fixture("legacy", [
+      { at: "2026-07-19T10:00:00Z", exit: 1, command: "false;false" },
+      { at: "2026-07-19T10:01:00Z", exit: 1, command: "false; false" },
+      { at: "2026-07-19T10:02:00Z", exit: 1, command: "false&&true" },
+      { at: "2026-07-19T10:03:00Z", exit: 1, command: "false|cat" },
+      { at: "2026-07-19T10:04:00Z", exit: 1, command: "false>out" },
+      // Quoted, escaped or substituted, an operator is part of the word.
+      { at: "2026-07-19T10:05:00Z", exit: 1, command: "'a;b' x" },
+      { at: "2026-07-19T10:06:00Z", exit: 1, command: "a\\;b x" },
+      { at: "2026-07-19T10:07:00Z", exit: 1, command: "$(a;b)c x" },
+      // A leading operator is kept, so no program is labelled "".
+      { at: "2026-07-19T10:08:00Z", exit: 1, command: "(cd src; make)" },
+    ]);
+    const f = InsightsStore.failures("UTC", "all", db, NOW);
+    expect(f.byFirstWord).toEqual([
+      { label: "false", failed: 5, known: 5 },
+      { label: "$(a;b)c", failed: 1, known: 1 },
+      { label: "'a;b'", failed: 1, known: 1 },
+      { label: "(cd", failed: 1, known: 1 },
+      { label: "a\\;b", failed: 1, known: 1 },
+    ]);
+  });
+
   test("failing programs keep a quoted or escaped first word whole", () => {
     const db = fixture("legacy", [
       { at: "2026-07-19T10:00:00Z", exit: 1, command: '"/opt/My Tools/check" --quick' },

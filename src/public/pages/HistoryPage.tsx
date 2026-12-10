@@ -33,7 +33,8 @@ interface HistoryPageData {
   total: number;
   limit: number;
   offset: number;
-  capabilities?: { authorKind: boolean };
+  /** Which optional atuin columns this history.db has (history-query.ts). */
+  capabilities?: { authorKind: boolean; author: boolean };
 }
 
 type SortKey = "time" | "duration";
@@ -97,6 +98,35 @@ function Highlighted({ text, query }: { text: string; query: string }) {
 
 const fieldClass =
   "bg-raised border border-line rounded-lg px-3 py-2 text-sm text-ink placeholder-ink-subtle focus:outline-none focus:border-brand/60";
+
+/**
+ * Options for the host selector: the machines /api/history/hosts lists, plus
+ * the selected host when that list lacks it.
+ *
+ * "Filter to this session" selects the session's exact atuin hostname
+ * (`box:me`), while the list names machines (`box`). A controlled <select>
+ * with no option for its value displays the first one, "All hosts", while the
+ * filter it hides still narrows every request; with "Clear filters" leaving
+ * the host alone, nothing on screen explained the missing rows.
+ */
+export function hostOptions(
+  hosts: ReadonlyArray<{ hostname: string; count: number }>,
+  selected: string
+): Array<{ value: string; label: string }> {
+  const options = hosts.map((h) => ({ value: h.hostname, label: `${h.hostname} (${h.count})` }));
+  if (selected && !hosts.some((h) => h.hostname === selected)) {
+    options.unshift({ value: selected, label: selected });
+  }
+  return options;
+}
+
+/**
+ * Most commands one batch delete may name: the API's `maxItems`
+ * (MAX_COMMAND_BATCH in services/exact-delete.ts, where the cost behind the
+ * number is measured). The selection carries across pages, so it can pass
+ * this; the toolbar then says so and holds the delete rather than trimming.
+ */
+export const MAX_BATCH = 100;
 
 export function HistoryPage() {
   const [data, setData] = useState<HistoryPageData | null>(null);
@@ -181,7 +211,10 @@ export function HistoryPage() {
           setActiveRow(0);
         })
         .catch((err) => {
-          if (isAbort(err)) return;
+          // The signal as well as the error: an abort during an error body's
+          // read arrives as an HttpError, and would toast and clear the
+          // selection for filters that are no longer applied.
+          if (isAbort(err) || controller.signal.aborted) return;
           setLoadError(errorMessage(err, "Failed to load history"));
           // Cleared, not retained: keeping the previous page's rows under the
           // new filters would show a selection that does not match what the
@@ -406,9 +439,9 @@ export function HistoryPage() {
           className="bg-raised border border-line rounded-lg px-3 py-2 text-sm text-ink"
         >
           <option value="">All hosts</option>
-          {hosts.map((h) => (
-            <option key={h.hostname} value={h.hostname}>
-              {h.hostname} ({h.count})
+          {hostOptions(hosts, host).map((o) => (
+            <option key={o.value} value={o.value}>
+              {o.label}
             </option>
           ))}
         </select>
@@ -458,7 +491,9 @@ export function HistoryPage() {
             className={fieldClass}
           />
         </label>
-        {data?.capabilities?.authorKind && (
+        {/* Either column will do: the API filters on whichever this
+            history.db has (historyWhere in history-query.ts). */}
+        {(data?.capabilities?.authorKind || data?.capabilities?.author) && (
           <label className="flex flex-col gap-1">
             Author
             <select
@@ -513,13 +548,16 @@ export function HistoryPage() {
             {selected.size} command{selected.size === 1 ? "" : "s"} selected
           </span>
           <span className="text-xs text-ink-muted">
-            Every occurrence of each is removed — atuin deletes by command, not by entry.
+            {selected.size > MAX_BATCH
+              ? `One delete takes up to ${MAX_BATCH} commands; deselect ${selected.size - MAX_BATCH} to continue.`
+              : "Every occurrence of each is removed — atuin deletes by command, not by entry."}
           </span>
           <span className="flex-1" />
           {!confirming ? (
             <button
               onClick={() => void previewBatch()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-danger/40 bg-danger-soft px-3 py-1.5 text-xs font-medium text-danger hover:brightness-110"
+              disabled={selected.size > MAX_BATCH}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-danger/40 bg-danger-soft px-3 py-1.5 text-xs font-medium text-danger hover:brightness-110 disabled:opacity-50 disabled:hover:brightness-100"
             >
               <Trash2 size={13} />
               Delete

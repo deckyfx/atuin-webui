@@ -29,7 +29,11 @@ async function toError(res: Response): Promise<HttpError> {
     body = await res.json();
     const m = (body as { message?: unknown })?.message;
     if (typeof m === "string" && m) message = m;
-  } catch {
+  } catch (err) {
+    // An abort while the body is read is the caller cancelling, not a server
+    // error: rethrown as one, it passed isAbort and showed a stale request's
+    // failure after the caller had moved on.
+    if (isAbort(err)) throw err;
     // Not JSON, or empty: the status line is all we have.
   }
   return new HttpError(res.status, message, body);

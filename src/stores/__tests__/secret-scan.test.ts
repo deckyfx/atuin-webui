@@ -117,3 +117,47 @@ describe("SecretStore.preview fingerprint", () => {
     expect(one.fingerprint).toMatch(/^[0-9a-f]{64}$/);
   });
 });
+
+describe("SecretStore.preview, a command that cannot be counted", () => {
+  // Past SQLite's default LIKE pattern limit (50,000 bytes), so the scope
+  // query itself fails: the prefix delete's reach for it cannot be known.
+  const token = j("ghp_", "Z".repeat(36));
+  const long = `curl -H "Authorization: token ${token}" -d '${"x".repeat(60_000)}' https://api`;
+  const fixture = () =>
+    historyFixture(
+      [
+        { id: "l1", at: T0, command: long },
+        { id: "g1", at: T0 + 1, command: `git clone https://${GH}@github.com/o/r` },
+        { id: "g2", at: T0 + 2, command: `git clone https://${GH}@github.com/o/r` },
+      ],
+      true
+    );
+
+  test("is refused on its own, and the rest of the preview stands", async () => {
+    const { preview, deletable } = await SecretStore.preview(["l1", "g1"], fixture());
+    expect(preview.total).toBe(2);
+    expect(preview.deletable).toBe(1);
+    expect(deletable.map((d) => d.matched)).toEqual([2]);
+    const refused = preview.items.find((i) => i.id === "l1");
+    expect(refused?.refusal).toMatch(/could not count/i);
+    expect(preview.items.find((i) => i.id === "g1")?.refusal).toBeUndefined();
+  });
+
+  test("the refusal is masked and carries no part of the credential", async () => {
+    const { preview } = await SecretStore.preview(["l1", "g1"], fixture());
+    const payload = JSON.stringify(preview);
+    expect(payload).not.toContain(token);
+    expect(payload).not.toContain("ZZZZZZZZZZ");
+    expect(preview.items.find((i) => i.id === "l1")?.masked).toStartWith(
+      'curl -H "Authorization: token ****"'
+    );
+  });
+
+  test("counts as blocked in the fingerprint, not as deletable", async () => {
+    const withLong = (await SecretStore.preview(["l1", "g1"], fixture())).preview;
+    const without = (await SecretStore.preview(["g1"], fixture())).preview;
+    // Same deletable scope, but the confirmation still binds the refused id.
+    expect([withLong.total, withLong.deletable]).toEqual([without.total, without.deletable]);
+    expect(withLong.fingerprint).not.toBe(without.fingerprint);
+  });
+});

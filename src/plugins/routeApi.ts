@@ -5,7 +5,7 @@ import { StatsStore } from "../stores/stats-store";
 import { HistoryStore } from "../stores/history-store";
 import { CATEGORIES } from "../lib/categories";
 import { AtuinCli } from "../services/atuin-cli";
-import { ExactDelete } from "../services/exact-delete";
+import { ExactDelete, MAX_COMMAND_BATCH } from "../services/exact-delete";
 import type { SearchRule } from "../services/atuin-cli";
 import { readClientMeta, historyAvailable, HistoryUnavailableError } from "../db/history";
 import { AuditStore, redactCommand } from "../stores/audit-store";
@@ -63,8 +63,11 @@ const ruleSchema = t.Object({
 /** An atuin history entry id: a UUID, hyphenated or not. */
 const historyIdSchema = t.String({ minLength: 1, maxLength: 64, pattern: "^[A-Za-z0-9-]+$" });
 
-/** Opaque finding ids from /secrets/scan, which are history entry ids. */
-const secretIdsSchema = t.Array(historyIdSchema, { minItems: 1, maxItems: 500 });
+/**
+ * Opaque finding ids from /secrets/scan, which are history entry ids. At most
+ * MAX_COMMAND_BATCH: each id costs full-table scans; see there.
+ */
+const secretIdsSchema = t.Array(historyIdSchema, { minItems: 1, maxItems: MAX_COMMAND_BATCH });
 
 export const apiPlugin = new Elysia({ prefix: "/api" })
   // Every route behind the token. Loopback is not an authorisation boundary:
@@ -185,9 +188,11 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         cwd: t.Optional(t.String({ maxLength: 4096 })),
         // Whole epoch milliseconds; `to` is exclusive. Integer, not Numeric:
         // the store converts to nanoseconds by truncating, so `from=1.5`
-        // would silently mean 1 and admit a row at 1.2ms.
-        from: t.Optional(t.Integer({ minimum: 0 })),
-        to: t.Optional(t.Integer({ minimum: 0 })),
+        // would silently mean 1 and admit a row at 1.2ms. The maximum is the
+        // last millisecond an int64 of nanoseconds holds (April 2262); past
+        // it there is no timestamp to compare with.
+        from: t.Optional(t.Integer({ minimum: 0, maximum: 9_223_372_036_854 })),
+        to: t.Optional(t.Integer({ minimum: 0, maximum: 9_223_372_036_854 })),
         author: t.Optional(t.Union([t.Literal("human"), t.Literal("agent")])),
         sort: t.Optional(t.Union([t.Literal("time"), t.Literal("duration")])),
         limit: t.Optional(t.Numeric({ minimum: 1, maximum: 500 })),
@@ -280,7 +285,7 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
     },
     {
       body: t.Object({
-        commands: t.Array(t.String({ minLength: 1 }), { minItems: 1, maxItems: 500 }),
+        commands: t.Array(t.String({ minLength: 1 }), { minItems: 1, maxItems: MAX_COMMAND_BATCH }),
       }),
     }
   )
@@ -300,38 +305,46 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       // shared with the secret scanner so both run the same guard.
       const { results, removedRows } = await ExactDelete.run(body.commands);
 
-      const deleted = results.filter((r) => r.ok).length;
+      // `ok` with nothing removed is a command that was already gone: not a
+      // refusal (deleting it again is a no-op), and not a deletion this
+      // request made either, so it is counted apart from both.
+      const refused = results.filter((r) => !r.ok);
+      const alreadyGone = results.filter((r) => r.ok && r.removed === 0).length;
+      const deleted = results.length - refused.length - alreadyGone;
       // A partial batch is "failed" on the status line, so the first line
       // says what did go: the deletions that completed before a failure are
       // in matchedCount, and the sample alone lists every command requested.
       await AuditStore.complete(auditId, {
-        succeeded: deleted === body.commands.length,
+        succeeded: refused.length === 0,
         matchedCount: removedRows,
         output: [
-          `Deleted ${deleted} of ${body.commands.length} commands (${removedRows} entries).`,
-          ...results.filter((r) => !r.ok).map((r) => `${r.command}: ${r.message}`),
+          `Deleted ${deleted} of ${body.commands.length} commands (${removedRows} entries)` +
+            (alreadyGone > 0 ? `; ${alreadyGone} already gone.` : "."),
+          ...refused.map((r) => `${r.command}: ${r.message}`),
         ].join("\n"),
       });
 
       const payload = {
         deleted,
+        alreadyGone,
         removedRows,
-        refused: results.filter((r) => !r.ok),
+        refused,
         total: body.commands.length,
       };
       // `results` always has an entry here: the body requires at least one
       // command, so the length test only obscured the real condition.
-      if (deleted === 0) {
-        // Nothing was deleted and every command was refused: a 2xx here reads
-        // as "done" to anything checking the status line, which is how /dedup
-        // already behaves.
+      if (refused.length === results.length) {
+        // Every command was refused: a 2xx here reads as "done" to anything
+        // checking the status line, which is how /dedup already behaves. A
+        // batch that was all already gone is not that: there is nothing left
+        // to do, so it answers 2xx with `deleted` 0.
         set.status = 500;
       }
       return payload;
     },
     {
       body: t.Object({
-        commands: t.Array(t.String({ minLength: 1 }), { minItems: 1, maxItems: 500 }),
+        commands: t.Array(t.String({ minLength: 1 }), { minItems: 1, maxItems: MAX_COMMAND_BATCH }),
       }),
     }
   )
@@ -370,7 +383,9 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
     "/history/analysis/:id/commands",
     async ({ params, query, set }) => {
       try {
-        return await HistoryStore.commandsIn(params.id, query.limit ?? 500);
+        // Capped at what one delete-batch accepts, so a purge round never
+        // fetches a batch the delete would then refuse.
+        return await HistoryStore.commandsIn(params.id, query.limit ?? MAX_COMMAND_BATCH);
       } catch (err) {
         set.status = 404;
         return { message: err instanceof Error ? err.message : "Unknown category." };
@@ -378,7 +393,7 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
     },
     {
       params: t.Object({ id: t.String({ minLength: 1 }) }),
-      query: t.Object({ limit: t.Optional(t.Numeric({ minimum: 1, maximum: 500 })) }),
+      query: t.Object({ limit: t.Optional(t.Integer({ minimum: 1, maximum: MAX_COMMAND_BATCH })) }),
     }
   )
   .get(
@@ -410,7 +425,7 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .get(
     "/history/near-duplicates/commands",
     async ({ query }) => ({
-      commands: await HistoryStore.nearDuplicateRemovals(query.threshold ?? 0.9, 200),
+      commands: await HistoryStore.nearDuplicateRemovals(query.threshold ?? 0.9, MAX_COMMAND_BATCH),
     }),
     { query: t.Object({ threshold: t.Optional(t.Numeric({ minimum: 0.5, maximum: 1 })) }) }
   )
@@ -803,8 +818,12 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
           // ExactDeleteResult.outcomeUnknown.
           outcomeUnknown: r.outcomeUnknown === true,
         }));
-      const deleted = results.length - refused.length;
+      // As /history/delete-batch: a command already gone is neither refused
+      // nor deleted by this request, and is counted apart from both.
+      const alreadyGone = results.filter((r) => r.ok && r.removed === 0).length;
+      const deleted = results.length - refused.length - alreadyGone;
       const uncertain = refused.some((r) => r.outcomeUnknown);
+      const noneSucceeded = refused.length === results.length;
 
       // As /history/delete-batch: the first line says what a partial run did
       // remove, which a "failed" status alone would hide.
@@ -812,7 +831,8 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         succeeded: refused.length === 0,
         matchedCount: removedRows,
         output: [
-          `Deleted ${deleted} of ${commands.length} commands (${removedRows} entries).`,
+          `Deleted ${deleted} of ${commands.length} commands (${removedRows} entries)` +
+            (alreadyGone > 0 ? `; ${alreadyGone} already gone.` : "."),
           ...refused.map((r) => `${r.masked}: ${r.message}`),
         ].join("\n"),
       });
@@ -822,18 +842,21 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       // caught later, so it gets the same answer. The browser replaces its
       // confirmation only from a 409 carrying a fresh preview; a 500 here
       // left the stale one armed.
-      if (deleted === 0 && results.every((r) => r.scopeChanged)) {
+      if (noneSucceeded && results.every((r) => r.scopeChanged)) {
         set.status = 409;
         return {
           message: "These commands changed while being deleted. Nothing was removed; review and confirm again.",
           preview: (await SecretStore.preview(body.ids)).preview,
         };
       }
-      // Consistent with /history/delete-batch: nothing removed is a failure
-      // on the status line, not a 2xx that reads as "done". Not "nothing was
-      // deleted" when atuin failed mid-run: that may be untrue, and a retry of
-      // this confirmation now answers 409 with a fresh preview if it is.
-      if (deleted === 0) {
+      // Consistent with /history/delete-batch: every command refused is a
+      // failure on the status line, not a 2xx that reads as "done". Not
+      // "nothing was deleted" when atuin failed mid-run: that may be untrue.
+      // `outcomeUnknown` tells the browser to drop the confirmation it holds
+      // (keeping the selection), since the scope it shows may no longer be
+      // the one on disk: the next action is then a fresh preview, not a
+      // resubmission of the old one. A known failure leaves it armed.
+      if (noneSucceeded) {
         set.status = 500;
         const lead = uncertain
           ? "No delete completed, but atuin may have removed some entries."
@@ -841,13 +864,15 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         const detail = refused.find((r) => r.outcomeUnknown)?.message ?? refused[0]?.message ?? "";
         return {
           message: `${lead} ${detail}`.trim(),
+          outcomeUnknown: uncertain,
           deleted,
+          alreadyGone,
           removedRows,
           refused,
           total: commands.length,
         };
       }
-      return { deleted, removedRows, refused, total: commands.length };
+      return { deleted, alreadyGone, removedRows, refused, total: commands.length };
     },
     {
       body: t.Object({
@@ -861,6 +886,8 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .get(
     "/sync-health",
     async ({ query }) => await SyncHealthStore.get(query.staleDays ?? 30),
-    { query: t.Object({ staleDays: t.Optional(t.Numeric({ minimum: 1, maximum: 3650 })) }) }
+    // Whole days, as the UI's input allows: a fractional day made a
+    // fractional millisecond cutoff, which BigInt() refuses with a RangeError.
+    { query: t.Object({ staleDays: t.Optional(t.Integer({ minimum: 1, maximum: 3650 })) }) }
   );
 // ─── History & cleanup (end) ───────────────────────────────────────────────

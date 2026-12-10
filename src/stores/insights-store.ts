@@ -136,6 +136,9 @@ function skipSubstitution(s: string, i: number): number {
   return s.length;
 }
 
+/** Bash metacharacters besides whitespace: each one ends a word unquoted. */
+const SHELL_OPERATOR = new Set([";", "&", "|", "<", ">", "(", ")"]);
+
 /**
  * The first word of a command as the shell splits it.
  *
@@ -145,8 +148,9 @@ function skipSubstitution(s: string, i: number): number {
  * A command substitution, `$( )` or backticks, is part of the word too,
  * quotes inside it included (`"/opt/$(printf "My Tools")/check"`). Tabs and newlines separate words as
  * spaces do, and leading whitespace is skipped (legacy atuin kept it, and
- * " git" is still git). The word is returned as typed, quotes included. An
- * unterminated quote or substitution runs to the end.
+ * " git" is still git). An unquoted control or redirection operator ends the
+ * word too, so `false;false` counts as `false`. The word is returned as typed,
+ * quotes included. An unterminated quote or substitution runs to the end.
  */
 export function firstShellWord(command: string): string {
   const s = command.replace(/^[ \t\r\n]+/, "");
@@ -154,6 +158,9 @@ export function firstShellWord(command: string): string {
   while (i < s.length) {
     const c = s[i];
     if (c === " " || c === "\t" || c === "\r" || c === "\n") break;
+    // Past the first character, since a leading `(` or `;` would otherwise
+    // label the program "".
+    if (i > 0 && SHELL_OPERATOR.has(c!)) break;
     if (c === "\\") {
       i += 2;
     } else if (c === "'") {

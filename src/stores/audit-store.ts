@@ -2,7 +2,7 @@ import { desc, eq } from "drizzle-orm";
 import { getAppDb } from "../db/app";
 import { pruneAudit } from "../db/app-schema";
 import type { PruneAuditRow, NewPruneAudit } from "../db/app-schema";
-import { maskSecrets } from "../lib/secrets";
+import { maskSecrets, REDACTED } from "../lib/secrets";
 
 /**
  * Patterns that commonly carry a secret inline in a shell command.
@@ -12,6 +12,17 @@ import { maskSecrets } from "../lib/secrets";
  * what was deleted, so without redaction it becomes a durable copy of exactly
  * the material the deletion was often meant to remove.
  */
+/**
+ * A value the credential pass already masked, ended where that pass ended it.
+ *
+ * {@link maskSecrets} runs first and stops a mask at the shell word's end, so
+ * `TOKEN='x';echo done` becomes `TOKEN=****;echo done`. Read as a bare word,
+ * the mask runs on through `;echo` and the next command is lost. Tried before
+ * the other forms, and only when an operator or blank follows, so a mask
+ * that is part of a longer word is still taken whole with that word.
+ */
+const MASKED = String.raw`${REDACTED.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=[\s;&|<>()]|$)`;
+
 /**
  * A secret value: a single-quoted string, a double-quoted string, or an
  * unquoted run of non-space characters.
@@ -24,7 +35,7 @@ import { maskSecrets } from "../lib/secrets";
  * `--password correct\ horse` would persist `horse` — which defeats the point
  * of redacting at all.
  */
-const VALUE = String.raw`(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|(?:\\.|\S)+)`;
+const VALUE = String.raw`(?:${MASKED}|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|(?:\\.|\S)+)`;
 
 /**
  * A header value.
@@ -34,7 +45,7 @@ const VALUE = String.raw`(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|(?:\\.|\S)+)`;
  * value ends at the closing quote, and swallowing it takes the rest of the
  * command with it.
  */
-const HEADER_VALUE = String.raw`(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|[^\s"']+)`;
+const HEADER_VALUE = String.raw`(?:${MASKED}|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|[^\s"']+)`;
 
 type Replacement = string | ((substring: string, ...args: string[]) => string);
 

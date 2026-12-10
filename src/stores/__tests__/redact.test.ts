@@ -74,6 +74,28 @@ describe("redactCommand", () => {
   });
 });
 
+describe("redactCommand after the credential pass", () => {
+  test("does not carry a masked value on past the operator that ends it", () => {
+    // The credential pass masks the quoted value to `****`; read as a bare
+    // word, that ran on through `;echo` and dropped the next command.
+    expect(redactCommand("export AWS_SESSION_TOKEN='abc123';echo done")).toBe(
+      "export AWS_SESSION_TOKEN=«redacted»;echo done"
+    );
+    // Stuck to an unquoted value, the operator is masked with it: the
+    // credential pass never masks less than its capture (see shellWordEnd).
+    expect(redactCommand("export AWS_SESSION_TOKEN=abc123&&echo done")).toBe(
+      "export AWS_SESSION_TOKEN=«redacted» done"
+    );
+    expect(redactCommand(`curl -H "X-API-Key: ${"ghp_" + "A".repeat(36)}"|jq .`)).not.toContain("A".repeat(36));
+  });
+
+  test("still masks a value only the heuristics recognise, operators and all", () => {
+    // No credential pass boundary to keep: the heuristic's own reading stands.
+    expect(redactCommand("MY_TOKEN=abc;def ./run")).toBe("MY_TOKEN=«redacted» ./run");
+    expect(redactCommand("mysql -pabc&def db")).toBe("mysql -p«redacted» db");
+  });
+});
+
 describe("redaction covers every persisted audit field", () => {
   test("a rule object is redacted through the real serialisation path", () => {
     // Exercises redactValues + JSON.stringify as the store does, rather than

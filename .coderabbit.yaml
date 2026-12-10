@@ -21,6 +21,9 @@ reviews:
     - "!binaries/**"
     - "!data/**"
     - "!src/db/migrations-embedded.ts"
+    # Screenshots and workflow notes: binary images have no reviewable diff
+    # and only count against the review's file limit.
+    - "!docs/**"
 
   path_instructions:
     - path: "src/services/atuin-cli.ts"

@@ -38,6 +38,29 @@ interface DayCount {
 /** Shared with the Prune page so the stat and the shortcut cannot disagree. */
 const NOISE = new Set<string>(NOISE_VERBS);
 
+/**
+ * Subtitle for the most-run commands card.
+ *
+ * Which [stats] settings applied is known only from the response, so until
+ * one arrives (and if it fails) the subtitle names neither source: defaulting
+ * to "default settings" told a user with a [stats] section the wrong thing
+ * while loading, and kept telling them beside the error.
+ */
+export function topCommandsSub(
+  settings: Pick<TopCommandsResult["settings"], "source" | "invalidKeys"> | null
+): string {
+  const base = "Normalised like `atuin stats`";
+  if (!settings) return base;
+  return (
+    base +
+    (settings.source === "config"
+      ? ", using your [stats] config"
+      : ", with its default [stats] settings") +
+    // Named, so a mistyped key does not look like it was applied.
+    (settings.invalidKeys.length > 0 ? ` (ignored: ${settings.invalidKeys.join(", ")})` : "")
+  );
+}
+
 export function DashboardPage() {
   const [overview, setOverview] = useState<ClientOverview | null>(null);
   const [verbs, setVerbs] = useState<VerbCount[]>([]);
@@ -169,15 +192,7 @@ export function DashboardPage() {
           title="Most-run commands"
           // Counted as `atuin stats` counts them, so the two agree: prefixes
           // like sudo dropped, `git commit` kept whole, ignored commands out.
-          sub={
-            (top?.settings.source === "config"
-              ? "Normalised like `atuin stats`, using your [stats] config"
-              : "Normalised like `atuin stats`, with its default [stats] settings") +
-            // Named, so a mistyped key does not look like it was applied.
-            (top && top.settings.invalidKeys.length > 0
-              ? ` (ignored: ${top.settings.invalidKeys.join(", ")})`
-              : "")
-          }
+          sub={topCommandsSub(top?.settings ?? null)}
         >
           {topError ? (
             <p className="text-sm text-danger">{topError}</p>

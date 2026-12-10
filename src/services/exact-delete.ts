@@ -1,8 +1,23 @@
 import { and, isNull, sql } from "drizzle-orm";
-import { AtuinCli } from "./atuin-cli";
+import { AtuinCli, type PreviewResult, type SearchRule } from "./atuin-cli";
 import { getHistoryDb } from "../db/history";
 import { clientHistory } from "../db/history-schema";
 import type { HistoryDb } from "../stores/history-query";
+
+/**
+ * Most commands one preview or delete may name, on the Secrets page and the
+ * History page's batch delete alike, and so the most any endpoint hands out
+ * for one round of a purge.
+ *
+ * Each command's scope is a LIKE query no index can serve, so it reads the
+ * whole history table, and a confirmed delete repeats that per command at
+ * least twice more (the route's re-preview, run()'s final check). Measured at
+ * ~6.6ms a command on a 16,700-row history.db and ~47ms on a 200,000-row
+ * one: 100 commands keep one preview pass to about 0.7s and 5s, where 500
+ * took 3.3s and 24s. A larger cleanup takes several rounds; the pages say so
+ * at selection time.
+ */
+export const MAX_COMMAND_BATCH = 100;
 
 /** What deleting one command through atuin's prefix delete would touch. */
 export interface ExactScope {
@@ -80,7 +95,10 @@ export class ExactDelete {
    *
    * SQL rather than a CLI search: for a long multi-line command the CLI form
    * passes the whole text as a prefix query and scans every row, roughly
-   * 300ms a time, which made a 5,000-command purge take half an hour.
+   * 300ms a time, which made a 5,000-command purge take half an hour. {@link run}
+   * still asks the CLI once per command it is about to delete, to confirm the
+   * CLI would reach the same rows; refusals and already-gone commands are
+   * settled here without one.
    */
   static async scope(command: string, db: HistoryDb = getHistoryDb()): Promise<ExactScope> {
     const [row] = await db
@@ -188,24 +206,103 @@ export class ExactDelete {
         continue;
       }
 
+      const rule: SearchRule = { query: command, searchMode: "prefix", filterMode: "global" };
+
+      // The SQL scope is only what atuin will delete if atuin searches the way
+      // it is asked to, and it may not: a `--filter-mode` that config.toml's
+      // `[search] filters` leaves out is dropped for the first mode listed
+      // (atuin v18.23.0, crates/atuin-client/src/settings.rs,
+      // `default_filter_mode`), so `filters = ["host"]` turns this global
+      // delete into a host one, exiting 0. The copies synced in from other
+      // machines would stay live while `removed` counted them as gone. That
+      // list cannot be forced from here (atuin's environment source has no list
+      // separator), so atuin's own count for the same query is compared
+      // instead. It catches anything else that narrows or redirects the CLI's
+      // search too, such as a different database.
+      let cli: PreviewResult;
       try {
-        const res = await AtuinCli.deleteMatching({
-          query: command,
-          searchMode: "prefix",
-          filterMode: "global",
+        cli = await AtuinCli.previewDelete(rule);
+      } catch (err) {
+        results.push({
+          command,
+          ok: false,
+          removed: 0,
+          message: `Skipped: could not confirm atuin's scope. ${
+            err instanceof Error ? err.message : ""
+          }`.trim(),
         });
+        continue;
+      }
+      const cliMatched = cli.total;
+      // The commands too, not only how many: between the scope read and this
+      // preview a sync can swap the counted row for a longer one (`cmd` gone,
+      // `cmd --help` in), leaving the count equal and the target different.
+      // `unique` is over every match, so 1 plus the sample is the whole set.
+      // Compared trimmed: `--cmd-only` prints the command trimmed, so a stored
+      // `printf foo\ ` comes back as `printf foo\` and would never match.
+      // Trimming cannot hide a different target: any longer command the
+      // prefix reaches is already an overmatch in the scope above.
+      if (cliMatched > 0 && (cli.unique !== 1 || cli.sample[0]?.trim() !== command.trim())) {
+        results.push({
+          command,
+          ok: false,
+          removed: 0,
+          scopeChanged: true,
+          message: "Skipped: atuin's search now matches other commands too. Preview again.",
+        });
+        continue;
+      }
+      if (cliMatched !== scope.matched) {
+        results.push({
+          command,
+          ok: false,
+          removed: 0,
+          message:
+            `Refusing: atuin would delete ${cliMatched} entr${cliMatched === 1 ? "y" : "ies"} ` +
+            `for this command, but ${scope.matched} ${scope.matched === 1 ? "is" : "are"} in ` +
+            `history.db. Its config.toml may leave "global" out of [search] filters, which ` +
+            `makes atuin ignore --filter-mode global, or it may be reading another database.`,
+        });
+        continue;
+      }
+
+      try {
+        const res = await AtuinCli.deleteMatching(rule);
         // atuin finding nothing is still `ok` (retrying is safe), but the rows
         // the scope check counted went some other way — deleted on another
         // machine and synced in between. Counting them here would put
         // removals in the audit log and the response that this call never made.
-        if (res.ok) {
-          const removed = res.nothingMatched ? 0 : scope.matched;
+        if (res.ok && res.nothingMatched) {
+          // "Already gone" is a claim about history.db, so it is checked
+          // there: the rows were counted moments ago, and a delete that
+          // matched nothing while they are still live (atuin reading
+          // elsewhere, or failing quietly) is a failure, not a success.
+          let still: number | null;
+          try {
+            still = (await this.scope(command, options.db)).matched;
+          } catch {
+            still = null;
+          }
+          results.push(
+            still === 0
+              ? { command, ok: true, removed: 0, message: "Already gone: atuin found nothing to delete." }
+              : {
+                  command,
+                  ok: false,
+                  removed: 0,
+                  message:
+                    still === null
+                      ? "atuin found nothing to delete, and history.db could not be re-read. Preview again."
+                      : `atuin found nothing to delete, but ${still} ${still === 1 ? "entry is" : "entries are"} still in history.db. Preview again.`,
+                }
+          );
+        } else if (res.ok) {
+          const removed = scope.matched;
           removedRows += removed;
           results.push({
             command,
             ok: true,
             removed,
-            message: res.nothingMatched ? "Already gone: atuin found nothing to delete." : undefined,
           });
         } else {
           // Not "nothing removed": atuin repeats its delete passes until one

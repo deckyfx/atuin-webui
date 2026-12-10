@@ -31,6 +31,12 @@ export function atuinSettingOverrides(): Record<string, string> {
  * config.toml the same way ATUIN_SYNC_ADDRESS does. With the default config
  * it names the path atuin would have used anyway.
  *
+ * Only for those guarded commands, not every invocation: `atuin sync` applies
+ * what it downloads to `db_path` too (atuin v18.25.1 reads the environment
+ * over config.toml), so pinning it would send synced history into this file
+ * and report success while the database the user's shell reads stayed stale.
+ * Commands that talk to the sync server opt out; see {@link RunOptions}.
+ *
  * Unrelated to the dashboard's own ATUIN_DB_PATH (the sync server's database,
  * see envConfig.SERVER_DB_PATH): that is never forwarded, and this value is
  * set in the child's environment only.
@@ -39,6 +45,18 @@ export function atuinPathPins(): Record<string, string> {
   return { ATUIN_DB_PATH: envConfig.HISTORY_DB_PATH };
 }
 import { resolveAtuinBin } from "./atuin-binary";
+
+/** How one invocation of the binary is set up. */
+interface RunOptions {
+  /**
+   * Use the `db_path` config.toml names instead of the dashboard's history.db
+   * (see {@link atuinPathPins}). Opt-out rather than opt-in on purpose: a new
+   * delete that forgot to ask for the pin would check one database and delete
+   * from another, while a non-delete that forgot to opt out only reads or
+   * writes the file the dashboard itself shows.
+   */
+  configuredDb?: boolean;
+}
 
 /** Matching strategy passed to `atuin search --search-mode`. */
 export type SearchMode = "prefix" | "full-text" | "fuzzy" | "skim";
@@ -205,14 +223,14 @@ export class AtuinCli {
     return this.sessionId;
   }
 
-  private static async env(): Promise<Record<string, string>> {
+  private static async env(options: RunOptions): Promise<Record<string, string>> {
     return {
       PATH: Bun.env.PATH ?? "/usr/bin:/bin",
       HOME: Bun.env.HOME ?? "",
       ATUIN_SESSION: await this.session(),
       ATUIN_CONFIG_DIR: envConfig.CLIENT_CONFIG_DIR,
       XDG_DATA_HOME: envConfig.XDG_DATA_HOME,
-      ...atuinPathPins(),
+      ...(options.configuredDb ? {} : atuinPathPins()),
       ...atuinSettingOverrides(),
     };
   }
@@ -224,11 +242,11 @@ export class AtuinCli {
    * dashboard shipped to a machine (or container) without atuin degrades to a
    * clear message instead of an opaque 500.
    */
-  private static async run(args: string[]): Promise<CommandResult> {
+  private static async run(args: string[], options: RunOptions = {}): Promise<CommandResult> {
     let proc;
     try {
       proc = Bun.spawn([await resolveAtuinBin(), ...args], {
-        env: await this.env(),
+        env: await this.env(options),
         stdout: "pipe",
         stderr: "pipe",
         stdin: "ignore",
@@ -317,10 +335,16 @@ export class AtuinCli {
     return this.installed;
   }
 
-  /** Clears the cached probe after an install changes what is on disk. */
+  /**
+   * Clears the cached probes after an install changes what is on disk. The
+   * dedup flag probe too: a different binary may take different flags, and
+   * a test that mocks the CLI's help would otherwise leave its answer cached
+   * for every later dedup in the process.
+   */
   static forgetInstalled(): void {
     this.installed = undefined;
     this.sessionId = undefined;
+    this.dedupNeedsFlags = undefined;
   }
 
   /** Reported version string, or null when the binary is absent. */
@@ -629,13 +653,16 @@ export class AtuinCli {
     return this.run(["history", "prune"]);
   }
 
-  /** Pushes and pulls records with the sync server. */
+  /**
+   * Pushes and pulls records with the sync server, into the history database
+   * config.toml names: that is the one the user's shell reads back.
+   */
   static async sync(): Promise<CommandResult> {
-    return this.run(["sync"]);
+    return this.run(["sync"], { configuredDb: true });
   }
 
   static async status(): Promise<CommandResult> {
-    return this.run(["status"]);
+    return this.run(["status"], { configuredDb: true });
   }
 
   /**
@@ -665,6 +692,6 @@ export class AtuinCli {
       "-u", params.username,
       "-p", params.password,
       "-k", params.key,
-    ]);
+    ], { configuredDb: true });
   }
 }

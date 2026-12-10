@@ -1,9 +1,10 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { sql } from "drizzle-orm";
 import { AtuinCli } from "../atuin-cli";
-import type { CommandResult } from "../atuin-cli";
+import type { CommandResult, PreviewResult, SearchRule } from "../atuin-cli";
 import { atuinPrefixPattern, ExactDelete } from "../exact-delete";
 import { historyFixture } from "../../stores/__tests__/history-fixture";
+import type { HistoryDb } from "../../stores/history-query";
 
 const T0 = Date.UTC(2026, 0, 1);
 /** Live rows for `commands`, plus soft-deleted rows for `deleted`. */
@@ -84,13 +85,79 @@ describe("ExactDelete.scope ignores soft-deleted rows", () => {
 
 const ok: CommandResult = { ok: true, stdout: "", stderr: "", exitCode: 0 };
 
+/**
+ * What `atuin search` would match for `rule` in `db`, as atuin decides it.
+ *
+ * atuin drops a `--filter-mode` that config.toml's `[search] filters` does not
+ * list and uses the first listed mode instead (v18.23.0 settings.rs,
+ * `default_filter_mode`), so with `filters = ["host"]` a global request only
+ * reaches this host's rows. `filters` and `host` model that configuration.
+ */
+async function atuinMatches(
+  db: HistoryDb,
+  rule: SearchRule,
+  filters: readonly string[],
+  host: string
+): Promise<string[]> {
+  const hostOnly = !filters.includes(rule.filterMode ?? "global");
+  const found = await db.all<{ id: string; command: string }>(
+    sql`select id, command from history where deleted_at is null
+        and command like ${atuinPrefixPattern(rule.query)}
+        ${hostOnly ? sql`and hostname = ${host}` : sql``}`
+  );
+  return found.map((r) => r.id);
+}
+
+/** The commands {@link atuinMatches} would find, as atuin's preview lists them. */
+async function atuinMatchedCommands(
+  db: HistoryDb,
+  rule: SearchRule,
+  filters: readonly string[],
+  host: string
+): Promise<string[]> {
+  const hostOnly = !filters.includes(rule.filterMode ?? "global");
+  const found = await db.all<{ command: string }>(
+    sql`select command from history where deleted_at is null
+        and command like ${atuinPrefixPattern(rule.query)}
+        ${hostOnly ? sql`and hostname = ${host}` : sql``}`
+  );
+  return found.map((r) => r.command);
+}
+
+/** Replaces the CLI preview with {@link atuinMatches} under `filters`. */
+function mockAtuinPreview(db: HistoryDb, filters: readonly string[], host = "box:u") {
+  return spyOn(AtuinCli, "previewDelete").mockImplementation(
+    async (rule): Promise<PreviewResult> => {
+      const commands = await atuinMatchedCommands(db, rule, filters, host);
+      const unique = [...new Set(commands)];
+      return { total: commands.length, unique: unique.length, sample: unique };
+    }
+  );
+}
+
 describe("ExactDelete.run", () => {
-  // Never the real binary: every test replaces deleteMatching.
+  // Never the real binary: every test replaces deleteMatching, and the CLI
+  // preview defaults to atuin's stock config, where global is allowed.
   let spy: ReturnType<typeof spyOn<typeof AtuinCli, "deleteMatching">> | undefined;
-  afterEach(() => spy?.mockRestore());
+  let preview: ReturnType<typeof spyOn<typeof AtuinCli, "previewDelete">> | undefined;
+  beforeEach(() => {
+    preview = spyOn(AtuinCli, "previewDelete").mockImplementation(async () => {
+      throw new Error("test did not set up the CLI preview");
+    });
+  });
+  afterEach(() => {
+    spy?.mockRestore();
+    preview?.mockRestore();
+  });
+  /** Sets the CLI preview to atuin's default config over `db`. */
+  const globalAtuin = (db: HistoryDb) => {
+    preview?.mockRestore();
+    preview = mockAtuinPreview(db, ["global", "host", "session", "directory"]);
+  };
 
   test("a delete that throws mid-batch keeps the completed ones in the results", async () => {
     const db = rows(["one", "one", "two", "three"]);
+    globalAtuin(db);
     let call = 0;
     spy = spyOn(AtuinCli, "deleteMatching").mockImplementation(async () => {
       call += 1;
@@ -112,6 +179,7 @@ describe("ExactDelete.run", () => {
   test("a failed CLI run is an unknown outcome, not a clean zero", async () => {
     // A timeout or kill can land after a deletion pass has finished.
     const db = rows(["one", "one"]);
+    globalAtuin(db);
     spy = spyOn(AtuinCli, "deleteMatching").mockImplementation(async () => {
       await db.run(sql`update history set deleted_at = 1 where id = 'r0'`);
       return { ok: false, stdout: "", stderr: "atuin did not finish within 120s", exitCode: -1 };
@@ -148,6 +216,7 @@ describe("ExactDelete.run", () => {
   test("skips a command whose scope moved since it was confirmed", async () => {
     spy = spyOn(AtuinCli, "deleteMatching").mockImplementation(async () => ok);
     const db = rows(["token-cmd", "token-cmd", "other"]);
+    globalAtuin(db);
     const { results } = await ExactDelete.run(["token-cmd", "other"], {
       db,
       // Confirmed when there was one copy; another has arrived since.
@@ -168,7 +237,22 @@ describe("ExactDelete.run", () => {
   });
 
   test("atuin finding nothing counts as zero removed, not the earlier scope", async () => {
-    // The row was there at the scope check and gone by the CLI's own search.
+    // The row was there at the scope check and gone by the CLI's own search:
+    // a sync deleted it in between.
+    const db = rows(["vanished"]);
+    globalAtuin(db);
+    spy = spyOn(AtuinCli, "deleteMatching").mockImplementation(async () => {
+      await db.run(sql`update history set deleted_at = 1 where command = 'vanished'`);
+      return { ok: true, stdout: "", stderr: "", exitCode: 1, nothingMatched: true };
+    });
+    const { results, removedRows } = await ExactDelete.run(["vanished"], { db });
+    expect(results[0]).toMatchObject({ command: "vanished", ok: true, removed: 0 });
+    expect(removedRows).toBe(0);
+  });
+
+  test("atuin finding nothing while the rows are still live is a failure, not already gone", async () => {
+    const db = rows(["stubborn"]);
+    globalAtuin(db);
     spy = spyOn(AtuinCli, "deleteMatching").mockImplementation(async () => ({
       ok: true,
       stdout: "",
@@ -176,10 +260,9 @@ describe("ExactDelete.run", () => {
       exitCode: 1,
       nothingMatched: true,
     }));
-    const { results, removedRows } = await ExactDelete.run(["vanished"], {
-      db: rows(["vanished"]),
-    });
-    expect(results[0]).toMatchObject({ command: "vanished", ok: true, removed: 0 });
+    const { results, removedRows } = await ExactDelete.run(["stubborn"], { db });
+    expect(results[0]).toMatchObject({ command: "stubborn", ok: false, removed: 0 });
+    expect(results[0]?.message).toContain("1 entry is still in history.db");
     expect(removedRows).toBe(0);
   });
 
@@ -188,5 +271,126 @@ describe("ExactDelete.run", () => {
     const { results } = await ExactDelete.run(["gone"], { db: rows(["other"]) });
     expect(results[0]).toEqual({ command: "gone", ok: true, removed: 0 });
     expect(spy).not.toHaveBeenCalled();
+  });
+
+  /**
+   * atuin's `[search] filters` can leave out `global`, and atuin then quietly
+   * searches and deletes with the first listed mode instead. The SQL scope
+   * counts every host's copies regardless, so without a check against the CLI
+   * the delete would leave another machine's copies live and report them gone.
+   */
+  describe("refuses when atuin would not delete what history.db counted", () => {
+    /** One copy typed here, one synced in from another machine. */
+    const twoHosts = () =>
+      historyFixture(
+        [
+          { id: "here", at: T0, command: "secret-cmd", hostname: "box:u" },
+          { id: "there", at: T0 + 1, command: "secret-cmd", hostname: "laptop:u" },
+        ],
+        true
+      );
+
+    /** deleteMatching as atuin runs it: soft-deletes what its search reaches. */
+    const atuinDelete = (db: HistoryDb, filters: readonly string[]) =>
+      spyOn(AtuinCli, "deleteMatching").mockImplementation(async (rule) => {
+        for (const id of await atuinMatches(db, rule, filters, "box:u")) {
+          await db.run(sql`update history set deleted_at = 1 where id = ${id}`);
+        }
+        return ok;
+      });
+
+    const live = async (db: HistoryDb) =>
+      (await db.all<{ id: string }>(sql`select id from history where deleted_at is null order by id`)).map(
+        (r) => r.id
+      );
+
+    test("a host-only filter config: refused, nothing deleted, nothing reported removed", async () => {
+      const db = twoHosts();
+      preview?.mockRestore();
+      preview = mockAtuinPreview(db, ["host", "session", "directory"]);
+      spy = atuinDelete(db, ["host", "session", "directory"]);
+
+      const { results, removedRows } = await ExactDelete.run(["secret-cmd"], {
+        db,
+        expected: new Map([["secret-cmd", 2]]),
+      });
+      expect(results[0]).toMatchObject({ command: "secret-cmd", ok: false, removed: 0 });
+      // A standing configuration problem, not drift: a fresh preview would
+      // show the same two entries and be refused the same way.
+      expect(results[0]?.scopeChanged).toBeUndefined();
+      expect(results[0]?.message).toContain("atuin would delete 1 entry");
+      expect(removedRows).toBe(0);
+      expect(spy).not.toHaveBeenCalled();
+      expect(await live(db)).toEqual(["here", "there"]);
+    });
+
+    test("control: with global allowed, both hosts' copies go and both are counted", async () => {
+      const db = twoHosts();
+      preview?.mockRestore();
+      preview = mockAtuinPreview(db, ["global", "host"]);
+      spy = atuinDelete(db, ["global", "host"]);
+
+      const { results, removedRows } = await ExactDelete.run(["secret-cmd"], {
+        db,
+        expected: new Map([["secret-cmd", 2]]),
+      });
+      expect(results[0]).toMatchObject({ command: "secret-cmd", ok: true, removed: 2 });
+      expect(removedRows).toBe(2);
+      expect(await live(db)).toEqual([]);
+    });
+
+    test("the CLI preview runs the delete's own query", async () => {
+      const db = twoHosts();
+      preview?.mockRestore();
+      preview = mockAtuinPreview(db, ["global"]);
+      spy = atuinDelete(db, ["global"]);
+      await ExactDelete.run(["secret-cmd"], { db });
+      expect(preview.mock.calls[0]?.[0]).toEqual(spy.mock.calls[0]?.[0]);
+    });
+
+    test("an equal count of a different command is refused, not deleted", async () => {
+      const db = twoHosts();
+      preview?.mockRestore();
+      // A sync swapped the counted row for a longer command between the scope
+      // read and atuin's preview: same count, different target.
+      preview = spyOn(AtuinCli, "previewDelete").mockImplementation(async () => {
+        const total = (await ExactDelete.scope("secret-cmd", db)).matched;
+        return { total, unique: 1, sample: ["secret-cmd --help"] };
+      });
+      spy = atuinDelete(db, ["global"]);
+      const { results } = await ExactDelete.run(["secret-cmd"], { db });
+      expect(results[0]).toMatchObject({ ok: false, removed: 0, scopeChanged: true });
+      expect(spy).not.toHaveBeenCalled();
+    });
+
+    test("a command atuin prints trimmed is still recognised as the target", async () => {
+      // `--cmd-only` trims; history keeps the escaped trailing space.
+      const command = "printf foo\\ ";
+      const db = rows([command]);
+      preview?.mockRestore();
+      preview = spyOn(AtuinCli, "previewDelete").mockImplementation(async () => ({
+        total: 1,
+        unique: 1,
+        sample: [command.trim()],
+      }));
+      spy = spyOn(AtuinCli, "deleteMatching").mockImplementation(async () => ok);
+      const { results } = await ExactDelete.run([command], { db });
+      expect(results[0]).toMatchObject({ ok: true, removed: 1 });
+      expect(spy).toHaveBeenCalledTimes(1);
+    });
+
+    test("a CLI preview that fails skips the command without deleting", async () => {
+      const db = twoHosts();
+      preview?.mockRestore();
+      preview = spyOn(AtuinCli, "previewDelete").mockImplementation(async () => {
+        throw new Error("database is locked");
+      });
+      spy = atuinDelete(db, ["global"]);
+      const { results } = await ExactDelete.run(["secret-cmd"], { db });
+      expect(results[0]).toMatchObject({ ok: false, removed: 0 });
+      expect(results[0]?.outcomeUnknown).toBeUndefined();
+      expect(results[0]?.message).toContain("database is locked");
+      expect(spy).not.toHaveBeenCalled();
+    });
   });
 });

@@ -3,7 +3,7 @@ import { getHistoryDb } from "../db/history";
 import { clientHistory } from "../db/history-schema";
 import { findSecrets, SECRET_PATTERNS } from "../lib/secrets";
 import { redactCommand } from "./audit-store";
-import { ExactDelete } from "../services/exact-delete";
+import { ExactDelete, type ExactScope } from "../services/exact-delete";
 import type { HistoryDb } from "./history-query";
 
 /**
@@ -61,6 +61,12 @@ export interface SecretPreview {
     matched: number;
     /** Longer commands sharing the prefix; any and this command is refused. */
     overmatches: number;
+    /**
+     * Set when the command's scope could not be counted, so it is refused
+     * whatever `matched` and `overmatches` say (both 0). A fixed sentence,
+     * never the database's error, which carries the command text.
+     */
+    refusal?: string;
   }>;
   /** Ids that no longer name a live command holding a credential. */
   missing: string[];
@@ -83,10 +89,11 @@ export interface SecretPreview {
  */
 function previewFingerprint(items: SecretPreview["items"]): string {
   const outcome = items
-    .map((i) => [i.id, i.overmatches === 0 ? i.matched : -1] as const)
+    .map((i) => [i.id, i.overmatches === 0 && i.refusal === undefined ? i.matched : -1] as const)
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   return new Bun.CryptoHasher("sha256").update(JSON.stringify(outcome)).digest("hex");
 }
+
 
 /** Upper bound on findings returned by a scan; the UI lists them all. */
 const MAX_FINDINGS = 2000;
@@ -228,14 +235,33 @@ export class SecretStore {
     const deletable: Array<{ command: string; masked: string; matched: number }> = [];
     let total = 0;
 
-    // Sequential, matching the delete: the counts are cheap indexed queries,
-    // and a burst of parallel reads gains nothing on one sqlite file.
+    // Sequential, matching the delete: each count is a full table scan (see
+    // MAX_COMMAND_BATCH), and parallel reads of one sqlite file gain nothing.
     for (const { id, command } of found) {
-      const scope = await ExactDelete.scope(command, db);
       // redactCommand starts from maskSecrets, which masks every span
       // findSecrets reports for this same text, so nothing resolve() matched
       // on can survive into the masked form.
       const masked = redactCommand(command);
+      let scope: ExactScope;
+      try {
+        scope = await ExactDelete.scope(command, db);
+      } catch {
+        // One command whose reach cannot be counted (past SQLite's LIKE
+        // pattern limit, say) is refused on its own rather than failing the
+        // whole preview: it never reaches `deletable`, so nothing unscoped is
+        // deleted. The error is dropped, not passed on: its message carries
+        // the bound parameters, the raw command among them.
+        items.push({
+          id,
+          masked,
+          matched: 0,
+          overmatches: 0,
+          refusal:
+            "Could not count what atuin's prefix delete would remove for this command " +
+            "(it may be too long for SQLite to match), so it cannot be deleted here.",
+        });
+        continue;
+      }
       items.push({ id, masked, matched: scope.matched, overmatches: scope.overmatches });
       if (scope.overmatches === 0) {
         total += scope.matched;

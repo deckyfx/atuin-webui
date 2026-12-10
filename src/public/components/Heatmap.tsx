@@ -10,18 +10,34 @@ interface Props {
 }
 
 /**
- * Mix ratios of the accent into the card surface, lightest first.
+ * The five shades, faintest first: how much accent, mixed into which token.
  *
- * A single-hue sequential scale built from the existing tokens: mixing in
- * oklch keeps the hue steady while lightness steps, and mixing *toward the
- * surface* makes it follow the theme — pale-to-blue on light, dark-to-blue on
- * dark — without a second, separately validated palette. Five steps rather
- * than a continuous ramp so the legend can show exactly what each shade means.
+ * A single-hue scale built from the existing tokens: mixing in oklch keeps the
+ * hue steady while lightness steps, and mixing toward the card surface or
+ * toward the ink makes it follow the theme (blue-to-navy on light,
+ * blue-to-pale on dark) without a second palette. Five steps rather than a
+ * continuous ramp so the legend can show exactly what each shade means.
+ *
+ * The cells carry no labels, so every shade must stand off the raised card at
+ * 3:1 on its own. The ramp used to start at 18% accent into the surface, which
+ * measured 1.24:1 (light) and 1.21:1 (dark); a count of 1 was barely visible
+ * and hard to tell from the zero tone. It now starts at the accent's 3:1 point
+ * and darkens (light) or brightens (dark) toward the ink. Measured on raised,
+ * light: 3.11, 4.22, 5.94, 8.41, 11.34; dark: 3.72, 5.15, 6.97, 9.21, 11.65.
+ * Adjacent shades differ by at least 0.069 in OKLCH lightness in both themes.
+ * Changing a step, the accent or the surfaces means re-measuring these.
  */
-const STEPS = [18, 36, 56, 78, 100] as const;
+const STEPS = [
+  { into: "var(--c-raised)", accent: 82 },
+  { into: "var(--c-raised)", accent: 100 },
+  { into: "var(--c-ink)", accent: 78 },
+  { into: "var(--c-ink)", accent: 56 },
+  { into: "var(--c-ink)", accent: 36 },
+] as const;
 
 function stepColor(step: number): string {
-  return `color-mix(in oklch, ${ACCENT} ${STEPS[step]}%, var(--c-raised))`;
+  const s = STEPS[step];
+  return s ? `color-mix(in oklch, ${ACCENT} ${s.accent}%, ${s.into})` : "var(--c-hover)";
 }
 
 /**

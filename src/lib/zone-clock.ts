@@ -23,8 +23,16 @@ export const SLOT_MS = 900_000;
 
 const DAY_MS = 86_400_000;
 
-/** True when the runtime recognises `tz` as an IANA zone (or "UTC"). */
+/**
+ * True when the runtime recognises `tz` as an IANA zone (or "UTC").
+ *
+ * Offset identifiers such as `+00:01` are refused although Intl accepts them:
+ * an offset that is not a multiple of 15 minutes would split a slot across
+ * two local hours, and a fixed offset is the DST distortion this module
+ * exists to avoid. Every IANA name starts with a letter.
+ */
 export function isValidTimeZone(tz: string): boolean {
+  if (tz.startsWith("+") || tz.startsWith("-")) return false;
   try {
     new Intl.DateTimeFormat("en-US", { timeZone: tz });
     return true;

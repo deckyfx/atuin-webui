@@ -20,9 +20,6 @@ export function ActivityPage() {
       .finally(() => setLoading(false));
   }, []);
 
-  if (loading) return <div className="text-ink-subtle text-sm p-8">Loading…</div>;
-  if (error) return <div className="text-danger text-sm p-8">{error}</div>;
-
   const maxCount = Math.max(...activity.map((a) => a.count), 1);
   const total = activity.reduce((sum, a) => sum + a.count, 0);
 
@@ -32,12 +29,24 @@ export function ActivityPage() {
     <div className="p-4 sm:p-8 space-y-6">
       <div>
         <h1 className="text-xl font-semibold text-ink">Sync Activity</h1>
-        <p className="text-ink-subtle text-sm mt-1">
-          {total.toLocaleString()} records synced across {activity.length} day{activity.length !== 1 ? "s" : ""}
-        </p>
+        {!loading && !error && (
+          <p className="text-ink-subtle text-sm mt-1">
+            {total.toLocaleString()} records synced across {activity.length} day{activity.length !== 1 ? "s" : ""}
+          </p>
+        )}
       </div>
 
-      {activity.length === 0 ? (
+      {/* Loading and error cover only this section. They used to return
+          before SyncHealth mounted, so one failed activity request (never
+          retried) also hid sync health, which has its own endpoint and
+          reports its own errors. */}
+      {loading ? (
+        <div className="text-ink-subtle text-sm">Loading…</div>
+      ) : error ? (
+        <div role="alert" className="text-danger text-sm">
+          {error}
+        </div>
+      ) : activity.length === 0 ? (
         <div className="text-ink-subtle text-sm">No sync activity found.</div>
       ) : (
         <div className="space-y-4">

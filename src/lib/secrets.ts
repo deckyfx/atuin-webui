@@ -651,21 +651,24 @@ function quoteAt(text: string, at: number): { quote: Quote; open: number } {
 
 /**
  * Where the `quote` string holding `from` closes: the index of its closing
- * quote, or the end of `from`'s line if it never closes there.
+ * quote, on whatever line, since a newline inside quotes is part of the
+ * string. If it never closes, the end of `from`'s line, so an unterminated
+ * quote does not carry the mask onto the next command.
  */
 function closingQuote(text: string, from: number, quote: Quote): number {
+  let newline = -1;
   for (let i = from; i < text.length; i++) {
     const c = text.charAt(i);
     if (c === "\\" && quote === '"') i += 1;
     else if (c === quote) return i;
-    else if (c === "\n") return i;
+    else if (c === "\n" && newline < 0) newline = i;
   }
-  return text.length;
+  return newline >= 0 ? newline : text.length;
 }
 
 /**
- * Where the shell word holding a value that starts at `start` ends; never
- * before `end`, the span `findSecrets` reported.
+ * Where the shell word holding a value that starts at `start` ends; before
+ * `end`, the span `findSecrets` reported, only at an operator.
  *
  * Upstream's value stops at the first whitespace or quote, so `TOKEN=demo\ phrase`
  * yields `demo\`, and `TOKEN=demo" phrase"` yields `demo`, though the shell
@@ -687,6 +690,13 @@ function closingQuote(text: string, from: number, quote: Quote): number {
  *
  * A quote left open on the value's line stops the mask at that line's end
  * rather than carrying it onto the next command.
+ *
+ * The mask is never shorter than the capture. Upstream's unquoted value runs
+ * on through `&`, `|`, `<` and `>`, so `TOKEN=demo&& echo done` masks `demo&&`
+ * though the shell ends the word at the operator. Cutting it there was tried
+ * and exposed credentials wherever the operator is data: inside quotes
+ * (`echo 'T=abc&def'`), in a here-document. Which one a given `&` is cannot be
+ * told from the text alone, and masking too much is the safer mistake.
  */
 function shellWordEnd(text: string, start: number, end: number): number {
   const { quote: outer, open } = quoteAt(text, start);

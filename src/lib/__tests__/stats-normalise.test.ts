@@ -6,6 +6,7 @@ import {
   interestingCommand,
   isIgnored,
   parseStatsSettings,
+  rustTrim,
   splitAtPipe,
   splitCommonPrefix,
   stripLeadingEnvVars,
@@ -135,6 +136,21 @@ describe("Rust-compatible details", () => {
     expect(isIgnored(s, "\uFEFFecho hi")).toBe(false);
   });
 
+  test("rustTrim trims both ends by Rust's rules", () => {
+    expect(rustTrim("\u0085 a b \u3000\u0085")).toBe("a b");
+    expect(rustTrim("\uFEFFa\uFEFF")).toBe("\uFEFFa\uFEFF");
+    expect(rustTrim("\u0085 \u2028")).toBe("");
+  });
+
+  test("rustTrim stays linear on a long inner run of spaces", () => {
+    // A trailing-whitespace regex retries from every space of the run, so
+    // 32k spaces took over a second; a scan from each end does not care.
+    const s = "\u0085x" + " ".repeat(32_000) + "z";
+    const t0 = performance.now();
+    expect(rustTrim(s)).toBe(s.slice(1));
+    expect(performance.now() - t0).toBeLessThan(50);
+  });
+
   test("ties order by code point, as Rust orders strings", () => {
     // Fullwidth g (U+FF47) is below U+1F680 by code point, above it in UTF-16.
     expect(compareCodePoints("\uFF47it", "\u{1F680}")).toBeLessThan(0);
@@ -240,6 +256,13 @@ describe("parseStatsSettings", () => {
   test("an empty [stats] table is the defaults; an empty list is still config", () => {
     expect(parseStatsSettings("[stats]\n").source).toBe("defaults");
     expect(parseStatsSettings("[stats]\ncommon_prefix = []\n").source).toBe("config");
+  });
+
+  test("a stats key that is not a table falls back and is named", () => {
+    const r = parseStatsSettings('stats = "custom"\n');
+    expect(r.settings).toEqual(DEFAULT_STATS_SETTINGS);
+    expect(r.source).toBe("defaults");
+    expect(r.invalidKeys).toEqual(["stats"]);
   });
 
   test("unparseable TOML falls back without throwing", () => {

@@ -32,7 +32,14 @@ interface Scan {
 interface Preview {
   total: number;
   deletable: number;
-  items: Array<{ id: string; masked: string; matched: number; overmatches: number }>;
+  items: Array<{
+    id: string;
+    masked: string;
+    matched: number;
+    overmatches: number;
+    /** Why the server could not count this command's scope; refused if set. */
+    refusal?: string;
+  }>;
   missing: string[];
   /** Sent back with the confirmation; binds it to the scope shown. */
   fingerprint: string;
@@ -40,18 +47,92 @@ interface Preview {
 
 /**
  * Most commands one preview and delete may name: the API's `maxItems` for
- * ids (routeApi.ts, secretIdsSchema). A scan can list up to 2,000, so a group
- * can hold more than one delete takes.
+ * ids (MAX_COMMAND_BATCH in services/exact-delete.ts, where the cost behind the number
+ * is measured). A scan can list up to 2,000, so a group can hold more than
+ * one delete takes.
  */
-const MAX_SELECTION = 500;
+export const MAX_SELECTION = 100;
 
-/** What /api/secrets/delete answers when at least one command was deleted. */
-interface DeleteResult {
+/**
+ * Tells every mounted Secrets page that a delete finished.
+ *
+ * Module scope, not component state: a delete outlives the page that started
+ * it when the user navigates away and back, and the page then on screen may
+ * have scanned before the delete finished. Only a signal it listens for can
+ * refresh it; the starting instance's own rescan would update a page no
+ * longer shown.
+ */
+const secretsDeleted = new EventTarget();
+
+/** What /api/secrets/delete answers unless every command was refused. */
+export interface DeleteResult {
+  /** Commands this request deleted. */
   deleted: number;
+  /** Commands already absent when their turn came: neither deleted nor refused. */
+  alreadyGone: number;
   removedRows: number;
   total: number;
   /** Commands not deleted, masked, each with the server's reason. */
   refused: Array<{ masked: string; message: string }>;
+}
+
+/**
+ * The selection after a group's checkbox, adding no more than fits in one
+ * delete: the group's first findings (the most repeated) up to the limit.
+ */
+export function selectGroup(
+  prev: ReadonlySet<string>,
+  ids: readonly string[],
+  on: boolean,
+  limit: number = MAX_SELECTION
+): Set<string> {
+  const next = new Set(prev);
+  for (const id of ids) {
+    if (!on) next.delete(id);
+    else if (next.size < limit) next.add(id);
+  }
+  return next;
+}
+
+/**
+ * Whether a group's checkbox click adds or removes.
+ *
+ * Adds while it can still add something: none of the group selected, or part
+ * of it with room left under the limit. Otherwise removes the group's
+ * selected ids. Driving it from "is every id selected" alone left a group
+ * larger than the limit stuck: its first click filled the selection, `all`
+ * stayed false, and every later click tried to add again and changed nothing.
+ */
+export function groupClickAdds(
+  selected: ReadonlySet<string>,
+  ids: readonly string[],
+  limit: number = MAX_SELECTION
+): boolean {
+  const some = ids.some((id) => selected.has(id));
+  const missing = ids.some((id) => !selected.has(id));
+  return !some || (missing && selected.size < limit);
+}
+
+/**
+ * True when a failed delete leaves the confirmation describing a scope that
+ * may no longer exist: atuin may have removed entries before failing. The
+ * server says so with `outcomeUnknown`; a known failure removed nothing, so
+ * the confirmation still holds.
+ */
+export function dropsConfirmation(err: unknown): boolean {
+  if (!(err instanceof HttpError)) return false;
+  const body = err.body;
+  return typeof body === "object" && body !== null && "outcomeUnknown" in body && body.outcomeUnknown === true;
+}
+
+/** The toast for a delete the server answered with 2xx. */
+export function describeDelete(body: DeleteResult): string {
+  return (
+    `Deleted ${body.deleted} of ${body.total} command${body.total === 1 ? "" : "s"} ` +
+    `(${body.removedRows.toLocaleString()} entries)` +
+    (body.alreadyGone > 0 ? `; ${body.alreadyGone} already gone` : "") +
+    (body.refused.length > 0 ? `; ${body.refused.length} not deleted:\n${describeRefused(body.refused)}` : ".")
+  );
 }
 
 /** Most refusals a toast names; the rest are counted. */
@@ -141,6 +222,14 @@ export function SecretsPage() {
     void runScan();
   }, [runScan]);
 
+  // A delete started by an earlier instance of this page (see
+  // secretsDeleted) or by this one: rescan either way.
+  useEffect(() => {
+    const onDeleted = () => void runScan();
+    secretsDeleted.addEventListener("deleted", onDeleted);
+    return () => secretsDeleted.removeEventListener("deleted", onDeleted);
+  }, [runScan]);
+
   function toggle(id: string) {
     changeSelection((prev) => {
       const next = new Set(prev);
@@ -151,14 +240,13 @@ export function SecretsPage() {
   }
 
   function toggleGroup(group: Group, on: boolean) {
-    changeSelection((prev) => {
-      const next = new Set(prev);
-      for (const f of group.findings) {
-        if (on) next.add(f.id);
-        else next.delete(f.id);
-      }
-      return next;
-    });
+    changeSelection((prev) =>
+      selectGroup(
+        prev,
+        group.findings.map((f) => f.id),
+        on
+      )
+    );
   }
 
   async function requestPreview() {
@@ -192,17 +280,17 @@ export function SecretsPage() {
           expectedCommands: preview.deletable,
           expectedFingerprint: preview.fingerprint,
         },
-        { expect: hasNumber("deleted", "removedRows", "total") }
+        { expect: hasNumber("deleted", "alreadyGone", "removedRows", "total") }
       );
-      push(
-        body.refused.length > 0 ? "error" : "success",
-        `Deleted ${body.deleted} of ${body.total} command${body.total === 1 ? "" : "s"} ` +
-          `(${body.removedRows.toLocaleString()} entries)` +
-          (body.refused.length > 0 ? `; ${body.refused.length} not deleted:\n${describeRefused(body.refused)}` : ".")
-      );
+      push(body.refused.length > 0 ? "error" : "success", describeDelete(body));
+      // The ids just deleted name nothing now; the confirmation must not stay
+      // armed while the rescan runs.
+      changeSelection(() => new Set());
       // The rescan is what makes a partial run retryable: whatever was not
       // deleted is listed again under a live id, to select and preview afresh.
-      await runScan();
+      // Signalled rather than called, so it reaches the page on screen even
+      // if that is not this instance.
+      secretsDeleted.dispatchEvent(new Event("deleted"));
     } catch (err) {
       if (err instanceof HttpError && err.status === 409) {
         // Not a failure: the scope moved. Show the new numbers and ask again,
@@ -215,7 +303,10 @@ export function SecretsPage() {
         return;
       }
       // A deletion that did not happen must never clear the selection as
-      // though it had.
+      // though it had. One that may have half happened drops the
+      // confirmation, though: its counts may be stale, and the next click
+      // must fetch a fresh preview rather than resubmit them.
+      if (dropsConfirmation(err)) changeSelection((prev) => prev);
       push("error", errorMessage(err, "Delete failed."));
     } finally {
       deletingRef.current = false;
@@ -223,7 +314,7 @@ export function SecretsPage() {
     }
   }
 
-  const blocked = preview?.items.filter((i) => i.overmatches > 0) ?? [];
+  const blocked = preview?.items.filter((i) => i.overmatches > 0 || i.refusal !== undefined) ?? [];
   // Stated and enforced here rather than trimmed silently: a delete that
   // quietly covered only part of the selection would read as all of it.
   const overLimit = selected.size - MAX_SELECTION;
@@ -239,7 +330,8 @@ export function SecretsPage() {
           Commands in history that contain a credential, found with atuin's own secret patterns —
           what a current atuin client would have refused to record. Values are masked here and
           never sent to the browser. Deleting removes every occurrence of a command, on every synced
-          machine.
+          machine. One delete takes up to {MAX_SELECTION} commands, since each is checked against the
+          whole history; a group's checkbox selects its most repeated ones first.
         </p>
       </div>
 
@@ -281,10 +373,16 @@ export function SecretsPage() {
               {selected.size} command{selected.size === 1 ? "" : "s"} selected
             </span>
             <span className="flex-1" />
-            {overLimit > 0 && (
+            {overLimit > 0 ? (
               <span className="text-xs text-danger" role="status">
                 One delete takes at most {MAX_SELECTION} commands; deselect {overLimit}.
               </span>
+            ) : (
+              selected.size === MAX_SELECTION && (
+                <span className="text-xs text-ink-muted" role="status">
+                  One delete takes at most {MAX_SELECTION} commands; delete these, then select more.
+                </span>
+              )
             )}
             {!preview ? (
               <button
@@ -338,10 +436,14 @@ export function SecretsPage() {
               )}
               {blocked.map((b) => (
                 <li key={b.id}>
-                  Skipped <code className="font-mono break-all">{b.masked}</code>: atuin can only delete
-                  by prefix, and that would also remove {b.overmatches} other entr
-                  {b.overmatches === 1 ? "y" : "ies"} (longer commands, case variants or wildcard
-                  matches).
+                  Skipped <code className="font-mono break-all">{b.masked}</code>:{" "}
+                  {b.refusal ?? (
+                    <>
+                      atuin can only delete by prefix, and that would also remove {b.overmatches} other
+                      entr{b.overmatches === 1 ? "y" : "ies"} (longer commands, case variants or wildcard
+                      matches).
+                    </>
+                  )}
                 </li>
               ))}
             </ul>
@@ -368,7 +470,7 @@ export function SecretsPage() {
                   // Partial selections would read as "none" without this.
                   if (el) el.indeterminate = some && !all;
                 }}
-                onChange={() => toggleGroup(group, !all)}
+                onChange={() => toggleGroup(group, groupClickAdds(selected, ids))}
                 aria-label={`Select every ${group.pattern} command`}
                 className="cursor-pointer"
               />

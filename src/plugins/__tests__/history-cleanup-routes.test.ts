@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { Elysia } from "elysia";
 import { apiPlugin } from "../routeApi";
 import { appPlugin } from "../routeApp";
+import { MAX_COMMAND_BATCH } from "../../services/exact-delete";
 
 /**
  * Composed as server.ts does and driven through `handle`, so no port is bound
@@ -37,4 +38,36 @@ describe("history & cleanup routes require the token", () => {
       expect(res.status).toBe(401);
     });
   }
+});
+
+describe("batch previews and deletes are bounded", () => {
+  // Validation runs before the token guard, so the bound is observable here
+  // without one: each command costs a full scan of history (MAX_COMMAND_BATCH).
+  const ids = (n: number) => Array.from({ length: n }, (_, i) => `0190f2a0${i}`);
+
+  test.each(["/api/secrets/preview", "/api/secrets/delete"])("%s refuses one id past the limit", async (path) => {
+    const body = { expectedTotal: 1, expectedCommands: 1, expectedFingerprint: "f" };
+    const at = await app.handle(new Request(`http://localhost${path}`, json("POST", { ...body, ids: ids(MAX_COMMAND_BATCH) })));
+    const over = await app.handle(new Request(`http://localhost${path}`, json("POST", { ...body, ids: ids(MAX_COMMAND_BATCH + 1) })));
+    expect(at.status).toBe(401);
+    expect(over.status).toBe(422);
+  });
+
+  test.each(["/api/history/preview-batch", "/api/history/delete-batch"])(
+    "%s refuses one command past the limit",
+    async (path) => {
+      const commands = (n: number) => Array.from({ length: n }, (_, i) => `cmd-${i}`);
+      const at = await app.handle(new Request(`http://localhost${path}`, json("POST", { commands: commands(MAX_COMMAND_BATCH) })));
+      const over = await app.handle(new Request(`http://localhost${path}`, json("POST", { commands: commands(MAX_COMMAND_BATCH + 1) })));
+      expect(at.status).toBe(401);
+      expect(over.status).toBe(422);
+    }
+  );
+
+  test("a purge round cannot ask for more commands than one delete takes", async () => {
+    const at = await app.handle(new Request(`http://localhost/api/history/analysis/x/commands?limit=${MAX_COMMAND_BATCH}`));
+    const over = await app.handle(new Request(`http://localhost/api/history/analysis/x/commands?limit=${MAX_COMMAND_BATCH + 1}`));
+    expect(at.status).toBe(401);
+    expect(over.status).toBe(422);
+  });
 });
