@@ -65,6 +65,21 @@ describe("parseDbUri", () => {
     expect(parseDbUri("sqlite::memory:")?.kind).toBe("unsupported");
   });
 
+  test("?mode=memory is in-memory even though it names a file", () => {
+    // sqlx keeps this database in process memory; a file of that name, if one
+    // exists, is not the server's data and must not be opened.
+    for (const q of ["mode=memory", "cache=shared&mode=memory", "mode=MEMORY", "mode=%6Demory"]) {
+      expect(parseDbUri(`sqlite:///config/atuin.db?${q}`)?.kind).toBe("unsupported");
+    }
+    // File modes still resolve to the file.
+    for (const q of ["mode=rwc", "mode=ro", "mode=rw"]) {
+      expect(parseDbUri(`sqlite:///config/atuin.db?${q}`)).toEqual({
+        kind: "sqlite",
+        path: "/config/atuin.db",
+      });
+    }
+  });
+
   test("garbage is null, so the search can continue", () => {
     expect(parseDbUri("")).toBeNull();
     expect(parseDbUri("/just/a/path.db")).toBeNull();

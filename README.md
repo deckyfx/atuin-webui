@@ -84,7 +84,12 @@ so the path is configured once, for both services. If the variable isn't
 shared, it reads `db_uri` from `/config/server.toml`, then falls back to
 `/config/atuin.db`. If `ATUIN_DB_URI` and `server.toml` name different
 databases, the dashboard refuses to pick one: which wins depends on the server
-version (`server.toml` before atuin v18.24.2, the environment since). Both
+version (`server.toml` before atuin v18.24.2, the environment since). The two
+paths are compared exactly as written, so `/config/./atuin.db` and
+`/config/atuin.db` also count as a conflict: spell the path the same way in
+both. `ATUIN_SERVER_DB_PATH` (or the legacy `ATUIN_DB_PATH`) overrides all of
+this, conflict check included, so set it only when you are sure which file the
+server uses. Both
 containers run as uid 1000, so keep the server's data
 directory owned by 1000. A Postgres-backed server is detected and reported, but
 the admin pages read SQLite only.

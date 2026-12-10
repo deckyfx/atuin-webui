@@ -98,10 +98,20 @@ export function parseDbUri(uri: string): ParsedDbUri | null {
 
   if (scheme === "sqlite") {
     const rest = trimmed.slice("sqlite:".length).replace(/^\/\//, "");
-    const name = decodePercentEscapes(rest.split("?")[0] ?? "");
-    // `sqlite::memory:` is a real sqlx form, but an in-memory database lives
-    // and dies inside the server process: there is no file to open.
-    if (!name || name === ":memory:") return { kind: "unsupported", scheme: "sqlite (in-memory)" };
+    const queryAt = rest.indexOf("?");
+    const name = decodePercentEscapes(queryAt === -1 ? rest : rest.slice(0, queryAt));
+    // The query is read, not just dropped: `?mode=memory` names a file but
+    // tells sqlx to keep the database in process memory, so the file (if one
+    // exists) is not the server's data, and opening it read-write would let a
+    // session revoke "succeed" against the wrong database. File modes such as
+    // rwc, rw and ro are fine.
+    const query = new URLSearchParams(queryAt === -1 ? "" : rest.slice(queryAt + 1));
+    const inMemory = query.getAll("mode").some((m) => m.trim().toLowerCase() === "memory");
+    // `sqlite::memory:` is the other sqlx spelling of the same thing: an
+    // in-memory database lives and dies inside the server process.
+    if (!name || name === ":memory:" || inMemory) {
+      return { kind: "unsupported", scheme: "sqlite (in-memory)" };
+    }
     if (!isAbsolute(name)) {
       return { kind: "unsupported", scheme: `sqlite with a relative path ("${name}")` };
     }
