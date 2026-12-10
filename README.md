@@ -9,12 +9,14 @@ A web dashboard for [Atuin](https://atuin.sh) shell history and its self-hosted
 sync server.
 
 - **Your history**: totals, daily activity, most-run commands, per-machine breakdown.
-- **Analysis**: command categories and near-duplicate detection.
-- **Search and clean up**: filter history, delete commands in batches, and prune by
-  rule, always previewed before anything is deleted. Every deletion is recorded
-  in an audit log.
-- **Sync-server admin**: users, sessions and per-day sync activity, read from the
-  server's database.
+- **Analysis and Insights**: command categories, near-duplicates, time-of-day
+  and weekday patterns, failure rates, and human vs AI-agent commands.
+- **Search and clean up**: filter history by host, session, directory, date
+  and author, see a command in its session context, delete in batches, prune by
+  rule, and purge leaked secrets, always previewed before anything is deleted.
+  Every deletion is recorded in an audit log.
+- **Sync-server admin**: users, sessions, per-day sync activity, and per-host
+  sync health that flags machines which have gone quiet.
 - **Doctor**: checks the environment and fixes what it can, including downloading
   the atuin client.
 
@@ -28,6 +30,8 @@ sync or encryption.
 |---|---|
 | ![History: searchable, host-filterable list of commands with directory, duration and exit code](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/history.webp) | ![Analysis: history composition by category, and near-duplicate clusters at a chosen similarity](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/analysis.webp) |
 | **History.** Search, filter by machine, select commands and delete them in a batch after a preview. | **Analysis.** What the history is made of (agent output, multi-line scripts, exact duplicates, trivial lookups, `cd`, interrupted commands) and near-duplicates at an adjustable similarity, each with a purge. |
+| ![Insights: KPIs, commands by local hour and weekday, and the human/agent split](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/insights.webp) | ![Secrets: commands holding a credential, grouped by pattern, with every value masked](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/secrets.webp) |
+| **Insights.** Busiest day and hour, unique-command share, time spent in commands, an hour × weekday heatmap and failure rates, bucketed in your own timezone (DST-correct). Split by human vs AI-agent commands where atuin recorded the author. Most-run commands are normalised exactly like `atuin stats`, honouring your `[stats]` config. | **Secrets.** Scans history with atuin's own secret patterns, the ones a current client refuses to record, and lets you purge matches through the same preview → confirm → audit flow. Values are masked server-side and never sent to the browser. |
 | ![Batch Prune: a rule previewed before deletion, showing the matching commands and the entry count](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/prune-preview.webp) | ![Doctor: every check passing, with the paths in use](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/doctor.webp) |
 | **Batch Prune.** One-click purges of the noisiest commands, rules by prefix, substring or fuzzy match with an optional age limit, and duplicate removal. The preview runs the same `atuin search` the delete will. | **Doctor.** The atuin binary, the client's history database, the sync login, the dashboard's own database and the sync-server database, each checked separately. |
 | ![Users: sync-server accounts with session and record counts](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/users.webp) | ![Activity: records synced to the server per day](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/activity.webp) |

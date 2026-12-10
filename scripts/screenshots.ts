@@ -66,6 +66,16 @@ const SHOTS: Shot[] = [
   { name: "overview-light", route: "overview", theme: "light" },
   { name: "overview-dark", route: "overview", theme: "dark" },
   { name: "history", route: "history/list", theme: "dark" },
+  { name: "insights", route: "insights", theme: "dark" },
+  {
+    name: "secrets",
+    route: "secrets",
+    theme: "dark",
+    // The scan runs on mount; wait for its result rather than the skeleton.
+    act: async (page) => {
+      await page.getByText("Commands scanned").waitFor();
+    },
+  },
   {
     name: "analysis",
     route: "analysis",

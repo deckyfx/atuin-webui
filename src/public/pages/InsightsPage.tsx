@@ -112,7 +112,7 @@ export function InsightsPage() {
   const o = failures?.overall;
 
   return (
-    <div className="p-8 space-y-6">
+    <div className="p-4 sm:p-8 space-y-6">
       <header className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold text-ink">Insights</h1>

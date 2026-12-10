@@ -185,7 +185,7 @@ export function SecretsPage() {
   const blocked = preview?.items.filter((i) => i.overmatches > 0) ?? [];
 
   return (
-    <div className="p-8 space-y-6">
+    <div className="p-4 sm:p-8 space-y-6">
       <div>
         <h1 className="text-2xl font-bold text-ink mb-1 flex items-center gap-2">
           <ShieldAlert size={22} className="text-ink-muted" aria-hidden="true" />
