@@ -20,9 +20,17 @@ export interface ExactScope {
 export interface ExactDeleteResult {
   command: string;
   ok: boolean;
-  /** Entries removed: the scope checked immediately before the delete. 0 unless ok. */
+  /**
+   * Entries removed: the scope checked immediately before the delete. 0 unless
+   * ok, and 0 when atuin found nothing left to delete.
+   */
   removed: number;
   message?: string;
+  /**
+   * Skipped because the scope moved after it was confirmed (only possible
+   * with `expected`): a fresh preview, not a retry, is the remedy.
+   */
+  scopeChanged?: boolean;
 }
 
 /**
@@ -104,10 +112,16 @@ export class ExactDelete {
    * check and the CLI's own LIKE delete are separate statements in separate
    * processes. An entry matching the command that lands in between — typed in
    * a shell on this machine, or written by `atuin sync` or the daemon — is
-   * deleted without having been counted. The window is the time to spawn the
-   * CLI and run its query, typically well under a second. atuin offers no
-   * delete-by-id or compare-and-delete to close it, so it is narrowed (scope
-   * re-read per command, right before its delete), not eliminated.
+   * deleted without having been counted. The window is not only the CLI's
+   * first query: `atuin search --delete` repeats its search after every
+   * deletion pass until one comes back empty (atuin v18.25.1,
+   * crates/atuin/src/command/client/search.rs, the `while !entries.is_empty()`
+   * loop), so a match arriving while the confirmed rows are being deleted is
+   * swept up by the next pass. The window therefore lasts until the CLI exits,
+   * typically well under a second, and `removed` reports the rows this check
+   * counted, not any picked up that way. atuin offers no delete-by-id or
+   * compare-and-delete to close it, so it is narrowed (scope re-read per
+   * command, right before its delete), not eliminated.
    */
   static async run(
     commands: readonly string[],
@@ -137,6 +151,9 @@ export class ExactDelete {
           command,
           ok: false,
           removed: 0,
+          // A confirmed command was deletable when confirmed, so an
+          // overmatch now is drift since then, not a standing refusal.
+          scopeChanged: options.expected?.has(command) || undefined,
           message:
             `Refusing: atuin's prefix delete would also remove ${scope.overmatches} ` +
             `other entr${scope.overmatches === 1 ? "y" : "ies"} (longer commands, case ` +
@@ -151,6 +168,7 @@ export class ExactDelete {
           command,
           ok: false,
           removed: 0,
+          scopeChanged: true,
           message: `Skipped: ${scope.matched} entries now, ${confirmed} when confirmed. Preview again.`,
         });
         continue;
@@ -169,12 +187,21 @@ export class ExactDelete {
           searchMode: "prefix",
           filterMode: "global",
         });
-        if (res.ok) removedRows += scope.matched;
+        // atuin finding nothing is still `ok` (retrying is safe), but the rows
+        // the scope check counted went some other way — deleted on another
+        // machine and synced in between. Counting them here would put
+        // removals in the audit log and the response that this call never made.
+        const removed = res.ok && !res.nothingMatched ? scope.matched : 0;
+        removedRows += removed;
         results.push({
           command,
           ok: res.ok,
-          removed: res.ok ? scope.matched : 0,
-          message: res.ok ? undefined : (res.stderr || "").trim(),
+          removed,
+          message: res.ok
+            ? res.nothingMatched
+              ? "Already gone: atuin found nothing to delete."
+              : undefined
+            : (res.stderr || "").trim(),
         });
       } catch (err) {
         // deleteMatching is written not to throw; if it ever does, the CLI

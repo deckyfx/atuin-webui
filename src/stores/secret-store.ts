@@ -64,6 +64,28 @@ export interface SecretPreview {
   }>;
   /** Ids that no longer name a live command holding a credential. */
   missing: string[];
+  /**
+   * Opaque digest of which commands are deletable and at what count, returned
+   * with the confirmation so the delete runs only on the scope shown.
+   */
+  fingerprint: string;
+}
+
+/**
+ * Digest of a preview's per-command outcome: deletable with its count, or
+ * blocked.
+ *
+ * The totals alone are not enough to bind a confirmation: if A was deletable
+ * and B blocked at preview, and sync swaps that before the confirm, both
+ * totals still match and B — shown as skipped — would be deleted. Built from
+ * ids and counts only, never command text: a hash of a short password is a
+ * guessable copy of it.
+ */
+function previewFingerprint(items: SecretPreview["items"]): string {
+  const outcome = items
+    .map((i) => [i.id, i.overmatches === 0 ? i.matched : -1] as const)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return new Bun.CryptoHasher("sha256").update(JSON.stringify(outcome)).digest("hex");
 }
 
 /** Upper bound on findings returned by a scan; the UI lists them all. */
@@ -215,7 +237,13 @@ export class SecretStore {
     }
 
     return {
-      preview: { total, deletable: deletable.length, items, missing },
+      preview: {
+        total,
+        deletable: deletable.length,
+        items,
+        missing,
+        fingerprint: previewFingerprint(items),
+      },
       deletable,
     };
   }

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   DEFAULT_STATS_SETTINGS,
+  compareCodePoints,
   computeTopCommands,
   interestingCommand,
   isIgnored,
@@ -126,6 +127,31 @@ describe("isIgnored", () => {
   });
 });
 
+describe("Rust-compatible details", () => {
+  test("U+0085 is trimmed as Rust's trim() does, so an ignored command stays ignored", () => {
+    const s = { ...DEFAULT_STATS_SETTINGS, ignoredCommands: ["echo"] };
+    expect(isIgnored(s, "\u0085echo hi")).toBe(true);
+    // U+FEFF is not Rust whitespace, so it is not trimmed away.
+    expect(isIgnored(s, "\uFEFFecho hi")).toBe(false);
+  });
+
+  test("ties order by code point, as Rust orders strings", () => {
+    // Fullwidth g (U+FF47) is below U+1F680 by code point, above it in UTF-16.
+    expect(compareCodePoints("\uFF47it", "\u{1F680}")).toBeLessThan(0);
+    expect(compareCodePoints("a", "b")).toBeLessThan(0);
+    expect(compareCodePoints("ab", "a")).toBeGreaterThan(0);
+    const top = computeTopCommands(
+      DEFAULT_STATS_SETTINGS,
+      [
+        { command: "\u{1F680}", count: 1 },
+        { command: "\uFF47it", count: 1 },
+      ],
+      1
+    ).top;
+    expect(top.map((c) => c.command)).toEqual(["\uFF47it"]);
+  });
+});
+
 describe("computeTopCommands", () => {
   test("normalises prefixes, keeps subcommands, and drops ignored", () => {
     const s = { ...DEFAULT_STATS_SETTINGS, ignoredCommands: ["cd"] };
@@ -207,6 +233,13 @@ describe("parseStatsSettings", () => {
     const r = parseStatsSettings('[stats]\ncommon_prefix = "sudo"\n');
     expect(r.settings.commonPrefix).toEqual(DEFAULT_STATS_SETTINGS.commonPrefix);
     expect(r.invalidKeys).toEqual(["common_prefix"]);
+    // Nothing from the file was applied, so it is not labelled as config.
+    expect(r.source).toBe("defaults");
+  });
+
+  test("an empty [stats] table is the defaults; an empty list is still config", () => {
+    expect(parseStatsSettings("[stats]\n").source).toBe("defaults");
+    expect(parseStatsSettings("[stats]\ncommon_prefix = []\n").source).toBe("config");
   });
 
   test("unparseable TOML falls back without throwing", () => {

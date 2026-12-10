@@ -85,6 +85,18 @@ describe("maskSecrets", () => {
     );
   });
 
+  test("masks an unquoted value through its escaped spaces, keeping what follows", () => {
+    const command = String.raw`export AWS_SESSION_TOKEN=demo\ phrase && echo done`;
+    expect(maskSecrets(command)).toBe("export AWS_SESSION_TOKEN=**** && echo done");
+    // The audit log and the Secrets list show redactCommand, which starts here.
+    expect(redactCommand(command)).not.toContain("phrase");
+    expect(redactCommand(command)).toContain("&& echo done");
+    // An escaped backslash ends the value as it always did.
+    expect(maskSecrets(String.raw`export AWS_SESSION_TOKEN=demo\\ next`)).toBe(
+      "export AWS_SESSION_TOKEN=**** next"
+    );
+  });
+
   test("masks a quoted value with spaces whole", () => {
     expect(maskSecrets('atuin login -k "lots of random words"')).toBe("atuin login -k ****");
   });

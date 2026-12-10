@@ -72,6 +72,25 @@ for (const modern of [true, false]) {
       else expect(agent).toHaveLength(7);
     });
 
+    if (modern) {
+      test("author filter classifies a row without a kind as Insights does", async () => {
+        const db2 = historyFixture(
+          [
+            { id: "k0", at: T0, command: "ls", authorKind: null, author: "codex", hostname: "box:me" },
+            { id: "k9", at: T0 + 1, command: "ls", authorKind: 9, author: "jane", hostname: "box:me" },
+            { id: "k2", at: T0 + 2, command: "ls", authorKind: 2 },
+          ],
+          true
+        );
+        const q = async (author: "agent" | "human") =>
+          (await searchHistory(db2, { author })).rows.map((r) => r.id);
+        // NULL kind with a known agent name is an agent's; an unknown kind
+        // falls back to the name too, and "jane" is human.
+        expect(await q("agent")).toEqual(["k2", "k0"]);
+        expect(await q("human")).toEqual(["k9"]);
+      });
+    }
+
     test("filters combine", async () => {
       expect(await ids({ search: "git", session: "s1", cwdPrefix: "/home/u/proj" })).toEqual([
         "a5",

@@ -3,6 +3,7 @@ import type { SQL } from "drizzle-orm";
 import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import { clientHistory } from "../db/history-schema";
 import type * as historySchema from "../db/history-schema";
+import { agentPredicate } from "./insights-store";
 
 /** A handle on a client history.db; the live one, or a fixture in tests. */
 export type HistoryDb = BunSQLiteDatabase<typeof historySchema>;
@@ -64,6 +65,8 @@ export interface HistoryListPage {
 
 export interface HistoryCapabilities {
   authorKind: boolean;
+  /** The `author` name column, which the human/agent fallback reads. */
+  author: boolean;
 }
 
 /** The commands around one entry, in the same shell session on the same host. */
@@ -88,7 +91,7 @@ export function historyCapabilities(db: HistoryDb): HistoryCapabilities {
   const columns = db
     .all<{ name: string }>(sql`PRAGMA table_info(history)`)
     .map((c) => c.name);
-  return { authorKind: columns.includes("author_kind") };
+  return { authorKind: columns.includes("author_kind"), author: columns.includes("author") };
 }
 
 /** Milliseconds to atuin's nanoseconds, as an exact integer. A double loses
@@ -132,7 +135,16 @@ export function historyWhere(filters: HistoryFilters, caps: HistoryCapabilities)
   // Dropped rather than failing when the column is absent: the UI does not
   // offer the filter then, and an old link carrying it should still load.
   if (filters.author && caps.authorKind) {
-    conds.push(sql`author_kind = ${AUTHOR_KIND[filters.author]}`);
+    if (caps.author) {
+      // Insights' classification, not `author_kind = n`: rows with no kind
+      // (older clients) or a kind newer than this code fall back to the
+      // author name there, and an equality test here dropped them from both
+      // filters while Insights counted them.
+      const agent = agentPredicate("kind");
+      conds.push(sql.raw(filters.author === "agent" ? agent : `not ${agent}`));
+    } else {
+      conds.push(sql`author_kind = ${AUTHOR_KIND[filters.author]}`);
+    }
   }
   return and(...conds);
 }

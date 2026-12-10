@@ -170,9 +170,13 @@ export function DashboardPage() {
           // Counted as `atuin stats` counts them, so the two agree: prefixes
           // like sudo dropped, `git commit` kept whole, ignored commands out.
           sub={
-            top?.settings.source === "config"
+            (top?.settings.source === "config"
               ? "Normalised like `atuin stats`, using your [stats] config"
-              : "Normalised like `atuin stats`, with its default [stats] settings"
+              : "Normalised like `atuin stats`, with its default [stats] settings") +
+            // Named, so a mistyped key does not look like it was applied.
+            (top && top.settings.invalidKeys.length > 0
+              ? ` (ignored: ${top.settings.invalidKeys.join(", ")})`
+              : "")
           }
         >
           {topError ? (

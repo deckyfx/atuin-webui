@@ -108,6 +108,9 @@ export function SyncHealth() {
           </h2>
           <p className="text-ink-subtle text-sm mt-0.5">
             Per host and record type: count, newest index, last record and encrypted size.
+            {/* A snapshot: "stale" is judged at this moment and not refreshed
+                while the page stays open, so say when that was. */}
+            {data && <> Measured {formatWhen(data.asOf)}.</>}
           </p>
         </div>
         <label htmlFor={inputId} className="flex items-center gap-2 text-xs text-ink-subtle">

@@ -184,9 +184,11 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         exit: t.Optional(t.Numeric()),
         session: t.Optional(t.String({ maxLength: 128 })),
         cwd: t.Optional(t.String({ maxLength: 4096 })),
-        // Epoch milliseconds; `to` is exclusive.
-        from: t.Optional(t.Numeric({ minimum: 0 })),
-        to: t.Optional(t.Numeric({ minimum: 0 })),
+        // Whole epoch milliseconds; `to` is exclusive. Integer, not Numeric:
+        // the store converts to nanoseconds by truncating, so `from=1.5`
+        // would silently mean 1 and admit a row at 1.2ms.
+        from: t.Optional(t.Integer({ minimum: 0 })),
+        to: t.Optional(t.Integer({ minimum: 0 })),
         author: t.Optional(t.Union([t.Literal("human"), t.Literal("agent")])),
         sort: t.Optional(t.Union([t.Literal("time"), t.Literal("duration")])),
         limit: t.Optional(t.Numeric({ minimum: 1, maximum: 500 })),
@@ -240,7 +242,8 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         succeeded: res.ok,
         // Zero on any failure, not only a refusal: a delete that errored
         // removed nothing, and recording the previewed count would overstate it.
-        matchedCount: res.ok ? matched : 0,
+        // Likewise when atuin found nothing left to delete.
+        matchedCount: res.ok && !res.nothingMatched ? matched : 0,
         output: (res.stdout || res.stderr).trim(),
       });
 
@@ -728,7 +731,9 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
     },
     {
       params: t.Object({ id: historyIdSchema }),
-      query: t.Object({ n: t.Optional(t.Numeric({ minimum: 1, maximum: 50 })) }),
+      // Integer: `n` becomes a LIMIT, and SQLite rejects `LIMIT 2.5` with a
+      // datatype mismatch, which would surface as a 500 rather than a 422.
+      query: t.Object({ n: t.Optional(t.Integer({ minimum: 1, maximum: 50 })) }),
     }
   )
   // The scanner's responses carry masked text and opaque ids only; the raw
@@ -746,8 +751,12 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       // it moved: history keeps arriving, and a command that gained entries
       // (or lost its last one) since the preview would otherwise be deleted
       // at a scope the user never saw.
+      // The fingerprint binds the confirmation to *which* commands were
+      // deletable at what count; matching totals alone let a swap between a
+      // deletable and a blocked command through. See previewFingerprint.
       const { preview, deletable } = await SecretStore.preview(body.ids);
       if (
+        preview.fingerprint !== body.expectedFingerprint ||
         preview.total !== body.expectedTotal ||
         preview.deletable !== body.expectedCommands
       ) {
@@ -800,6 +809,18 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         output: refused.map((r) => `${r.masked}: ${r.message}`).join("\n"),
       });
 
+      // Every command skipped because its scope moved between the check
+      // above and its own final check: the same situation as the 409 above,
+      // caught later, so it gets the same answer. The browser replaces its
+      // confirmation only from a 409 carrying a fresh preview; a 500 here
+      // left the stale one armed.
+      if (deleted === 0 && results.every((r) => r.scopeChanged)) {
+        set.status = 409;
+        return {
+          message: "These commands changed while being deleted. Nothing was removed; review and confirm again.",
+          preview: (await SecretStore.preview(body.ids)).preview,
+        };
+      }
       // Consistent with /history/delete-batch: nothing removed is a failure
       // on the status line, not a 2xx that reads as "done".
       if (deleted === 0) {
@@ -819,6 +840,7 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         ids: secretIdsSchema,
         expectedTotal: t.Integer({ minimum: 0 }),
         expectedCommands: t.Integer({ minimum: 0 }),
+        expectedFingerprint: t.String({ minLength: 1, maxLength: 128 }),
       }),
     }
   )

@@ -87,3 +87,33 @@ describe("SecretStore.scan", () => {
     expect(scan.groups.flatMap((g) => g.findings)).toHaveLength(1);
   });
 });
+
+describe("SecretStore.preview fingerprint", () => {
+  // Two secret commands, one copy each. Which of them is blocked by a longer
+  // command decides the fingerprint; the totals cannot tell the two apart.
+  const a = `export AWS_SESSION_TOKEN=${"A".repeat(12)}`;
+  const b = `export AWS_SESSION_TOKEN=${"B".repeat(12)}`;
+  const fixture = (blocked: string) =>
+    historyFixture(
+      [
+        { id: "a1", at: T0, command: a },
+        { id: "b1", at: T0 + 1, command: b },
+        { id: "x1", at: T0 + 2, command: `${blocked} && echo more` },
+      ],
+      true
+    );
+
+  test("a swap between a deletable and a blocked command changes it, though the totals match", async () => {
+    const before = (await SecretStore.preview(["a1", "b1"], fixture(b))).preview;
+    const after = (await SecretStore.preview(["a1", "b1"], fixture(a))).preview;
+    expect([before.total, before.deletable]).toEqual([after.total, after.deletable]);
+    expect(before.fingerprint).not.toBe(after.fingerprint);
+  });
+
+  test("is stable for the same scope and carries no command text", async () => {
+    const one = (await SecretStore.preview(["a1", "b1"], fixture(b))).preview;
+    const two = (await SecretStore.preview(["b1", "a1"], fixture(b))).preview;
+    expect(one.fingerprint).toBe(two.fingerprint);
+    expect(one.fingerprint).toMatch(/^[0-9a-f]{64}$/);
+  });
+});

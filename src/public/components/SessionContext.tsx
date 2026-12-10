@@ -25,8 +25,12 @@ interface Props {
   entryId: string | null;
   /** Runs once the dialog has closed, by any means (button, Esc, back gesture). */
   onClose: () => void;
-  /** Narrows the history list to this session. */
-  onFilterSession: (session: string) => void;
+  /**
+   * Narrows the history list to this session on this host. Both, because the
+   * dialog scopes a session to its host (history-query.ts, sessionContext),
+   * and a session id synced from two machines would otherwise list both.
+   */
+  onFilterSession: (session: string, hostname: string) => void;
   /** Commands each side of the entry. */
   span?: number;
 }
@@ -112,7 +116,7 @@ export function SessionContext({ entryId, onClose, onFilterSession, span = 10 }:
             <button
               type="button"
               onClick={() => {
-                onFilterSession(data.anchor.session);
+                onFilterSession(data.anchor.session, data.anchor.hostname);
                 dialogRef.current?.close();
               }}
               className="inline-flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1.5 text-xs text-ink-muted hover:bg-hover hover:text-ink"

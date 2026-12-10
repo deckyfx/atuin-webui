@@ -18,6 +18,26 @@ export function atuinSettingOverrides(): Record<string, string> {
   const sync = envConfig.SYNC_ADDRESS?.trim();
   return sync ? { ATUIN_SYNC_ADDRESS: sync } : {};
 }
+
+/**
+ * Points the CLI at the history.db the dashboard itself reads.
+ *
+ * Every delete is previewed and guarded against {@link envConfig.HISTORY_DB_PATH}
+ * (ExactDelete.scope, the Secrets preview), but atuin opens its `db_path`
+ * setting, which config.toml can move elsewhere (atuin v18.25.1,
+ * crates/atuin/src/command/client.rs: `Sqlite::new(&settings.db_path, ...)`).
+ * With the two apart, the guard would check one database while the CLI
+ * searched, and deleted by id from, another. `ATUIN_DB_PATH` overrides
+ * config.toml the same way ATUIN_SYNC_ADDRESS does. With the default config
+ * it names the path atuin would have used anyway.
+ *
+ * Unrelated to the dashboard's own ATUIN_DB_PATH (the sync server's database,
+ * see envConfig.SERVER_DB_PATH): that is never forwarded, and this value is
+ * set in the child's environment only.
+ */
+export function atuinPathPins(): Record<string, string> {
+  return { ATUIN_DB_PATH: envConfig.HISTORY_DB_PATH };
+}
 import { resolveAtuinBin } from "./atuin-binary";
 
 /** Matching strategy passed to `atuin search --search-mode`. */
@@ -73,6 +93,12 @@ export interface CommandResult {
   exitCode: number;
   /** False when stdout was cut short by the size cap or a read error. */
   stdoutComplete?: boolean;
+  /**
+   * True when `ok` only means "atuin found nothing to act on": a delete that
+   * matched nothing is reported as success so a retry is safe, but it removed
+   * nothing, and a caller counting rows must not count it.
+   */
+  nothingMatched?: boolean;
 }
 
 /**
@@ -186,6 +212,7 @@ export class AtuinCli {
       ATUIN_SESSION: await this.session(),
       ATUIN_CONFIG_DIR: envConfig.CLIENT_CONFIG_DIR,
       XDG_DATA_HOME: envConfig.XDG_DATA_HOME,
+      ...atuinPathPins(),
       ...atuinSettingOverrides(),
     };
   }
@@ -407,8 +434,9 @@ export class AtuinCli {
   static async deleteMatching(rule: SearchRule): Promise<CommandResult> {
     const res = await this.run(this.searchArgs(rule, ["--delete", "--include-duplicates"]));
     // A delete that removed nothing because there was nothing to remove is a
-    // success, not a failure to report to the user.
-    return this.matchedNothing(res) ? { ...res, ok: true } : res;
+    // success, not a failure to report to the user. Flagged, so a caller that
+    // counted rows beforehand knows none of them went through this call.
+    return this.matchedNothing(res) ? { ...res, ok: true, nothingMatched: true } : res;
   }
 
   /**
@@ -452,9 +480,10 @@ export class AtuinCli {
     // Re-checked immediately before the delete rather than trusting an
     // earlier preview: the CLI cannot express "this string and nothing
     // longer", so the guard is a check-then-act. A command that arrives
-    // between this check and the delete would still be swept up; the window
-    // is milliseconds, and the alternative is dropping per-command delete
-    // entirely.
+    // between this check and the CLI exiting would still be swept up (atuin
+    // re-runs its search after each deletion pass; see ExactDelete.run); the
+    // window is well under a second, and the alternative is dropping
+    // per-command delete entirely.
     const preview = await this.previewExact(command);
     if (preview.overmatches.length > 0) {
       return {

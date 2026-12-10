@@ -15,7 +15,10 @@ export interface FixtureRow {
   session?: string;
   hostname?: string;
   deleted?: boolean;
-  authorKind?: number;
+  /** atuin's author_kind; null for a row from a client that did not set it. */
+  authorKind?: number | null;
+  /** The `author` name; null by default. */
+  author?: string;
 }
 
 /**
@@ -41,7 +44,7 @@ export function historyFixture(rows: FixtureRow[], modern: boolean): HistoryDb {
   )`);
   const insert = sqlite.prepare(
     modern
-      ? "insert into history values (?, ?, ?, ?, ?, ?, ?, ?, ?, null, null, null, ?)"
+      ? "insert into history values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, null, null, ?)"
       : "insert into history values (?, ?, ?, ?, ?, ?, ?, ?, ?)"
   );
   for (const r of rows) {
@@ -57,7 +60,7 @@ export function historyFixture(rows: FixtureRow[], modern: boolean): HistoryDb {
       r.hostname ?? "box:u",
       r.deleted ? BigInt(r.at) * 1_000_000n : null,
     ];
-    if (modern) values.push(r.authorKind ?? 1);
+    if (modern) values.push(r.author ?? null, r.authorKind === undefined ? 1 : r.authorKind);
     insert.run(...values);
   }
   return drizzle(sqlite, { schema: historySchema });

@@ -34,12 +34,23 @@ interface Preview {
   deletable: number;
   items: Array<{ id: string; masked: string; matched: number; overmatches: number }>;
   missing: string[];
+  /** Sent back with the confirmation; binds it to the scope shown. */
+  fingerprint: string;
 }
+
+/**
+ * Most commands one preview and delete may name: the API's `maxItems` for
+ * ids (routeApi.ts, secretIdsSchema). A scan can list up to 2,000, so a group
+ * can hold more than one delete takes.
+ */
+const MAX_SELECTION = 500;
 
 const isScan = (v: unknown): boolean =>
   hasNumber("scannedCommands", "findingCount")(v) && isArray((v as Scan).groups);
 const isPreview = (v: unknown): boolean =>
-  hasNumber("total", "deletable")(v) && isArray((v as Preview).items);
+  hasNumber("total", "deletable")(v) &&
+  isArray((v as Preview).items) &&
+  typeof (v as Preview).fingerprint === "string";
 
 /**
  * Finds commands in history that hold a credential, and deletes them.
@@ -152,6 +163,7 @@ export function SecretsPage() {
           ids: previewedIds,
           expectedTotal: preview.total,
           expectedCommands: preview.deletable,
+          expectedFingerprint: preview.fingerprint,
         },
         { expect: hasNumber("deleted", "removedRows", "total") }
       );
@@ -183,6 +195,9 @@ export function SecretsPage() {
   }
 
   const blocked = preview?.items.filter((i) => i.overmatches > 0) ?? [];
+  // Stated and enforced here rather than trimmed silently: a delete that
+  // quietly covered only part of the selection would read as all of it.
+  const overLimit = selected.size - MAX_SELECTION;
 
   return (
     <div className="p-4 sm:p-8 space-y-6">
@@ -237,10 +252,15 @@ export function SecretsPage() {
               {selected.size} command{selected.size === 1 ? "" : "s"} selected
             </span>
             <span className="flex-1" />
+            {overLimit > 0 && (
+              <span className="text-xs text-danger" role="status">
+                One delete takes at most {MAX_SELECTION} commands; deselect {overLimit}.
+              </span>
+            )}
             {!preview ? (
               <button
                 onClick={() => void requestPreview()}
-                disabled={busy}
+                disabled={busy || overLimit > 0}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-danger/40 bg-danger-soft px-3 py-1.5 text-xs font-medium text-danger hover:brightness-110 disabled:opacity-50"
               >
                 <Trash2 size={13} aria-hidden="true" />
@@ -289,9 +309,10 @@ export function SecretsPage() {
               )}
               {blocked.map((b) => (
                 <li key={b.id}>
-                  Skipped — {b.overmatches} longer command{b.overmatches === 1 ? "" : "s"} start with{" "}
-                  <code className="font-mono break-all">{b.masked}</code>, and atuin can only delete by
-                  prefix.
+                  Skipped <code className="font-mono break-all">{b.masked}</code>: atuin can only delete
+                  by prefix, and that would also remove {b.overmatches} other entr
+                  {b.overmatches === 1 ? "y" : "ies"} (longer commands, case variants or wildcard
+                  matches).
                 </li>
               ))}
             </ul>

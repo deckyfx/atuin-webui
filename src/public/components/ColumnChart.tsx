@@ -120,10 +120,19 @@ export function ColumnChart({ columns, label, height = 160, emptyText = "Nothing
       </svg>
 
       {/* Ticks sit in equal-width cells aligned with the slots above, so a
-          label is always under its own column whatever the width. */}
+          label is always under its own column whatever the width. The last
+          cell's label is end-aligned: a cell is narrower than a date, and a
+          start-aligned one ran past the chart's right edge on narrow screens.
+          (justify-end, not text-right: an overflowing line ignores
+          text-align and still spills toward the end.) */}
       <div className="flex mt-2 text-[11px] tabular-nums text-ink-subtle" aria-hidden="true">
-        {columns.map((c) => (
-          <span key={c.key} className="flex-1 min-w-0 overflow-visible whitespace-nowrap">
+        {columns.map((c, i) => (
+          <span
+            key={c.key}
+            className={`flex-1 min-w-0 overflow-visible whitespace-nowrap${
+              i === columns.length - 1 ? " flex justify-end" : ""
+            }`}
+          >
             {c.tick ?? ""}
           </span>
         ))}

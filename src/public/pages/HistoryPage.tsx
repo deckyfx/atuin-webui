@@ -735,13 +735,14 @@ export function HistoryPage() {
       <SessionContext
         entryId={contextId}
         onClose={() => setContextId(null)}
-        onFilterSession={(id) => {
+        onFilterSession={(id, hostname) => {
           // Every other narrowing filter is cleared too: left in place, a
-          // search, host, directory, date range or author would show only the
-          // part of the session that matched it, not the session. Sort is
-          // kept; it reorders without hiding anything.
+          // search, directory, date range or author would show only the part
+          // of the session that matched it, not the session. The host is set
+          // to the session's own, matching the dialog's scope. Sort is kept;
+          // it reorders without hiding anything.
           setSearch("");
-          setHost("");
+          setHost(hostname);
           setCwd("");
           setFromDate("");
           setToDate("");

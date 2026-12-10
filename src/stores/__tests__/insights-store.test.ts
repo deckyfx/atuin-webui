@@ -236,3 +236,28 @@ describe("InsightsStore human/agent split", () => {
     expect(InsightsStore.authorSplit(db)).toEqual({ basis: "name", total: 6, agent: 4, human: 2 });
   });
 });
+
+describe("InsightsStore edge rows", () => {
+  test("a pre-1970 row lands in its own hour, not the next slot", () => {
+    const db = fixture("legacy", [{ at: "1969-12-31T23:59:59.999Z" }]);
+    const p = InsightsStore.timePatterns("UTC", "all", db, NOW);
+    expect(p.hourly[23]).toBe(1);
+    expect(p.hourly[0]).toBe(0);
+    expect(p.kpis.busiestDay?.date).toBe("1969-12-31");
+  });
+
+  test("failing programs split on tabs and newlines as well as spaces", () => {
+    const db = fixture("legacy", [
+      { at: "2026-07-19T10:00:00Z", exit: 1, command: "git status" },
+      { at: "2026-07-19T10:01:00Z", exit: 1, command: "git\tpush" },
+      { at: "2026-07-19T10:02:00Z", exit: 2, command: "make\nmake install" },
+    ]);
+    const f = InsightsStore.failures("UTC", "all", db, NOW);
+    expect(f.byFirstWord).toEqual([
+      { label: "git", failed: 2, known: 2 },
+      { label: "make", failed: 1, known: 1 },
+    ]);
+    // The full text is kept per command.
+    expect(f.byCommand.map((c) => c.label)).toContain("git\tpush");
+  });
+});

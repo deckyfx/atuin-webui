@@ -167,7 +167,9 @@ export function Heatmap({ data, timeZone }: Props) {
           ))}
         </ul>
 
-        <details className="text-xs">
+        {/* min-w-0: as a flex item its minimum width was the table's, so
+            opening it widened the page instead of scrolling the region. */}
+        <details className="text-xs min-w-0">
           <summary className="text-ink-muted hover:text-ink">Table view</summary>
           <div className="mt-2 max-w-full overflow-x-auto" tabIndex={0} role="region" aria-label="Commands by weekday and hour, table">
             <table className="text-[11px] tabular-nums">

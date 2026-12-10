@@ -51,6 +51,19 @@ function failureColumns(daily: FailureStats["daily"]) {
 }
 
 /**
+ * A card body whose data has not arrived: loading, or — once its request
+ * has failed — a short note pointing at the error above, so a failure does
+ * not look like a load that never ends.
+ */
+function Pending({ failed, height }: { failed: boolean; height: number }) {
+  return failed ? (
+    <p className="text-sm text-ink-subtle">Not available; see the error above.</p>
+  ) : (
+    <Skeleton height={height} />
+  );
+}
+
+/**
  * When commands are run, and how often they fail.
  *
  * Everything is bucketed in the viewer's time zone (sent as an IANA name, so
@@ -62,11 +75,13 @@ export function InsightsPage() {
   const [split, setSplit] = useState<AuthorSplit | null>(null);
   const [patterns, setPatterns] = useState<TimePatterns | null>(null);
   const [failures, setFailures] = useState<FailureStats | null>(null);
-  // Two error states, one per request family. A shared one let a later
-  // metrics success clear an authors failure, and the author filter then
-  // vanished with nothing saying why.
+  // One error state per request. A shared one let a later metrics success
+  // clear an authors failure, and the author filter then vanished with
+  // nothing saying why. Patterns and failures are separate too, so a failed
+  // one ends its own cards' loading state without hiding the other's data.
   const [authorsError, setAuthorsError] = useState<string | null>(null);
-  const [metricsError, setMetricsError] = useState<string | null>(null);
+  const [patternsError, setPatternsError] = useState<string | null>(null);
+  const [failuresError, setFailuresError] = useState<string | null>(null);
 
   // The split decides whether the filter exists at all, so it loads once and
   // independently of the filter.
@@ -91,23 +106,25 @@ export function InsightsPage() {
     setPatterns(null);
     setFailures(null);
     // Cleared per load: an error from the previous filter no longer applies.
-    setMetricsError(null);
-    Promise.all([
-      getJson<TimePatterns>(`/api/insights/patterns?${q}`, {
-        signal: ctrl.signal,
-        expect: (v) => Array.isArray((v as Partial<TimePatterns> | null)?.hourly),
-      }),
-      getJson<FailureStats>(`/api/insights/failures?${q}`, {
-        signal: ctrl.signal,
-        expect: (v) => Array.isArray((v as Partial<FailureStats> | null)?.daily),
-      }),
-    ])
-      .then(([p, f]) => {
-        setPatterns(p);
-        setFailures(f);
-      })
+    setPatternsError(null);
+    setFailuresError(null);
+    // Independent rather than Promise.all, which discarded one response when
+    // the other failed and left every card on its skeleton.
+    getJson<TimePatterns>(`/api/insights/patterns?${q}`, {
+      signal: ctrl.signal,
+      expect: (v) => Array.isArray((v as Partial<TimePatterns> | null)?.hourly),
+    })
+      .then(setPatterns)
       .catch((e) => {
-        if (!isAbort(e)) setMetricsError(errorMessage(e, "Failed to load insights"));
+        if (!isAbort(e)) setPatternsError(errorMessage(e, "Failed to load usage patterns"));
+      });
+    getJson<FailureStats>(`/api/insights/failures?${q}`, {
+      signal: ctrl.signal,
+      expect: (v) => Array.isArray((v as Partial<FailureStats> | null)?.daily),
+    })
+      .then(setFailures)
+      .catch((e) => {
+        if (!isAbort(e)) setFailuresError(errorMessage(e, "Failed to load failure stats"));
       });
     return () => ctrl.abort();
   }, [author]);
@@ -158,10 +175,13 @@ export function InsightsPage() {
           The human/agent filter is unavailable: {authorsError}
         </p>
       )}
-      {metricsError && (
-        <p role="alert" className="text-danger text-sm bg-danger-soft border border-danger/30 rounded-lg px-4 py-3">
-          {metricsError}
-        </p>
+      {[patternsError, failuresError].map(
+        (message) =>
+          message && (
+            <p key={message} role="alert" className="text-danger text-sm bg-danger-soft border border-danger/30 rounded-lg px-4 py-3">
+              {message}
+            </p>
+          )
       )}
 
       {canSplit && split && (
@@ -189,7 +209,7 @@ export function InsightsPage() {
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
         <Card title="Hour of day" sub={`Commands by local hour${scope}`}>
           {!patterns ? (
-            <Skeleton height={160} />
+            <Pending failed={patternsError !== null} height={160} />
           ) : (
             <ColumnChart
               columns={hourColumns(patterns.hourly)}
@@ -200,7 +220,7 @@ export function InsightsPage() {
 
         <Card title="Day of week" sub={`Commands by local weekday${scope}`}>
           {!patterns ? (
-            <Skeleton height={160} />
+            <Pending failed={patternsError !== null} height={160} />
           ) : (
             <BarList
               items={WEEK_ORDER.map((d) => ({
@@ -214,7 +234,7 @@ export function InsightsPage() {
       </div>
 
       <Card title="Weekly rhythm" sub={`Hour × weekday${scope}`}>
-        {!patterns ? <Skeleton height={190} /> : <Heatmap data={patterns.heatmap} timeZone={patterns.timeZone} />}
+        {!patterns ? <Pending failed={patternsError !== null} height={190} /> : <Heatmap data={patterns.heatmap} timeZone={patterns.timeZone} />}
       </Card>
 
       <section className="space-y-4" aria-labelledby="failures-heading">
@@ -249,7 +269,7 @@ export function InsightsPage() {
 
         <Card title="Failures per day" sub={`Non-zero exits, last 30 days${scope}`}>
           {!failures ? (
-            <Skeleton height={160} />
+            <Pending failed={failuresError !== null} height={160} />
           ) : (
             <ColumnChart
               columns={failureColumns(failures.daily)}
@@ -262,7 +282,7 @@ export function InsightsPage() {
         <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
           <Card title="Most failing programs" sub="By first word, all time">
             {!failures ? (
-              <Skeleton height={200} />
+              <Pending failed={failuresError !== null} height={200} />
             ) : failures.byFirstWord.length === 0 ? (
               <p className="text-sm text-ink-subtle">No failures recorded.</p>
             ) : (
@@ -274,7 +294,7 @@ export function InsightsPage() {
           </Card>
           <Card title="Most failing commands" sub="Exact command line, all time">
             {!failures ? (
-              <Skeleton height={200} />
+              <Pending failed={failuresError !== null} height={200} />
             ) : failures.byCommand.length === 0 ? (
               <p className="text-sm text-ink-subtle">No failures recorded.</p>
             ) : (

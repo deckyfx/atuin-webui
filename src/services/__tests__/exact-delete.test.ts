@@ -86,6 +86,18 @@ describe("ExactDelete.run", () => {
     spy = spyOn(AtuinCli, "deleteMatching").mockImplementation(async () => ok);
     const { results } = await ExactDelete.run(["git"], { db: rows(["git", "GIT"]) });
     expect(results[0]?.ok).toBe(false);
+    // Unconfirmed: a standing refusal, not drift.
+    expect(results[0]?.scopeChanged).toBeUndefined();
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  test("an overmatch on a confirmed command is reported as drift", async () => {
+    spy = spyOn(AtuinCli, "deleteMatching").mockImplementation(async () => ok);
+    const { results } = await ExactDelete.run(["git"], {
+      db: rows(["git", "GIT"]),
+      expected: new Map([["git", 1]]),
+    });
+    expect(results[0]).toMatchObject({ ok: false, scopeChanged: true });
     expect(spy).not.toHaveBeenCalled();
   });
 
@@ -105,7 +117,26 @@ describe("ExactDelete.run", () => {
       ["other", true],
     ]);
     expect(results[0]?.message).toContain("2 entries now, 1 when confirmed");
+    // Flagged, so the secrets route can answer with a fresh preview (409).
+    expect(results[0]?.scopeChanged).toBe(true);
+    expect(results[1]?.scopeChanged).toBeUndefined();
     expect(spy).toHaveBeenCalledTimes(1);
+  });
+
+  test("atuin finding nothing counts as zero removed, not the earlier scope", async () => {
+    // The row was there at the scope check and gone by the CLI's own search.
+    spy = spyOn(AtuinCli, "deleteMatching").mockImplementation(async () => ({
+      ok: true,
+      stdout: "",
+      stderr: "",
+      exitCode: 1,
+      nothingMatched: true,
+    }));
+    const { results, removedRows } = await ExactDelete.run(["vanished"], {
+      db: rows(["vanished"]),
+    });
+    expect(results[0]).toMatchObject({ command: "vanished", ok: true, removed: 0 });
+    expect(removedRows).toBe(0);
   });
 
   test("a command already gone is not handed to the CLI", async () => {

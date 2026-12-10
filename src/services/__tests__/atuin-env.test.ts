@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { atuinSettingOverrides } from "../atuin-cli";
+import { atuinPathPins, atuinSettingOverrides } from "../atuin-cli";
+import { envConfig } from "../../env-config";
 
 describe("atuinSettingOverrides", () => {
   // Both variables are saved and restored: a set ATUIN_PROFILE leaking out of
@@ -32,5 +33,13 @@ describe("atuinSettingOverrides", () => {
     Bun.env.ATUIN_PROFILE = "live";
     const keys = Object.keys(atuinSettingOverrides());
     expect(keys).toEqual(["ATUIN_SYNC_ADDRESS"]);
+  });
+});
+
+describe("atuinPathPins", () => {
+  test("hands the CLI the history.db the dashboard previews against", () => {
+    // The preview and the guard read HISTORY_DB_PATH; the CLI must search and
+    // delete in that same file, whatever config.toml's db_path says.
+    expect(atuinPathPins()).toEqual({ ATUIN_DB_PATH: envConfig.HISTORY_DB_PATH });
   });
 });

@@ -22,7 +22,7 @@ const ROUTES: Array<[string, RequestInit?]> = [
   ["/api/history/0190f2a0b1c2d3e4f5a6b7c8d9e0f1a2/context?n=5"],
   ["/api/secrets/scan"],
   ["/api/secrets/preview", json("POST", { ids: ["0190f2a0"] })],
-  ["/api/secrets/delete", json("POST", { ids: ["0190f2a0"], expectedTotal: 1, expectedCommands: 1 })],
+  ["/api/secrets/delete", json("POST", { ids: ["0190f2a0"], expectedTotal: 1, expectedCommands: 1, expectedFingerprint: "f" })],
   ["/api/sync-health?staleDays=30"],
   [
     "/api/users/1",

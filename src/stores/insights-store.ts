@@ -63,9 +63,10 @@ const UNKNOWN_USER = "unknown-user";
  * known agent name means an agent — unless the author is merely what it
  * defaulted to (the username half of `hostname`), since a machine hostnamed
  * `pi` says nothing about who typed the command. Never NULL, so NOT() of it
- * is a safe "human" predicate.
+ * is a safe "human" predicate. History's author filter uses it too, so a row
+ * counted as an agent's here is listed as one there.
  */
-function agentPredicate(basis: Exclude<AgentBasis, null>): string {
+export function agentPredicate(basis: Exclude<AgentBasis, null>): string {
   const defaulted =
     "CASE WHEN instr(hostname, ':') = 0 THEN hostname " +
     `WHEN substr(hostname, instr(hostname, ':') + 1) = '${UNKNOWN_USER}' ` +
@@ -226,9 +227,14 @@ export class InsightsStore {
       : where;
     // Inlined, not bound: a bound JS number may arrive as REAL, and REAL
     // division does not truncate — every row would get its own "slot".
-    // Integer division truncates, and timestamps are positive.
+    // Integer division truncates toward zero, which is floor only for
+    // timestamps >= 0; an imported pre-1970 row would land in the slot after
+    // its own, so negatives are shifted down first.
+    const slotNs = sql.raw(String(SLOT_NS));
     return db.all<SlotRow>(sql`
-      select timestamp / ${sql.raw(String(SLOT_NS))} as slot,
+      select case when timestamp < 0
+                  then (timestamp - (${slotNs} - 1)) / ${slotNs}
+                  else timestamp / ${slotNs} end as slot,
              count(*) as n,
              sum(exit <> -1) as known,
              sum(exit not in (0, -1)) as failed
@@ -274,40 +280,48 @@ export class InsightsStore {
     const heatmap = Array.from({ length: 7 }, () => Array<number>(24).fill(0));
     const perDate = new Map<string, number>();
 
-    for (const s of this.slots(db, where)) {
+    // Both reads in one read transaction, so the charts and the KPI totals
+    // count the same rows: atuin can insert between two separate statements.
+    // The zone conversion runs after it, so the snapshot is held only for the
+    // two queries.
+    const { slotRows, agg } = db.transaction(() => {
+      const slotRows = this.slots(db, where);
+      const [agg] = db.all<{
+        total: number;
+        uniq: number;
+        sessions: number;
+        secs: number;
+        timed: number;
+        firstMs: number | null;
+        lastMs: number | null;
+      }>(sql`
+        select count(*) as total,
+               count(distinct command) as uniq,
+               count(distinct session) as sessions,
+               -- total(), not sum(): it is a float and cannot overflow, where
+               -- an integer sum of nanoseconds over years of long-running
+               -- commands can exceed SQLite's 64-bit range and abort the query.
+               total(case when duration >= 0 then duration end) / 1e9 as secs,
+               coalesce(sum(duration >= 0), 0) as timed,
+               -- Milliseconds in SQL: a nanosecond epoch exceeds 2^53 and
+               -- would lose precision on its way into a JS number.
+               min(timestamp) / 1000000 as firstMs,
+               -- Bounded by now: a future-dated row (clock skew on another
+               -- machine) would otherwise be reported as the latest command.
+               max(case when timestamp <= ${nowMs * 1_000_000} then timestamp end) / 1000000 as lastMs
+        from history
+        where ${where}
+      `);
+      return { slotRows, agg };
+    });
+
+    for (const s of slotRows) {
       const p = clock.parts(s.slot * SLOT_MS);
       hourly[p.hour]! += s.n;
       weekday[p.weekday]! += s.n;
       heatmap[p.weekday]![p.hour]! += s.n;
       perDate.set(p.date, (perDate.get(p.date) ?? 0) + s.n);
     }
-
-    const [agg] = db.all<{
-      total: number;
-      uniq: number;
-      sessions: number;
-      secs: number;
-      timed: number;
-      firstMs: number | null;
-      lastMs: number | null;
-    }>(sql`
-      select count(*) as total,
-             count(distinct command) as uniq,
-             count(distinct session) as sessions,
-             -- total(), not sum(): it is a float and cannot overflow, where
-             -- an integer sum of nanoseconds over years of long-running
-             -- commands can exceed SQLite's 64-bit range and abort the query.
-             total(case when duration >= 0 then duration end) / 1e9 as secs,
-             coalesce(sum(duration >= 0), 0) as timed,
-             -- Milliseconds in SQL: a nanosecond epoch exceeds 2^53 and
-             -- would lose precision on its way into a JS number.
-             min(timestamp) / 1000000 as firstMs,
-             -- Bounded by now: a future-dated row (clock skew on another
-             -- machine) would otherwise be reported as the latest command.
-             max(case when timestamp <= ${nowMs * 1_000_000} then timestamp end) / 1000000 as lastMs
-      from history
-      where ${where}
-    `);
 
     // Ties go to the earliest date / hour, so the answer is stable.
     let busiestDay: DayCount | null = null;
@@ -359,16 +373,6 @@ export class InsightsStore {
     const where = this.scope(db, author);
     const clock = new ZoneClock(timeZone);
 
-    const [o] = db.all<{ total: number; succeeded: number; failed: number; unknown: number }>(sql`
-      select count(*) as total,
-             coalesce(sum(exit = 0), 0) as succeeded,
-             coalesce(sum(exit not in (0, -1)), 0) as failed,
-             coalesce(sum(exit = -1), 0) as unknown
-      from history where ${where}
-    `);
-    const total = o?.total ?? 0;
-    const unknown = o?.unknown ?? 0;
-
     // One extra day of margin on the SQL side: the window is defined in local
     // dates, and a zone ahead of UTC starts "30 days ago" before the UTC
     // cutoff would. Rows outside the dates are discarded below.
@@ -380,18 +384,13 @@ export class InsightsStore {
       fromNs: (nowMs - (days + 1) * 86_400_000) * 1_000_000,
       toNs: nowMs * 1_000_000,
     };
-    for (const s of this.slots(db, where, range)) {
-      const day = byDate.get(clock.parts(s.slot * SLOT_MS).date);
-      if (!day) continue;
-      day.total += s.n;
-      day.known += s.known;
-      day.failed += s.failed;
-    }
 
-    // ltrim: legacy atuin kept leading spaces, and " git" is still git.
-    const firstWord = sql.raw(
-      "substr(ltrim(command), 1, instr(ltrim(command) || ' ', ' ') - 1)"
-    );
+    // The first word as the shell splits it: tabs and newlines separate words
+    // too, so `git<TAB>push` and a multi-line `cd x<LF>make` rank under their
+    // program rather than as whole command lines. ltrim: legacy atuin kept
+    // leading spaces, and " git" is still git.
+    const spaced = "ltrim(replace(replace(replace(command, char(9), ' '), char(10), ' '), char(13), ' '))";
+    const firstWord = sql.raw(`substr(${spaced}, 1, instr(${spaced} || ' ', ' ') - 1)`);
     const ranked = (label: SQL) =>
       db.all<FailingCommand>(sql`
         select ${label} as label,
@@ -405,6 +404,36 @@ export class InsightsStore {
         limit ${limit}
       `);
 
+    // Every read in one read transaction, so the overall counts, the daily
+    // chart and the rankings describe the same rows: a failure synced in
+    // between separate statements could appear in the chart and the list
+    // beside an overall count that missed it.
+    const { o, slotRows, byFirstWord, byCommand } = db.transaction(() => {
+      const [o] = db.all<{ total: number; succeeded: number; failed: number; unknown: number }>(sql`
+        select count(*) as total,
+               coalesce(sum(exit = 0), 0) as succeeded,
+               coalesce(sum(exit not in (0, -1)), 0) as failed,
+               coalesce(sum(exit = -1), 0) as unknown
+        from history where ${where}
+      `);
+      return {
+        o,
+        slotRows: this.slots(db, where, range),
+        byFirstWord: ranked(firstWord),
+        byCommand: ranked(sql.raw("command")),
+      };
+    });
+    const total = o?.total ?? 0;
+    const unknown = o?.unknown ?? 0;
+
+    for (const s of slotRows) {
+      const day = byDate.get(clock.parts(s.slot * SLOT_MS).date);
+      if (!day) continue;
+      day.total += s.n;
+      day.known += s.known;
+      day.failed += s.failed;
+    }
+
     return {
       timeZone,
       author,
@@ -416,8 +445,8 @@ export class InsightsStore {
         unknown,
       },
       daily: dates.map((d) => byDate.get(d)!),
-      byFirstWord: ranked(firstWord),
-      byCommand: ranked(sql.raw("command")),
+      byFirstWord,
+      byCommand,
     };
   }
 
@@ -443,8 +472,16 @@ export class InsightsStore {
     if (configText !== undefined) {
       text = configText;
     } else {
-      const file = Bun.file(path);
-      text = (await file.exists()) ? await file.text() : null;
+      // Read, then classify a failure, rather than exists() then read: the
+      // file can go between the two (an editor's atomic save, a config
+      // reset), and that ENOENT escaped as a 500. Missing means atuin's
+      // defaults; any other I/O error is still an error.
+      try {
+        text = await Bun.file(path).text();
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException | null)?.code !== "ENOENT") throw err;
+        text = null;
+      }
     }
     const resolved = parseStatsSettings(text);
 

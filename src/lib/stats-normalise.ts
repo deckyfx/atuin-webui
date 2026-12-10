@@ -100,23 +100,27 @@ export function resolveStatsSettings(doc: TomlTable | null): ResolvedStatsSettin
   }
 
   const invalidKeys: string[] = [];
+  // Counted so the label is honest: a [stats] table whose every key was
+  // absent or rejected is atuin's defaults, whatever file it came from. An
+  // explicit empty list is a valid override and counts.
+  let applied = 0;
   const pick = (key: string, fallback: readonly string[]): readonly string[] => {
     const value = stats[key];
     if (value === undefined) return fallback;
-    if (isStringList(value)) return value;
+    if (isStringList(value)) {
+      applied += 1;
+      return value;
+    }
     invalidKeys.push(key);
     return fallback;
   };
 
-  return {
-    settings: {
-      commonPrefix: pick("common_prefix", DEFAULT_STATS_SETTINGS.commonPrefix),
-      commonSubcommands: pick("common_subcommands", DEFAULT_STATS_SETTINGS.commonSubcommands),
-      ignoredCommands: pick("ignored_commands", DEFAULT_STATS_SETTINGS.ignoredCommands),
-    },
-    source: "config",
-    invalidKeys,
+  const settings: StatsSettings = {
+    commonPrefix: pick("common_prefix", DEFAULT_STATS_SETTINGS.commonPrefix),
+    commonSubcommands: pick("common_subcommands", DEFAULT_STATS_SETTINGS.commonSubcommands),
+    ignoredCommands: pick("ignored_commands", DEFAULT_STATS_SETTINGS.ignoredCommands),
   };
+  return { settings, source: applied > 0 ? "config" : "defaults", invalidKeys };
 }
 
 /**
@@ -135,6 +139,35 @@ export function parseStatsSettings(text: string | null): ResolvedStatsSettings {
     return { ...resolveStatsSettings(null), invalidKeys: ["(config.toml did not parse)"] };
   }
   return resolveStatsSettings(doc);
+}
+
+/**
+ * Rust's `str::trim` and `trim_start`: Unicode `White_Space`, which is not
+ * what JS `trim()` strips. Rust includes U+0085 (NEL) and JS does not; JS
+ * includes U+FEFF and Rust does not. Upstream trims the whole command, each
+ * pipeline segment and a prefix's remainder this way, so a command starting
+ * with U+0085 is ignored by `atuin stats` but would be counted here with
+ * `trim()`. Everything else — the ASCII token scans — stays ASCII, as
+ * upstream's does.
+ */
+const RUST_TRIM = /^\p{White_Space}+|\p{White_Space}+$/gu;
+const RUST_TRIM_START = /^\p{White_Space}+/u;
+
+/** True when JS `trim()` and Rust's `trim()` could differ on `s`. */
+function trimMayDiffer(s: string): boolean {
+  return s.includes("\u0085") || s.includes("\uFEFF");
+}
+
+/** Rust's `str::trim`. */
+export function rustTrim(s: string): string {
+  // Nearly every command has neither character, and `trim()` is far cheaper
+  // than a Unicode-property regex over every distinct command.
+  return trimMayDiffer(s) ? s.replace(RUST_TRIM, "") : s.trim();
+}
+
+/** Rust's `str::trim_start`. */
+function rustTrimStart(s: string): string {
+  return trimMayDiffer(s) ? s.replace(RUST_TRIM_START, "") : s.trimStart();
 }
 
 /** Rust's `char::is_ascii_whitespace`: space, \t, \n, \x0C, \r — not \x0B. */
@@ -216,7 +249,7 @@ export function splitCommonPrefix(
   const prefixes = [...settings.commonPrefix].sort((a, b) => b.length - a.length);
   for (const p of prefixes) {
     if (command.startsWith(p)) {
-      return [command.slice(0, p.length), command.slice(p.length).trimStart()];
+      return [command.slice(0, p.length), rustTrimStart(command.slice(p.length))];
     }
   }
   return null;
@@ -328,13 +361,13 @@ export function stripLeadingEnvVars(command: string): string {
     return NEXT;
   });
 
-  return command.slice(tokenStart).trim();
+  return rustTrim(command.slice(tokenStart));
 }
 
 /** Whether `ignored_commands` hides this command from the counts. */
 export function isIgnored(settings: StatsSettings, command: string): boolean {
   if (settings.ignoredCommands.length === 0) return false;
-  const program = interestingCommand(settings, stripLeadingEnvVars(command.trim()));
+  const program = interestingCommand(settings, stripLeadingEnvVars(rustTrim(command)));
   return settings.ignoredCommands.includes(program);
 }
 
@@ -351,6 +384,22 @@ export interface TopCommands {
   /** Distinct commands and pipeline segments, as `atuin stats` counts them. */
   unique: number;
   top: NormalisedCount[];
+}
+
+/**
+ * Orders strings by Unicode code point, which is Rust's `str` order (UTF-8
+ * byte order). Differs from `<` only past the BMP: a surrogate pair sorts
+ * below U+E000–U+FFFF in UTF-16 but above them by code point.
+ */
+export function compareCodePoints(a: string, b: string): number {
+  // Index advances together: equal code points so far mean equal widths.
+  for (let i = 0; i < a.length && i < b.length; ) {
+    const x = a.codePointAt(i)!;
+    const y = b.codePointAt(i)!;
+    if (x !== y) return x - y;
+    i += x > 0xffff ? 2 : 1;
+  }
+  return a.length - b.length;
 }
 
 /**
@@ -378,12 +427,12 @@ export function computeTopCommands(
   for (const { command: raw, count } of commands) {
     if (isIgnored(settings, raw)) continue;
     // Legacy atuin kept leading spaces, so trim before anything else.
-    const command = stripLeadingEnvVars(raw.trim());
+    const command = stripLeadingEnvVars(rustTrim(raw));
     total += count;
     unique.add(command);
 
     for (const segment of splitAtPipe(command)) {
-      const part = segment.trim();
+      const part = rustTrim(segment);
       unique.add(part);
       const key = interestingCommand(settings, part);
       if (key === "") continue;
@@ -391,10 +440,13 @@ export function computeTopCommands(
     }
   }
 
-  // Ties by name, so the order is stable between loads (upstream does the same).
+  // Ties by name, so the order is stable between loads (upstream does the
+  // same). By code point, as Rust orders strings (UTF-8 bytes): `<` compares
+  // UTF-16 units, which put an emoji before `ｇit` and changed which of two
+  // tied commands survived the limit.
   const top = [...counts]
     .map(([command, count]) => ({ command, count }))
-    .sort((a, b) => b.count - a.count || (a.command < b.command ? -1 : a.command > b.command ? 1 : 0))
+    .sort((a, b) => b.count - a.count || compareCodePoints(a.command, b.command))
     .slice(0, limit);
 
   return { total, unique: unique.size, top };

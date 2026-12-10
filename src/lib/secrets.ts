@@ -606,6 +606,33 @@ export function secretPatternsIn(text: string): string[] {
 }
 
 /**
+ * The rest of an unquoted shell word from a backslash escape onwards: escapes
+ * (`\ `, `\;`) and the ordinary characters between them. Sticky, so it only
+ * ever extends a span from where that span stopped.
+ */
+const ESCAPED_TAIL = /(?:\\[^\n]|[^\s"',;)\]}\\])*/y;
+
+/**
+ * Where a credential that `findSecrets` cut short at an escape really ends.
+ *
+ * Upstream's unquoted value stops at the first whitespace, so `TOKEN=demo\ phrase`
+ * yields the span `demo\` and leaves `phrase` behind. That is harmless for
+ * detection, which is all upstream uses the span for, but here the span is
+ * what gets masked: the tail would be shown in the Secrets list and written
+ * to the audit log. Detection is left exactly as upstream has it; only the
+ * mask is widened, so a span ending in an unescaped backslash runs on to the
+ * end of the shell word.
+ */
+function extendOverEscapes(text: string, end: number): number {
+  let backslashes = 0;
+  while (end - backslashes > 0 && text[end - backslashes - 1] === "\\") backslashes += 1;
+  if (backslashes % 2 === 0) return end;
+  ESCAPED_TAIL.lastIndex = end - 1;
+  ESCAPED_TAIL.exec(text);
+  return Math.max(end, ESCAPED_TAIL.lastIndex);
+}
+
+/**
  * `text` with every located credential replaced by {@link REDACTED}.
  *
  * Spans are merged first: several patterns can claim overlapping parts of one
@@ -614,7 +641,7 @@ export function secretPatternsIn(text: string): string[] {
  */
 export function maskSecrets(text: string): string {
   const spans = findSecrets(text)
-    .map((m) => [m.start, m.end] as const)
+    .map((m) => [m.start, extendOverEscapes(text, m.end)] as const)
     .sort((a, b) => a[0] - b[0]);
   if (spans.length === 0) return text;
 
