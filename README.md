@@ -168,7 +168,9 @@ hidden.
 | `PORT` | `3001` | Listen port. |
 | `ALLOW_PUBLIC_BIND` | off | Required to listen beyond loopback; without it the server refuses to start. |
 | `ALLOW_LOCAL_HTTP` | off | Off loopback, accept the token over plain HTTP from loopback and private-network clients. |
-| `TRUST_PROXY_HEADERS` | off | A trusted reverse proxy is in front: honour `X-Forwarded-Proto` for TLS and the last `X-Forwarded-For` hop as the client address. |
+| `TRUST_PROXY_HEADERS` | off | A trusted reverse proxy is in front: honour `X-Forwarded-Proto` for TLS, and take the client address from the `X-Forwarded-For` entry the proxy appended. |
+| `TRUST_PROXY_HOPS` | `1` | How many trusted proxies are chained in front. The client is the `X-Forwarded-For` entry this many places from the end. |
+| `ATUIN_SYNC_ADDRESS` | unset | The sync server the dashboard's atuin client uses, forwarded to every CLI call (atuin applies it over `config.toml`'s `sync_address`). |
 
 **Dashboard state**
 
@@ -178,11 +180,10 @@ hidden.
 | `DASHBOARD_DB_PATH` | `<DASHBOARD_CONFIG_DIR>/dashboard.db` | The dashboard's database (audit log). Never an atuin file. |
 | `NODE_ENV` | `development` | The image sets `production`. |
 
-`ATUIN_SYNC_ADDRESS`, `ATUIN_USERNAME`, `ATUIN_PASSWORD`, `ATUIN_KEY_FILE` and
-`ATUIN_KEY` also appear in `.env.example` and are read by the config, but the
-login itself takes the username, password and key from the setup form, and
-setting both `ATUIN_KEY_FILE` and `ATUIN_KEY` is a startup error. Point a fresh
-client at your server with `sync_address` in its `config.toml`.
+`ATUIN_USERNAME`, `ATUIN_PASSWORD`, `ATUIN_KEY_FILE` and `ATUIN_KEY` also
+appear in `.env.example` and are read by the config, but the login itself
+takes the username, password and key from the setup form, and setting both
+`ATUIN_KEY_FILE` and `ATUIN_KEY` is a startup error.
 
 ## How it works
 
@@ -216,8 +217,10 @@ the address bar.
   - **over plain HTTP from a private network**, with `ALLOW_LOCAL_HTTP=1`:
     loopback, 10/8, 172.16/12, 192.168/16, 169.254/16, 100.64/10 (Tailscale),
     `::1`, fc00::/7 and fe80::/10. Public addresses are refused. Behind a proxy
-    with `TRUST_PROXY_HEADERS=1`, the address judged is the last
-    `X-Forwarded-For` entry, the one the proxy appended, not the proxy's own.
+    with `TRUST_PROXY_HEADERS=1`, the address judged is the `X-Forwarded-For`
+    entry the proxy appended (`TRUST_PROXY_HOPS` from the end), not the
+    proxy's own. A proxy that sends forwarding headers without being declared
+    is refused plain HTTP, and so is a declared one that sends none.
 
 `GET /health` is unauthenticated and returns only `{"status":"ok"}`; the
 image's `HEALTHCHECK` runs `atuin-dashboard --healthcheck` against it.
