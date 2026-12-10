@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { envConfig } from "../env-config";
 
 /**
@@ -7,8 +7,15 @@ import { envConfig } from "../env-config";
  * where it would select a client-written entry.
  */
 describe("TRUST_PROXY_HOPS", () => {
-  afterEach(() => {
+  // Saved and restored, so a developer's own TRUST_PROXY_HOPS neither breaks
+  // the "default" assertion nor is wiped by the test run.
+  const original = Bun.env.TRUST_PROXY_HOPS;
+  beforeEach(() => {
     delete Bun.env.TRUST_PROXY_HOPS;
+  });
+  afterEach(() => {
+    if (original === undefined) delete Bun.env.TRUST_PROXY_HOPS;
+    else Bun.env.TRUST_PROXY_HOPS = original;
   });
 
   test("defaults to 1", () => {

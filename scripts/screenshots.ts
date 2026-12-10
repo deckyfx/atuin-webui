@@ -28,7 +28,7 @@
  * another Chromium-based browser instead.
  */
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright-core";
-import { existsSync, lstatSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, rmSync, symlinkSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { seedDemo } from "./demo/seed";
@@ -109,17 +109,35 @@ const SHOTS: Shot[] = [
 
 // ─── Scratch directory ────────────────────────────────────────────────────
 
+/** Whether a process id is still running (signal 0 probes without sending). */
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function claimWorkDir(): void {
   if (existsSync(WORK_DIR)) {
-    if (!existsSync(join(WORK_DIR, MARKER))) {
+    const marker = join(WORK_DIR, MARKER);
+    if (!existsSync(marker)) {
       throw new Error(`${WORK_DIR} exists and was not created by this script; refusing to touch it.`);
+    }
+    // The marker records its owner's pid. The path is fixed (so the Doctor
+    // shot is stable), which means two overlapping runs would otherwise
+    // delete each other's live workspace.
+    const owner = Number(readFileSync(marker, "utf8").trim().split(/\s+/).at(-1));
+    if (Number.isInteger(owner) && owner !== process.pid && isAlive(owner)) {
+      throw new Error(`Another screenshot run (pid ${owner}) is using ${WORK_DIR}; wait for it to finish.`);
     }
     // Left behind by a run that was killed before its cleanup.
     rmSync(WORK_DIR, { recursive: true, force: true });
   }
   mkdirSync(WORK_DIR, { recursive: true, mode: 0o700 });
   // Synchronous: the marker must exist before anything else can fail.
-  writeFileSync(join(WORK_DIR, MARKER), "scripts/screenshots.ts\n");
+  writeFileSync(join(WORK_DIR, MARKER), `scripts/screenshots.ts ${process.pid}\n`);
 }
 
 function releaseWorkDir(): void {
@@ -175,6 +193,9 @@ async function startDashboard(env: Record<string, string>, port: number): Promis
   })();
 
   // The startup line carries the one-time sign-in URL, token included.
+  // On any failure the child is stopped here: the caller never receives a
+  // handle for it, so its cleanup could not, and would delete the workspace
+  // from under a still-running server.
   const signInUrl = await new Promise<string>((resolveUrl, reject) => {
     const timer = setTimeout(() => reject(new Error(`Dashboard did not start within 30s.\n${stderr}`)), 30_000);
     let out = "";
@@ -191,6 +212,9 @@ async function startDashboard(env: Record<string, string>, port: number): Promis
       clearTimeout(timer);
       reject(new Error(`Dashboard exited before printing its sign-in URL.\n${out}\n${stderr}`));
     })();
+  }).catch(async (err: unknown) => {
+    await stopDashboard(proc);
+    throw err;
   });
 
   return { proc, signInUrl, origin: `http://127.0.0.1:${port}` };
