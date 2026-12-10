@@ -85,6 +85,14 @@ describe("sync address", () => {
     expect(await resolveSyncAddress(config("slashes", 'sync_address = "///"'))).toBeNull();
   });
 
+  test("no address unless it is an absolute http(s) URL with a host", async () => {
+    // "http://" loses its slashes to become "http:", and "http:/login" is a
+    // URL whose host is "login": the password would go there.
+    for (const bad of ["http://", "https://", "sync.example", "ftp://sync.example", "file:///etc/x"]) {
+      expect(await resolveSyncAddress(config(`bad-${bad.length}-${bad.charCodeAt(0)}`, `sync_address = "${bad}"`))).toBeNull();
+    }
+  });
+
   test("no address when config.toml cannot be read", async () => {
     // A directory where the file should be: unreadable for any user.
     const notAFile = join(dir, "dir.toml");
@@ -390,6 +398,25 @@ describe("sessions", () => {
       fx.sync.onRequest = undefined;
     }
     expect(getAppDb().select().from(dashboardSessions).get()).toBeUndefined();
+  });
+
+  test("completing setup changes nothing once another request recorded the same owner meanwhile", async () => {
+    // An /auth?token= visit resolved alice and signed its browser in while
+    // this lookup waited: that browser keeps its session, and this setup
+    // grants none of its own.
+    let other: string | undefined;
+    fx.sync.onRequest = () => {
+      fx.sync.onRequest = undefined;
+      OwnerStore.set("alice", "hash-of-alice-session", Date.now());
+      other = Account.startSession(req(), "alice");
+    };
+    try {
+      expect(await Account.completeSetup(req(), "alice")).toBeNull();
+    } finally {
+      fx.sync.onRequest = undefined;
+    }
+    expect(other).toBeDefined();
+    expect(getAppDb().select().from(dashboardSessions).all()).toHaveLength(1);
   });
 
   test("recording the first owner revokes the sessions the token issued before it", async () => {

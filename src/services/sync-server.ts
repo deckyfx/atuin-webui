@@ -58,8 +58,25 @@ export async function resolveSyncAddress(
     }
     address = syncAddressFromConfig(text);
   }
-  // `|| null`: an address that was only slashes names nothing.
-  return address?.replace(/\/+$/, "") || null;
+  return validBaseUrl(address);
+}
+
+/**
+ * `address` without trailing slashes when it is an absolute http(s) URL with
+ * a host, else null. Checked before the slashes go: `http://` would become
+ * `http:`, and `http:` + `/login` is read as a URL whose host is "login", so
+ * the password would go to whatever answers there.
+ */
+function validBaseUrl(address: string | null | undefined): string | null {
+  if (!address) return null;
+  let url: URL;
+  try {
+    url = new URL(address);
+  } catch {
+    return null;
+  }
+  if ((url.protocol !== "http:" && url.protocol !== "https:") || !url.hostname) return null;
+  return address.replace(/\/+$/, "");
 }
 
 /**

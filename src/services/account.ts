@@ -152,6 +152,11 @@ export class LoginThrottle {
  * client is logged in as, and only that account may sign in with a password.
  * Until an owner can be established, the setup token is the only way in.
  */
+/** An owner record as one comparable value; "" when there is none. */
+function ownerRecordKey(record: ReturnType<typeof OwnerStore.get>): string {
+  return record ? `${record.username}\u0000${record.clientSessionHash}\u0000${record.recordedAt}` : "";
+}
+
 export class Account {
   /**
    * Failed sign-ins are answered no sooner than this after they arrived, so
@@ -234,8 +239,14 @@ export class Account {
   static async completeSetup(request: Request, username: string, now = Date.now()): Promise<string | null> {
     let owner: string | null = null;
     const session = readClientSession();
+    // What the owner record was before the lookup. If it changed while the
+    // lookup waited, another request (an /auth?token= visit resolving the
+    // owner) already did this hand-over: this one changes nothing, deletes no
+    // session it granted, and grants none of its own.
+    const before = ownerRecordKey(OwnerStore.get());
     if (session) {
       const confirmed = await usernameForSession(session);
+      if (ownerRecordKey(OwnerStore.get()) !== before) return null;
       // Re-read after the wait: an answer about a session the client no
       // longer holds says nothing about who owns it now.
       if (confirmed && sameAccount(confirmed, username) && readClientSession() === session) {
@@ -248,10 +259,6 @@ export class Account {
     // A (re-)login is a change of hands as far as the dashboard can tell:
     // nobody signed in before it stays signed in after it.
     LoginSessionStore.deleteAll();
-    // Unconfirmed, yet an owner exists: another request recorded one while
-    // the lookup waited. A setup-mode session now would outlive the hand-over
-    // that is meant to end them, so this browser signs in with the password.
-    if (!owner && OwnerStore.get()) return null;
     return this.startSession(request, owner, now);
   }
 
