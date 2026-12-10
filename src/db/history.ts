@@ -56,25 +56,40 @@ export function historyAvailable(): boolean {
   }
 }
 
-/** Reads the client's `host_id` and login `session` from meta.db. */
-export function readClientMeta(): { hostId?: string; loggedIn: boolean } {
+/** Reads the given keys from the client's meta.db; empty when it is absent. */
+function readMetaKeys(keys: readonly string[]): Map<string, string> {
   let meta: Database | undefined;
   try {
     meta = new Database(envConfig.META_DB_PATH, { readonly: true });
+    const placeholders = keys.map(() => "?").join(",");
     const rows = meta
-      .query<{ key: string; value: string }, []>(
-        "select key, value from meta where key in ('host_id','session')"
+      .query<{ key: string; value: string }, string[]>(
+        `select key, value from meta where key in (${placeholders})`
       )
-      .all();
-
-    const map = new Map(rows.map((r) => [r.key, r.value]));
-    return { hostId: map.get("host_id"), loggedIn: Boolean(map.get("session")) };
+      .all(...keys);
+    return new Map(rows.map((r) => [r.key, r.value]));
   } catch {
     // meta.db absent => atuin is not set up on this machine.
-    return { loggedIn: false };
+    return new Map();
   } finally {
-    // Closed on the failure path too: this runs on every /setup/status poll,
-    // so a leaked handle per failed call accumulates.
+    // Closed on the failure path too: this runs on every /setup/status poll
+    // and every signed-in request, so a leaked handle per call accumulates.
     meta?.close();
   }
+}
+
+/** Reads the client's `host_id` and login `session` from meta.db. */
+export function readClientMeta(): { hostId?: string; loggedIn: boolean } {
+  const map = readMetaKeys(["host_id", "session"]);
+  return { hostId: map.get("host_id"), loggedIn: Boolean(map.get("session")) };
+}
+
+/**
+ * The client's sync-server session token, or null when it is not logged in.
+ *
+ * A credential for the owner's account: it is used server-side to ask the
+ * sync server who the owner is, and must never be logged or sent to a browser.
+ */
+export function readClientSession(): string | null {
+  return readMetaKeys(["session"]).get("session") || null;
 }

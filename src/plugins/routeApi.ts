@@ -1,4 +1,4 @@
-import { Elysia, t } from "elysia";
+import { Elysia, t, type Context } from "elysia";
 import { UserStore } from "../stores/user-store";
 import { SessionStore } from "../stores/session-store";
 import { StatsStore } from "../stores/stats-store";
@@ -14,7 +14,8 @@ import { SyncHealthStore } from "../stores/sync-health-store";
 import { Doctor } from "../services/doctor";
 import { installAtuin } from "../services/atuin-binary";
 import { envConfig } from "../env-config";
-import { isAuthorised } from "../services/auth";
+import { Account } from "../services/account";
+import { sessionPlugin } from "./routeSession";
 import { APP_VERSION } from "../version";
 import { InsightsStore } from "../stores/insights-store";
 import { insightsGuard, insightsQuerySchema, topCommandsQuerySchema } from "./insights-params";
@@ -69,17 +70,56 @@ const historyIdSchema = t.String({ minLength: 1, maxLength: 64, pattern: "^[A-Za
  */
 const secretIdsSchema = t.Array(historyIdSchema, { minItems: 1, maxItems: MAX_COMMAND_BATCH });
 
+/** A setup login is running; see /setup/login. */
+let setupInFlight = false;
+
+/**
+ * Logs the client in and records who now owns the dashboard. Runs only while
+ * holding {@link setupInFlight}.
+ */
+async function finishSetup(
+  body: { username: string; password: string; key: string },
+  request: Request,
+  set: Context["set"]
+) {
+  const res = await AtuinCli.login(body);
+  if (!res.ok) {
+    set.status = 400;
+    return { message: res.stderr.trim() || "Login failed." };
+  }
+  // Credentials are deliberately not persisted here: atuin writes the
+  // session token to meta.db and the key to data_dir/key. What is kept is
+  // who the owner now is, and this browser is signed in as them.
+  try {
+    set.headers["set-cookie"] = Account.completeSetup(request, body.username);
+  } catch (err) {
+    // The client *is* logged in; only the dashboard's own database failed
+    // (Doctor reports why). The owner is resolved from the sync server
+    // later, and the token still works meanwhile.
+    console.error("Could not record the dashboard owner:", err instanceof Error ? err.message : err);
+  }
+  return { success: true };
+}
+
 export const apiPlugin = new Elysia({ prefix: "/api" })
-  // Every route behind the token. Loopback is not an authorisation boundary:
-  // another local account can reach 127.0.0.1, and these endpoints read
-  // command text containing credentials and delete history on every synced
-  // machine.
-  .onBeforeHandle(({ request, set, server }) => {
+  // Sign-in state and sign-in: registered before the guard, so outside it.
+  .use(sessionPlugin)
+  // Every other route behind a sign-in or the token. Loopback is not an
+  // authorisation boundary: another local account can reach 127.0.0.1, and
+  // these endpoints read command text containing credentials and delete
+  // history on every synced machine.
+  .onBeforeHandle(async ({ request, set, server }) => {
     // The peer address is what lets the opt-in local mode tell a browser on
     // the host or LAN from one on the internet; see isAuthorised.
-    if (isAuthorised(request, server?.requestIP(request)?.address)) return;
+    const auth = await Account.authenticate(request, server?.requestIP(request)?.address);
+    if (auth.ok) {
+      // Sliding session: a browser in use keeps being signed in. Token
+      // clients (scripts) are left without a cookie they never asked for.
+      if (auth.via === "session" && auth.renewal) set.headers["set-cookie"] = auth.renewal;
+      return;
+    }
     set.status = 401;
-    return { message: "Unauthorised: supply the dashboard token." };
+    return { message: "Unauthorised: sign in, or supply the dashboard token." };
   })
   // A machine without atuin set up is an expected deployment state (a fresh
   // container on first boot), not a server fault: report it as 503 with the
@@ -108,22 +148,26 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   })
   .post(
     "/setup/login",
-    async ({ body, set }) => {
+    async ({ body, request, set }) => {
       // Refuse while already bootstrapped: leaving this open would let anyone
       // who can reach the dashboard re-point the client at another account.
       if (readClientMeta().loggedIn) {
         set.status = 409;
         return { message: "Client is already logged in." };
       }
-
-      const res = await AtuinCli.login(body);
-      if (!res.ok) {
-        set.status = 400;
-        return { message: res.stderr.trim() || "Login failed." };
+      // One setup login at a time: two in flight could both pass the check
+      // above, and the one finishing last would record its account as owner
+      // while the client holds the other's session.
+      if (setupInFlight) {
+        set.status = 409;
+        return { message: "A setup login is already in progress." };
       }
-      // Credentials are deliberately not persisted here: atuin writes the
-      // session token to meta.db and the key to data_dir/key.
-      return { success: true };
+      setupInFlight = true;
+      try {
+        return await finishSetup(body, request, set);
+      } finally {
+        setupInFlight = false;
+      }
     },
     {
       body: t.Object({
@@ -133,6 +177,13 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       }),
     }
   )
+
+  .post("/session/logout", ({ request, set }) => {
+    // Behind the guard like everything else; a browser whose session already
+    // lapsed has nothing to sign out of, and its stale cookie is harmless.
+    set.headers["set-cookie"] = Account.endSession(request);
+    return { authenticated: false };
+  })
 
   // ─── Environment self-check ─────────────────────────────────────────────
   .get("/doctor", async () => await Doctor.run())

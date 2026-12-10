@@ -45,8 +45,23 @@ export interface JsonOptions {
   expect?: (value: unknown) => boolean;
 }
 
+/**
+ * Fired on `window` when an API call is answered 401: the sign-in lapsed or
+ * was revoked while the page was open. SetupGate listens and shows the
+ * sign-in screen, rather than every page showing its own "Unauthorised".
+ */
+export const SESSION_LOST_EVENT = "dashboard:session-lost";
+
 async function parse<T>(res: Response, options?: JsonOptions): Promise<T> {
-  if (!res.ok) throw await toError(res);
+  if (!res.ok) {
+    // Not for the sign-in endpoints themselves: a refused password is an
+    // answer for the form, not a lost session.
+    const signInRoute = new URL(res.url || "/", "http://x").pathname.startsWith("/api/session");
+    if (res.status === 401 && !signInRoute && typeof window !== "undefined") {
+      window.dispatchEvent(new Event(SESSION_LOST_EVENT));
+    }
+    throw await toError(res);
+  }
 
   const body = (await res.json()) as unknown;
   if (options?.expect && !options.expect(body)) {

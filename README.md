@@ -114,12 +114,23 @@ uses.
 
 [`docker-compose.yml`](docker-compose.yml) is the full, commented version.
 
-**Signing in.** The API requires a token. There are two ways to reach it:
+**Signing in.** Day to day, you sign in with your atuin username and
+password: the account this dashboard's own client is logged in as (its
+owner). Nobody else can sign in, even with a valid account on the same sync
+server. The password is checked by the sync server and never stored. This
+needs a self-hosted sync server: atuin's hosted service signs in through a
+different protocol, so with it only the token works.
 
-- **Local (the default above).** `ALLOW_LOCAL_HTTP=1` accepts the token over
-  plain HTTP, but only from loopback and private-network addresses: this
-  machine, the Docker bridge, your LAN, Tailscale. Public addresses are still
-  refused. `docker compose logs atuin-webui` prints a ready-made sign-in URL.
+The setup token (`dashboard/api-token` in the state directory) is only
+needed for the first visit, before the client is logged in, and for scripts
+(`X-Dashboard-Token` header) or recovery (`/auth?token=<token>`). There are two
+ways to reach the dashboard:
+
+- **Local (the default above).** `ALLOW_LOCAL_HTTP=1` accepts the token and
+  the password over plain HTTP, but only from loopback and private-network
+  addresses: this machine, the Docker bridge, your LAN, Tailscale. Public
+  addresses are still refused. `docker compose logs atuin-webui` prints a
+  ready-made first-visit URL.
 - **Behind a TLS reverse proxy.** Drop `ALLOW_LOCAL_HTTP`, set
   `TRUST_PROXY_HEADERS=1`, copy the token out, and open
   `https://<proxy>/auth?token=<token>`:
@@ -128,10 +139,19 @@ uses.
   docker compose cp atuin-webui:/var/lib/atuin-dashboard/dashboard/api-token .
   ```
 
-Plain HTTP means the token and session cookie cross your LAN unencrypted:
-anyone who can sniff that network can take them. The address check refuses
-public clients, but it is a safety net, not the boundary. The boundary is
-not publishing the port beyond networks you trust.
+The first visit leads to the setup form; logging the client in there makes
+that account the owner and signs you in. A sign-in lasts 400 days (the
+longest a browser keeps a cookie) and renews while the dashboard is used.
+**Sign out** in the sidebar ends one browser's sign-in. To sign every browser
+out, delete `dashboard/api-token` and restart: a new token is generated and
+every existing sign-in stops working. Logging the client in as a different
+account does the same. Five wrong passwords from one address lock it out for
+15 minutes.
+
+Plain HTTP means the token, the password and the session cookie cross your
+LAN unencrypted: anyone who can sniff that network can take them. The address
+check refuses public clients, but it is a safety net, not the boundary. The
+boundary is not publishing the port beyond networks you trust.
 
 **A local hostname such as `http://atuin.home.lan`.** Local mode covers it.
 Either publish the port on the LAN (`"3001:3001"` instead of the loopback-only
