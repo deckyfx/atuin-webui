@@ -170,12 +170,15 @@ them with comments. Boolean flags accept `1` or `true`.
 | `ATUIN_VERSION` | `18.23.0` | The release Doctor downloads when no binary is found. |
 
 **Sync-server admin pages (optional).** `ATUIN_SERVER_DB_PATH` (or
-`ATUIN_DB_PATH`), when set, wins outright. Otherwise `ATUIN_DB_URI` and the
-`db_uri` in `server.toml` are both read, and if both are set they must agree:
-when they disagree the dashboard reports a conflict instead of choosing (see
+`ATUIN_DB_PATH`), when set, wins outright. Otherwise, when
+`ATUIN_SERVER_CONFIG_DIR` is set, the `db_uri` in its `server.toml` is read
+too, and if it and `ATUIN_DB_URI` both name a database they must agree: when
+they disagree the dashboard reports a conflict instead of choosing (see
 [Run with Docker](#run-with-docker-next-to-the-atuin-server) for when they
-agree). SQLite only: a Postgres server is reported by Doctor and the admin
-pages stay hidden.
+agree). Without `ATUIN_SERVER_CONFIG_DIR`, `ATUIN_DB_URI` is used unchecked.
+SQLite only: a Postgres server is reported by Doctor, and the Users, Sessions
+and Activity pages stay in the navigation but show that the server database
+cannot be read.
 
 | Variable | Default | Meaning |
 |---|---|---|
