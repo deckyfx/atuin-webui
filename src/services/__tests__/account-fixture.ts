@@ -32,6 +32,8 @@ export interface FakeSync {
   down: boolean;
   /** Paths requested, in order. */
   calls: string[];
+  /** Runs as each request arrives, before it is answered: for races. */
+  onRequest?: (path: string) => void;
 }
 
 /** Scratch state for one test file: an app database, a client, a sync server. */
@@ -77,8 +79,11 @@ export function useAccountFixture(): AccountFixture {
     init?: RequestInit
   ) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
+    // Recorded before the origin check, so a request to any other server
+    // (atuin's hosted one included) shows up in `calls` even though it fails.
+    sync.calls.push(url.origin === SYNC ? url.pathname : url.href);
     if (url.origin !== SYNC) throw new Error(`unexpected fetch to ${url.origin}`);
-    sync.calls.push(url.pathname);
+    sync.onRequest?.(url.pathname);
     if (sync.down) return new Response("unavailable", { status: 503 });
 
     if (url.pathname === "/login" && init?.method === "POST") {

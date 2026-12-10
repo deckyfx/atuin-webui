@@ -1,10 +1,13 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { getAppDb } from "../../db/app";
 import { dashboardOwner, dashboardSessions } from "../../db/app-schema";
 import { OwnerStore } from "../../stores/account-store";
 import { Account, LoginThrottle, SIGN_IN_REFUSED } from "../account";
 import { SESSION_MAX_AGE_S } from "../auth";
-import { DEFAULT_SYNC_ADDRESS, resolveSyncAddress } from "../sync-server";
+import { checkCredentials, resolveSyncAddress, usernameForSession } from "../sync-server";
 import { useAccountFixture, type AccountFixture } from "./account-fixture";
 
 let fx: AccountFixture;
@@ -35,22 +38,80 @@ const req = (headers: Record<string, string> = {}, url = "http://127.0.0.1:3001/
 const cookieFrom = (setCookie: string) => ({ cookie: setCookie.split(";")[0]! });
 
 describe("sync address", () => {
-  test("ATUIN_SYNC_ADDRESS wins, then config.toml, then atuin's default", async () => {
-    expect(await resolveSyncAddress('sync_address = "https://other.example"')).toBe("http://sync.test");
-    const saved = Bun.env.ATUIN_SYNC_ADDRESS;
+  let dir: string;
+  let saved: string | undefined;
+  beforeAll(() => {
+    dir = mkdtempSync(join(tmpdir(), "sync-address-"));
+  });
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+  // Each test starts with no ATUIN_SYNC_ADDRESS, so config.toml decides.
+  beforeEach(() => {
+    saved = Bun.env.ATUIN_SYNC_ADDRESS;
     delete Bun.env.ATUIN_SYNC_ADDRESS;
+  });
+  afterEach(() => {
+    Bun.env.ATUIN_SYNC_ADDRESS = saved;
+  });
+
+  /** Writes a config.toml with this text and returns its path. */
+  const config = (name: string, text: string) => {
+    const path = join(dir, `${name}.toml`);
+    writeFileSync(path, text);
+    return path;
+  };
+
+  test("ATUIN_SYNC_ADDRESS wins over config.toml", async () => {
+    Bun.env.ATUIN_SYNC_ADDRESS = saved;
+    expect(await resolveSyncAddress(config("other", 'sync_address = "https://other.example"'))).toBe(
+      "http://sync.test"
+    );
+  });
+
+  test("config.toml's sync_address is used, without its trailing slash", async () => {
+    expect(await resolveSyncAddress(config("own", 'sync_address = "https://sync.example/atuin/"'))).toBe(
+      "https://sync.example/atuin"
+    );
+  });
+
+  // None of these falls back to atuin's hosted default, which would receive
+  // a self-hosted owner's password or the client's session.
+  test("no address when config.toml is absent, invalid, or names none", async () => {
+    expect(await resolveSyncAddress(join(dir, "missing.toml"))).toBeNull();
+    expect(await resolveSyncAddress(config("empty", ""))).toBeNull();
+    expect(await resolveSyncAddress(config("invalid", "not [valid toml"))).toBeNull();
+    expect(await resolveSyncAddress(config("unset", 'search_mode = "fuzzy"'))).toBeNull();
+    expect(await resolveSyncAddress(config("number", "sync_address = 123"))).toBeNull();
+    expect(await resolveSyncAddress(config("blank", 'sync_address = "  "'))).toBeNull();
+    expect(await resolveSyncAddress(config("slashes", 'sync_address = "///"'))).toBeNull();
+  });
+
+  test("no address when config.toml cannot be read", async () => {
+    // A directory where the file should be: unreadable for any user.
+    const notAFile = join(dir, "dir.toml");
+    mkdirSync(notAFile);
+    expect(await resolveSyncAddress(notAFile)).toBeNull();
+
+    // A config directory the dashboard may not enter. Root enters anyway,
+    // so this half only says something for an ordinary user.
+    const locked = join(dir, "locked");
+    mkdirSync(locked);
+    writeFileSync(join(locked, "config.toml"), 'sync_address = "https://sync.example"');
+    chmodSync(locked, 0o000);
     try {
-      expect(await resolveSyncAddress('sync_address = "https://sync.example/atuin/"')).toBe(
-        "https://sync.example/atuin"
-      );
-      expect(await resolveSyncAddress("")).toBe(DEFAULT_SYNC_ADDRESS);
-      expect(await resolveSyncAddress(null)).toBe(DEFAULT_SYNC_ADDRESS);
-      // An unparseable config is not "no config": nothing goes to the hosted
-      // default, which would receive a self-hosted owner's password.
-      expect(await resolveSyncAddress("not [valid toml")).toBeNull();
+      if (process.getuid?.() !== 0) {
+        expect(await resolveSyncAddress(join(locked, "config.toml"))).toBeNull();
+      }
     } finally {
-      Bun.env.ATUIN_SYNC_ADDRESS = saved;
+      chmodSync(locked, 0o700);
     }
+  });
+
+  test("with no address, nothing is sent to any server", async () => {
+    // The fixture points ATUIN_CLIENT_CONFIG_DIR at a directory with no
+    // config.toml; the fake fetch throws for any other origin.
+    expect(await checkCredentials("alice", "correct horse")).toBe("unavailable");
+    expect(await usernameForSession("tok-alice")).toBeNull();
+    expect(fx.sync.calls).toEqual([]);
   });
 });
 
@@ -226,9 +287,27 @@ describe("sessions", () => {
 
   test("signing out deletes the session and clears the cookie", async () => {
     const cookie = Account.startSession(req(), await Account.owner());
-    const cleared = Account.endSession(req(cookieFrom(cookie)));
-    expect(cleared).toContain("Max-Age=0");
+    const result = Account.endSession(req(cookieFrom(cookie)), null);
+    expect(result.ok && result.cookie).toContain("Max-Age=0");
     expect((await Account.authenticate(req(cookieFrom(cookie)), null)).ok).toBe(false);
+  });
+
+  test("signing out without a session cookie changes nothing", () => {
+    // Not even a clearing cookie: another site could otherwise sign a
+    // browser out by posting here.
+    expect(Account.endSession(req(), null)).toEqual({ ok: true, cookie: null });
+  });
+
+  test("signing out over plain HTTP off-host is refused, as every credential is", async () => {
+    const cookie = Account.startSession(req(), await Account.owner());
+    Bun.env.HOST = "0.0.0.0";
+    try {
+      const offHost = new Request("http://dash.example/api/session/logout", { headers: cookieFrom(cookie) });
+      expect(Account.endSession(offHost, "203.0.113.7")).toEqual({ ok: false, reason: "transport" });
+    } finally {
+      Bun.env.HOST = "127.0.0.1";
+    }
+    expect(getAppDb().select().from(dashboardSessions).all()).toHaveLength(1);
   });
 
   test("a setup-mode session lapses once an owner exists", async () => {
@@ -254,12 +333,84 @@ describe("sessions", () => {
   test("completing setup records the owner and signs every other browser out", async () => {
     const before = Account.startSession(req(), await Account.owner());
     fx.setClientSession("tok-bob");
-    const cookie = Account.completeSetup(req(), "bob");
+    const cookie = await Account.completeSetup(req(), "bob");
     expect(OwnerStore.get()?.username).toBe("bob");
     expect((await Account.authenticate(req(cookieFrom(before)), null)).ok).toBe(false);
+    expect((await Account.authenticate(req(cookieFrom(cookie!)), null)).ok).toBe(true);
+    // Confirmed once during setup, then trusted from the record.
+    expect(fx.sync.calls.filter((p) => p === "/api/v0/me")).toHaveLength(2);
+  });
+
+  test("completing setup records the account as the server names it", async () => {
+    await Account.completeSetup(req(), "ALICE");
+    expect(OwnerStore.get()?.username).toBe("alice");
+  });
+
+  test("completing setup records nothing when the client holds someone else's session", async () => {
+    // An `atuin login` as alice outside the dashboard won the race; the
+    // setup form's login for bob then succeeded without changing anything.
+    const cookie = await Account.completeSetup(req(), "bob");
+    expect(OwnerStore.get()).toBeUndefined();
+    // This browser is in setup mode until the owner resolves...
+    const row = getAppDb().select().from(dashboardSessions).get();
+    expect(row?.owner).toBeNull();
+    // ...and then lapses: the owner is alice, from the server, not bob.
+    expect(await Account.owner()).toBe("alice");
+    expect((await Account.authenticate(req(cookieFrom(cookie!)), null)).ok).toBe(false);
+  });
+
+  test("completing setup records nothing when the server cannot confirm the account", async () => {
+    fx.sync.down = true;
+    await Account.completeSetup(req(), "alice");
+    expect(OwnerStore.get()).toBeUndefined();
+    expect(getAppDb().select().from(dashboardSessions).get()?.owner).toBeNull();
+  });
+
+  test("completing setup records nothing when the client's session changes during the lookup", async () => {
+    fx.sync.onRequest = () => fx.setClientSession("tok-bob");
+    try {
+      await Account.completeSetup(req(), "alice");
+    } finally {
+      fx.sync.onRequest = undefined;
+    }
+    expect(OwnerStore.get()).toBeUndefined();
+    expect(getAppDb().select().from(dashboardSessions).get()?.owner).toBeNull();
+  });
+
+  test("completing setup grants no setup session once an owner was recorded during the lookup", async () => {
+    // Another request recorded bob as owner while this lookup waited: a
+    // setup-mode session issued now would outlive that hand-over.
+    fx.sync.onRequest = () => {
+      fx.setClientSession("tok-bob");
+      OwnerStore.set("bob", "hash-of-bob-session", Date.now());
+    };
+    try {
+      expect(await Account.completeSetup(req(), "alice")).toBeNull();
+    } finally {
+      fx.sync.onRequest = undefined;
+    }
+    expect(getAppDb().select().from(dashboardSessions).get()).toBeUndefined();
+  });
+
+  test("recording the first owner revokes the sessions the token issued before it", async () => {
+    // Issued in setup mode (no owner yet), as /auth?token= does.
+    fx.setClientSession(null);
+    const cookie = Account.startSession(req(), await Account.owner());
+    fx.setClientSession("tok-alice");
+    expect(await Account.owner()).toBe("alice");
+    expect(getAppDb().select().from(dashboardSessions).all()).toEqual([]);
+    // Gone, not just refused: a meta.db that later reads as absent (setup
+    // mode again) does not bring it back.
+    fx.setClientSession(null);
+    expect((await Account.authenticate(req(cookieFrom(cookie)), null)).ok).toBe(false);
+  });
+
+  test("recording the same owner again keeps its sessions", async () => {
+    const cookie = Account.startSession(req(), await Account.owner());
+    fx.sync.sessions["tok-alice-2"] = "alice";
+    fx.setClientSession("tok-alice-2");
+    expect(await Account.owner()).toBe("alice");
     expect((await Account.authenticate(req(cookieFrom(cookie)), null)).ok).toBe(true);
-    // Recorded from the client's own session: no need to ask the server.
-    expect(fx.sync.calls.filter((p) => p === "/api/v0/me")).toHaveLength(1);
   });
 
   test("the header token still works, and leaves no cookie behind", async () => {

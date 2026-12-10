@@ -1,4 +1,4 @@
-import { eq, lt } from "drizzle-orm";
+import { eq, isNull, lt } from "drizzle-orm";
 import { getAppDb } from "../db/app";
 import {
   dashboardOwner,
@@ -18,8 +18,21 @@ export class OwnerStore {
   }
 
   /**
-   * Records the owner. When the username changes, every browser session is
-   * deleted in the same transaction: they were granted to someone else.
+   * Records the owner, revoking in the same transaction the browser sessions
+   * that it makes invalid:
+   *
+   * - a different username than before: every session, as they were granted
+   *   to someone else;
+   * - otherwise, the sessions granted while there was no owner (owner null,
+   *   issued by the setup token in setup mode). The guard already refuses
+   *   them once an owner resolves, but kept, they would count again whenever
+   *   the owner cannot be resolved -- a client whose meta.db reads as absent
+   *   looks like setup mode -- and so outlive the hand-over to the owner.
+   *   This covers the first owner and a client logged back in as the
+   *   recorded one after a spell in setup mode alike.
+   *
+   * A refresh for the same account (the client re-logged in) keeps the
+   * sessions granted to that account.
    *
    * @param clientSessionHash SHA-256 of the client's session token the
    *   owner was established from; see the schema.
@@ -35,6 +48,8 @@ export class OwnerStore {
       // LOWER(username)): "Alice" and "alice" cannot be two accounts.
       if (previous && previous.username.toLowerCase() !== username.toLowerCase()) {
         tx.delete(dashboardSessions).run();
+      } else {
+        tx.delete(dashboardSessions).where(isNull(dashboardSessions.owner)).run();
       }
       tx.insert(dashboardOwner)
         .values({ id: OWNER_ROW, username, clientSessionHash, recordedAt: now })

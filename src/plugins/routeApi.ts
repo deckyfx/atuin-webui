@@ -89,9 +89,11 @@ async function finishSetup(
   }
   // Credentials are deliberately not persisted here: atuin writes the
   // session token to meta.db and the key to data_dir/key. What is kept is
-  // who the owner now is, and this browser is signed in as them.
+  // who the owner now is (as the sync server names them), and this browser
+  // is signed in as them.
   try {
-    set.headers["set-cookie"] = Account.completeSetup(request, body.username);
+    const cookie = await Account.completeSetup(request, body.username);
+    if (cookie) set.headers["set-cookie"] = cookie;
   } catch (err) {
     // The client *is* logged in; only the dashboard's own database failed
     // (Doctor reports why). The owner is resolved from the sync server
@@ -102,7 +104,8 @@ async function finishSetup(
 }
 
 export const apiPlugin = new Elysia({ prefix: "/api" })
-  // Sign-in state and sign-in: registered before the guard, so outside it.
+  // Sign-in state, sign-in and sign-out: registered before the guard, so
+  // outside it.
   .use(sessionPlugin)
   // Every other route behind a sign-in or the token. Loopback is not an
   // authorisation boundary: another local account can reach 127.0.0.1, and
@@ -177,13 +180,6 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       }),
     }
   )
-
-  .post("/session/logout", ({ request, set }) => {
-    // Behind the guard like everything else; a browser whose session already
-    // lapsed has nothing to sign out of, and its stale cookie is harmless.
-    set.headers["set-cookie"] = Account.endSession(request);
-    return { authenticated: false };
-  })
 
   // ─── Environment self-check ─────────────────────────────────────────────
   .get("/doctor", async () => await Doctor.run())

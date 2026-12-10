@@ -1,9 +1,6 @@
 import { join } from "node:path";
 import { envConfig } from "../env-config";
 
-/** atuin's own default (settings.rs: DEFAULT_SYNC_URL). */
-export const DEFAULT_SYNC_ADDRESS = "https://api.atuin.sh";
-
 /**
  * Upper bound on each call to the sync server. These run inside a sign-in
  * request, so an unreachable server must fail the attempt rather than hold
@@ -15,53 +12,54 @@ export const SYNC_TIMEOUT_MS = 10_000;
 export type CredentialCheck = "accepted" | "rejected" | "unavailable";
 
 /**
- * The `sync_address` string from config.toml text: undefined when it names
- * none, null when the text is not valid TOML.
+ * The `sync_address` named in config.toml text, trimmed; null when the text
+ * is not valid TOML or the value is missing, empty or not a string.
  */
-function syncAddressFromConfig(text: string | null): string | undefined | null {
-  if (!text) return undefined;
+function syncAddressFromConfig(text: string): string | null {
   try {
     const value = (Bun.TOML.parse(text) as Record<string, unknown>).sync_address;
-    return typeof value === "string" && value.trim() ? value.trim() : undefined;
+    return typeof value === "string" && value.trim() ? value.trim() : null;
   } catch {
     return null;
   }
 }
 
 /**
- * The sync server the client talks to, resolved as the CLI resolves it:
- * ATUIN_SYNC_ADDRESS (which the dashboard also forwards to every CLI call,
- * see atuinSettingOverrides), then `sync_address` in config.toml, then
- * atuin's default. Returned without a trailing slash.
+ * The sync server the client talks to: ATUIN_SYNC_ADDRESS (which the
+ * dashboard also forwards to every CLI call, see atuinSettingOverrides), else
+ * `sync_address` in the client's config.toml. Returned without a trailing
+ * slash.
  *
- * Null when a config.toml exists but cannot be read or parsed. Falling back
- * to atuin's default there would send a self-hosted owner's password, or the
- * client's session, to atuin's hosted service; nothing is sent instead.
- * Only a config.toml that is absent means atuin's defaults.
+ * Null whenever neither names one: no config.toml, one that cannot be read
+ * (including a config directory the dashboard may not enter), invalid TOML,
+ * or a `sync_address` that is missing or not a string. There is deliberately
+ * no fallback to atuin's hosted default: the address receives the owner's
+ * password and the client's session, and password sign-in only works against
+ * a self-hosted server anyway. Guessing wrong would send a self-hosted
+ * owner's credentials to a third party; with null, nothing is sent and
+ * sign-in is "unavailable" (the token still works).
  *
- * @param configText injectable for tests; by default the client's config.toml
- *   is read.
+ * @param configPath The config.toml to read; the client's own by default.
+ *   Injectable for tests.
  */
-export async function resolveSyncAddress(configText?: string | null): Promise<string | null> {
-  const fromEnv = envConfig.SYNC_ADDRESS?.trim();
-  let address: string | undefined | null = fromEnv || undefined;
+export async function resolveSyncAddress(
+  configPath: string = join(envConfig.CLIENT_CONFIG_DIR, "config.toml")
+): Promise<string | null> {
+  let address = envConfig.SYNC_ADDRESS?.trim() || null;
   if (!address) {
-    let text = configText;
-    if (text === undefined) {
-      const file = Bun.file(join(envConfig.CLIENT_CONFIG_DIR, "config.toml"));
-      if (!(await file.exists())) text = null;
-      else {
-        try {
-          text = await file.text();
-        } catch {
-          return null;
-        }
-      }
+    let text: string;
+    try {
+      // Read directly, with no exists() probe first: Bun reports a file in
+      // a directory it may not enter as absent. Absent, unreadable and
+      // invalid all end the same way, with no address.
+      text = await Bun.file(configPath).text();
+    } catch {
+      return null;
     }
     address = syncAddressFromConfig(text);
-    if (address === null) return null;
   }
-  return (address ?? DEFAULT_SYNC_ADDRESS).replace(/\/+$/, "");
+  // `|| null`: an address that was only slashes names nothing.
+  return address?.replace(/\/+$/, "") || null;
 }
 
 /**
@@ -76,10 +74,12 @@ export async function resolveSyncAddress(configText?: string | null): Promise<st
  * or proxy, a 5xx, a timeout, an unreachable host, or a 200 that does not
  * look like atuin -- is "unavailable", so the operator's log does not blame
  * the password for a server problem. Callers refuse the sign-in either way.
+ * With no sync address configured (see {@link resolveSyncAddress}) nothing
+ * is sent and the answer is "unavailable" too.
  *
  * Note: atuin's hosted service (api.atuin.sh / hub.atuin.sh) now signs in
  * through its Hub protocol; this legacy endpoint is what self-hosted servers
- * answer.
+ * answer, which is why there is no hosted default to fall back to.
  */
 export async function checkCredentials(username: string, password: string): Promise<CredentialCheck> {
   const address = await resolveSyncAddress();
@@ -120,7 +120,8 @@ export async function checkCredentials(username: string, password: string): Prom
 
 /**
  * The username a client session token belongs to, via `GET /api/v0/me`, or
- * null when the server cannot say (unreachable, token refused, odd answer).
+ * null when the server cannot say (no sync address configured, unreachable,
+ * token refused, odd answer).
  *
  * @param session The client's token from meta.db. Sent only to the client's
  *   own sync server, which issued it.

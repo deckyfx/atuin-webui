@@ -152,8 +152,30 @@ describe("signing out", () => {
     expect((await get(GUARDED, cookieOf(login))).status).toBe(401);
   });
 
-  test("is itself behind the guard", async () => {
-    expect((await post("/api/session/logout", {})).status).toBe(401);
+  test("works while the owner cannot be resolved, and the cookie stays dead after", async () => {
+    const login = await post("/api/session/login", { username: "alice", password: "correct horse" });
+    // The client re-logged in (same account) while the sync server is down:
+    // the owner cannot be resolved, so the guard would answer 401.
+    fx.sync.sessions["tok-alice-2"] = "alice";
+    fx.setClientSession("tok-alice-2");
+    fx.sync.down = true;
+    expect((await get(GUARDED, cookieOf(login))).status).toBe(401);
+
+    const res = await post("/api/session/logout", {}, cookieOf(login));
+    expect(res.status).toBe(200);
+    expect(res.headers.get("set-cookie")).toContain("Max-Age=0");
+
+    // The lookup recovers for the same owner: the old cookie does not.
+    fx.sync.down = false;
+    Account.forget();
+    expect((await get(GUARDED, cookieOf(login))).status).toBe(401);
+    expect(getAppDb().select().from(dashboardSessions).all()).toEqual([]);
+  });
+
+  test("needs no valid session, and without a cookie changes nothing", async () => {
+    const res = await post("/api/session/logout", {});
+    expect(res.status).toBe(200);
+    expect(res.headers.get("set-cookie")).toBeNull();
   });
 });
 

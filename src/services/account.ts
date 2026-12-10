@@ -31,6 +31,15 @@ export type Authentication =
       renewal: string | null;
     };
 
+/** Outcome of signing a browser out; see {@link Account.endSession}. */
+export type SignOutResult =
+  | {
+      ok: true;
+      /** Set-Cookie clearing the session; null when the request sent none. */
+      cookie: string | null;
+    }
+  | { ok: false; reason: "transport" };
+
 /** Outcome of a password sign-in attempt. */
 export type SignInResult =
   | { ok: true; cookie: string }
@@ -207,18 +216,43 @@ export class Account {
    * Records the owner after the setup form logged the client in, signs every
    * other browser out, and returns the cookie signing this one in.
    *
-   * @param username As the sync server accepted it in `atuin login`.
+   * The owner recorded is the account the sync server says owns the client's
+   * session, not the name typed into the form. They can differ: `atuin
+   * login` succeeds without changing anything when the client already holds
+   * a session, so a login run outside the dashboard (as someone else) between
+   * the setup check and this call would otherwise pair the typed name with
+   * another account's session. That pair is trusted without asking the
+   * server again (see {@link owner}), so it must be right when written.
+   *
+   * Nothing is recorded when the server cannot confirm the typed account, or
+   * the client's session changed during the lookup: {@link owner} then
+   * resolves it through the server later, and this browser gets a setup-mode
+   * session (granted to no owner), which lapses once an owner resolves.
+   *
+   * @param username As typed into the setup form and accepted by `atuin login`.
    */
-  static completeSetup(request: Request, username: string, now = Date.now()): string {
+  static async completeSetup(request: Request, username: string, now = Date.now()): Promise<string | null> {
+    let owner: string | null = null;
     const session = readClientSession();
     if (session) {
-      OwnerStore.set(username, sha256(session), now);
-      this.ownerMiss = null;
+      const confirmed = await usernameForSession(session);
+      // Re-read after the wait: an answer about a session the client no
+      // longer holds says nothing about who owns it now.
+      if (confirmed && sameAccount(confirmed, username) && readClientSession() === session) {
+        // The server's spelling: it is what /api/v0/me will answer later.
+        OwnerStore.set(confirmed, sha256(session), now);
+        this.ownerMiss = null;
+        owner = confirmed;
+      }
     }
     // A (re-)login is a change of hands as far as the dashboard can tell:
     // nobody signed in before it stays signed in after it.
     LoginSessionStore.deleteAll();
-    return this.startSession(request, session ? username : null, now);
+    // Unconfirmed, yet an owner exists: another request recorded one while
+    // the lookup waited. A setup-mode session now would outlive the hand-over
+    // that is meant to end them, so this browser signs in with the password.
+    if (!owner && OwnerStore.get()) return null;
+    return this.startSession(request, owner, now);
   }
 
   /**
@@ -238,11 +272,29 @@ export class Account {
     return sessionCookie(request, id);
   }
 
-  /** Deletes the request's session, if it has one, and returns the clearing cookie. */
-  static endSession(request: Request): string {
+  /**
+   * Signs this browser out: deletes the session its cookie names, if any,
+   * and returns the Set-Cookie clearing it.
+   *
+   * Needs neither the owner nor a valid session, so it works while the owner
+   * cannot be resolved (a sync server outage) and for a session that already
+   * lapsed: the row is gone either way, rather than coming back to life once
+   * the owner resolves again. The cookie only names the one session it
+   * revokes, so holding it is all the authority needed.
+   *
+   * Two limits: the transport rule credentials are held to (a cookie sent
+   * over a cleartext hop off-host is refused, as for every other request),
+   * and a request carrying no session cookie changes nothing. Without the
+   * latter, any site could sign a browser out by posting here: its
+   * SameSite=Strict cookie is not sent cross-site, but a clearing Set-Cookie
+   * in the answer would still be applied.
+   */
+  static endSession(request: Request, peer: string | null | undefined): SignOutResult {
+    if (!transportAllowed(request, peer)) return { ok: false, reason: "transport" };
     const id = readSessionCookie(request);
-    if (id) LoginSessionStore.delete(sessionIdHash(id));
-    return clearedSessionCookie(request);
+    if (!id) return { ok: true, cookie: null };
+    LoginSessionStore.delete(sessionIdHash(id));
+    return { ok: true, cookie: clearedSessionCookie(request) };
   }
 
   /**

@@ -119,7 +119,12 @@ password: the account this dashboard's own client is logged in as (its
 owner). Nobody else can sign in, even with a valid account on the same sync
 server. The password is checked by the sync server and never stored. This
 needs a self-hosted sync server: atuin's hosted service signs in through a
-different protocol, so with it only the token works.
+different protocol, so with it only the token works. The dashboard must also
+know that server's address, from `ATUIN_SYNC_ADDRESS` or `sync_address` in
+the client's `config.toml`. Without either (or with a `config.toml` it cannot
+read or parse) password sign-in is refused rather than tried against atuin's
+hosted default, so a self-hosted password never leaves for a third party; the
+token still works.
 
 The setup token (`dashboard/api-token` in the state directory) is only
 needed for the first visit, before the client is logged in, and for scripts
@@ -145,8 +150,10 @@ longest a browser keeps a cookie) and renews while the dashboard is used.
 **Sign out** in the sidebar ends one browser's sign-in. To sign every browser
 out, delete `dashboard/api-token` and restart: a new token is generated and
 every existing sign-in stops working. Logging the client in as a different
-account does the same. Five wrong passwords from one address lock it out for
-15 minutes.
+account does the same. Five failed sign-ins from one address within 15
+minutes lock it out for 15 minutes, even with the right password. Every
+failure counts: a wrong username, a wrong password, or a sync server that
+could not be reached. The token keeps working during a lockout.
 
 Plain HTTP means the token, the password and the session cookie cross your
 LAN unencrypted: anyone who can sniff that network can take them. The address
@@ -256,12 +263,17 @@ counts, never commands. The file is opened read-write but never created:
 SQLite in WAL mode writes its `-shm` file even to read, and the admin pages
 can revoke sessions and delete users.
 
-**Access needs a token.** On first start the dashboard writes a random token to
-`<DASHBOARD_CONFIG_DIR>/api-token` (mode 0600). Every `/api` route requires it,
-on loopback too: another account on the same machine can reach 127.0.0.1.
-Opening `/auth?token=<token>` swaps it for an `HttpOnly`, `SameSite=Strict`
-cookie (also `Secure` over TLS) and redirects to the app, so the token leaves
-the address bar.
+**Access needs a sign-in or the token.** On first start the dashboard writes
+a random token to `<DASHBOARD_CONFIG_DIR>/api-token` (mode 0600). A browser
+gets in one of two ways, both ending in an `HttpOnly`, `SameSite=Strict`
+session cookie (also `Secure` over TLS) that holds a random id, never the
+token: signing in with the owner's atuin username and password
+(`POST /api/session/login`), or opening `/auth?token=<token>`, which swaps the
+token for that cookie and redirects to the app, so the token leaves the
+address bar. `GET /api/session` (which screen to show), `/api/session/login`
+and `/api/session/logout` are open. Every other `/api` route needs a live
+session cookie or the token (`X-Dashboard-Token`), on loopback too: another
+account on the same machine can reach 127.0.0.1.
 
 **Where the token is accepted:**
 

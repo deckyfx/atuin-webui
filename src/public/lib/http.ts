@@ -52,12 +52,18 @@ export interface JsonOptions {
  */
 export const SESSION_LOST_EVENT = "dashboard:session-lost";
 
+/**
+ * Endpoints whose 401 is an answer, not a lost session: the sign-in status
+ * check and the password form (a refused password is for the form to show).
+ * Exact paths, not a prefix: everything else under /api/session, sign-out
+ * included, can only 401 because the session is gone.
+ */
+const SIGN_IN_PATHS = new Set(["/api/session", "/api/session/login"]);
+
 async function parse<T>(res: Response, options?: JsonOptions): Promise<T> {
   if (!res.ok) {
-    // Not for the sign-in endpoints themselves: a refused password is an
-    // answer for the form, not a lost session.
-    const signInRoute = new URL(res.url || "/", "http://x").pathname.startsWith("/api/session");
-    if (res.status === 401 && !signInRoute && typeof window !== "undefined") {
+    const path = new URL(res.url || "/", "http://x").pathname.replace(/\/+$/, "");
+    if (res.status === 401 && !SIGN_IN_PATHS.has(path) && typeof window !== "undefined") {
       window.dispatchEvent(new Event(SESSION_LOST_EVENT));
     }
     throw await toError(res);

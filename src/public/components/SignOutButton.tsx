@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { LogOut } from "lucide-react";
-import { errorMessage, postJson } from "../lib/http";
+import { errorMessage, postJson, SESSION_LOST_EVENT } from "../lib/http";
 import { useToastStore } from "../stores/toast-store";
 
 /**
@@ -22,6 +22,11 @@ export function SignOutButton() {
     } catch (err) {
       setBusy(false);
       push("error", errorMessage(err, "Could not sign out."));
+      // Have SetupGate ask the server where this browser stands: when the
+      // session is already gone (or this hop cannot carry it) that is the
+      // sign-in screen, not a dashboard left up with an error toast. A
+      // session that is still live keeps the dashboard, which is the truth.
+      window.dispatchEvent(new Event(SESSION_LOST_EVENT));
     }
   }
 
