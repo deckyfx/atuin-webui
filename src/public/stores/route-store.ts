@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { flushSync } from "react-dom";
 
 /** Top-level sections. The hash owns client navigation; the path stays server-side. */
 const SECTIONS = [
@@ -63,19 +64,33 @@ export function toHash(section: Section, rest: string[] = []): string {
   return `#${[section, ...rest.map(encodeURIComponent)].join("/")}`;
 }
 
-export const useRouteStore = create<RouteState>((set) => ({
+/**
+ * Moves focus to the content area after a section change.
+ *
+ * Without this, focus stays on the link that was activated — or, from the
+ * drawer, on an element that just left the page — and a keyboard or screen
+ * reader user is given no sign that the view changed.
+ */
+function focusMain(): void {
+  document.getElementById("main")?.focus({ preventScroll: true });
+}
+
+export const useRouteStore = create<RouteState>((set, get) => ({
   route: DEFAULT,
 
+  /**
+   * Navigates by writing the hash and nothing else. The resulting hashchange
+   * is the one code path that updates state, so a link click, a programmatic
+   * call and the back button all behave identically.
+   */
   navigate: (section, ...rest) => {
     const hash = toHash(section, rest);
     if (window.location.hash !== hash) window.location.hash = hash;
-    set({ route: { section, rest } });
   },
 
   init: () => {
-    const sync = () => {
+    const sync = (initial: boolean) => {
       const route = parseHash(window.location.hash);
-      set({ route });
 
       // An unsupported fragment falls back to the default section, so rewrite
       // the address bar to match. Otherwise the URL keeps claiming a route the
@@ -84,10 +99,35 @@ export const useRouteStore = create<RouteState>((set) => ({
       if (window.location.hash !== canonical) {
         window.history.replaceState(null, "", canonical);
       }
-    };
-    sync();
 
-    window.addEventListener("hashchange", sync);
-    return () => window.removeEventListener("hashchange", sync);
+      // Only a change of section is a page change worth animating and
+      // announcing. Sub-routes update in place, and the first sync is the
+      // initial render, not a navigation.
+      const sectionChanged = !initial && route.section !== get().route.section;
+      if (!sectionChanged) {
+        set({ route });
+        return;
+      }
+
+      if (!document.startViewTransition) {
+        set({ route });
+        focusMain();
+        return;
+      }
+      // flushSync, so React commits inside the callback: the browser snapshots
+      // the new state when the callback returns, and a deferred render would
+      // be captured as "nothing changed".
+      const transition = document.startViewTransition(() => {
+        flushSync(() => set({ route }));
+      });
+      // finally, not then: a skipped transition rejects, and focus must still
+      // move when it does.
+      transition.finished.finally(focusMain);
+    };
+    sync(true);
+
+    const onHashChange = () => sync(false);
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
   },
 }));

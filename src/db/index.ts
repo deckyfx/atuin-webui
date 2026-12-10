@@ -2,6 +2,7 @@ import { drizzle } from "drizzle-orm/bun-sqlite";
 import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import { Database } from "bun:sqlite";
 import { envConfig } from "../env-config";
+import { describeLocation } from "../lib/server-db-location";
 import * as schema from "./schema";
 
 /** Thrown when the sync-server database is not reachable from this host. */
@@ -53,8 +54,10 @@ export function getServerDb(): BunSQLiteDatabase<typeof schema> {
       );
     }
     throw new ServerDbUnavailableError(
-      `Cannot open the atuin server database at ${Bun.env.ATUIN_SERVER_DB_PATH ?? Bun.env.ATUIN_DB_PATH}. ` +
-        `Leave ATUIN_SERVER_DB_PATH unset to hide the sync-server admin pages.`,
+      `Cannot open the atuin server database at ${describeLocation(envConfig.SERVER_DB_LOCATION)}: ` +
+        `${err instanceof Error ? err.message : String(err)}. ` +
+        `The dashboard needs the server's data directory mounted read-write, ` +
+        `because SQLite in WAL mode writes its -shm file even to read.`,
       { cause: err }
     );
   }

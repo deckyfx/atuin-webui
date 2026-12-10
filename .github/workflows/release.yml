@@ -1,0 +1,190 @@
+# Publishes the image to Docker Hub and, when package.json carries a version
+# that has not been released yet, cuts the release.
+#
+# package.json "version" is the single source of truth. To release:
+#   1. bump "version" in package.json (e.g. 0.1.0 -> 0.2.0)
+#   2. merge to main
+# This workflow then pushes deckyfx/atuin-webui:<version>, :<major>.<minor>
+# and :latest, builds every binary, and creates the GitHub release and the
+# v<version> tag. A push that does not change the version publishes :edge only.
+#
+# Required repository secrets: DOCKERHUB_USERNAME, DOCKERHUB_TOKEN.
+# Optional repository variable: DOCKERHUB_IMAGE (default deckyfx/atuin-webui).
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Never two releases racing for the same tag; never cancel one half-pushed.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  IMAGE: ${{ vars.DOCKERHUB_IMAGE || 'deckyfx/atuin-webui' }}
+
+jobs:
+  version:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      minor: ${{ steps.v.outputs.minor }}
+      release: ${{ steps.v.outputs.release }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # tags are needed to know what is already released
+      - id: v
+        run: |
+          version="$(jq -r .version package.json)"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::package.json version '$version' is not semver"; exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "minor=$(cut -d. -f1,2 <<<"$version")" >> "$GITHUB_OUTPUT"
+          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "v$version is already released; publishing :edge only."
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
+            echo "v$version is new; releasing."
+          fi
+
+  # The same gate as CI. Re-run here rather than trusted, because a direct
+  # push to main does not wait for the CI workflow.
+  check:
+    name: Typecheck and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+      - run: bun run scripts/embed-migrations.ts
+      - run: bun run typecheck
+      - run: bun test
+
+  docker:
+    name: Docker image
+    needs: [version, check]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # No QEMU: the builder stage runs on the runner's own platform and
+      # cross-compiles, and the distroless runtime stage only copies files.
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          # The version tags come from package.json, not from a git ref:
+          # this runs on a branch push, before the tag exists.
+          tags: |
+            type=raw,value=edge
+            type=sha,prefix=sha-
+            type=raw,value=${{ needs.version.outputs.version }},enable=${{ needs.version.outputs.release == 'true' }}
+            type=raw,value=${{ needs.version.outputs.minor }},enable=${{ needs.version.outputs.release == 'true' }}
+            type=raw,value=latest,enable=${{ needs.version.outputs.release == 'true' }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.version.outputs.version }}
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ needs.version.outputs.version }}
+            REVISION=${{ github.sha }}
+          # Build provenance and an SBOM, attached to the image in the registry.
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Keeps the Docker Hub page in step with the README. Non-fatal: it needs
+      # a token with the Read, Write, Delete scope, and a description that
+      # failed to update is no reason to fail a release that already shipped.
+      - name: Update Docker Hub description
+        if: needs.version.outputs.release == 'true'
+        continue-on-error: true
+        uses: peter-evans/dockerhub-description@v5
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: ${{ env.IMAGE }}
+          short-description: Web dashboard for Atuin shell history and its self-hosted sync server
+          readme-filepath: ./README.md
+
+  binaries:
+    name: Binaries
+    needs: [version, check]
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+      # Every target, cross-compiled from this one runner.
+      - run: bun run build.ts --skip-web
+      - name: Verify the binary reports the release version
+        run: test "$(./binaries/atuin-dashboard-linux-x64 --version)" = "${{ needs.version.outputs.version }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: binaries
+          path: binaries/
+          if-no-files-found: error
+
+  github-release:
+    name: GitHub release
+    # After the image: the tag is what marks a version as released, so it is
+    # only created once everything it names has actually been published.
+    needs: [version, docker, binaries]
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: binaries
+          path: binaries
+      - uses: softprops/action-gh-release@v3
+        with:
+          tag_name: v${{ needs.version.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          name: v${{ needs.version.outputs.version }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: binaries/*
+          body: |
+            ## Docker
+
+            ```bash
+            docker pull ${{ env.IMAGE }}:${{ needs.version.outputs.version }}
+            ```
+
+            Multi-arch: `linux/amd64`, `linux/arm64`.
+
+            ## Binaries
+
+            Self-contained executables for Linux, macOS and Windows are attached.
+            Verify a download with `sha256sum -c SHA256SUMS --ignore-missing`.

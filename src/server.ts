@@ -4,6 +4,7 @@ import { appPlugin } from "./plugins/routeApp";
 import { envConfig } from "./env-config";
 import { Migrator } from "./db/migrator";
 import { startupUrl, tokenPath } from "./services/auth";
+import { APP_VERSION } from "./version";
 
 // Bring the dashboard's own database up to date before serving.
 //
@@ -45,9 +46,16 @@ const app = new Elysia()
 
 // The token is in the URL because that is the only place the owning user
 // reliably sees it; the visit exchanges it for a cookie and drops it.
-console.log(`Atuin Dashboard running at ${startupUrl()}`);
+console.log(`Atuin Dashboard ${APP_VERSION} running at ${startupUrl()}`);
 console.log(`Token file: ${tokenPath()} (mode 0600)`);
-if (!envConfig.IS_LOOPBACK_HOST) {
+if (!envConfig.IS_LOOPBACK_HOST && envConfig.ALLOW_LOCAL_HTTP) {
+  console.warn(
+    `⚠️  Listening on ${envConfig.HOST} with ALLOW_LOCAL_HTTP set: the token is ` +
+      `accepted over plain HTTP from loopback and private-network clients ` +
+      `(10/8, 172.16/12, 192.168/16, 100.64/10, link-local, fd00::/8). Public ` +
+      `clients still need TLS. Publish the port only where you mean it to reach.`
+  );
+} else if (!envConfig.IS_LOOPBACK_HOST) {
   console.warn(
     `⚠️  Listening on ${envConfig.HOST} with ALLOW_PUBLIC_BIND set. The API ` +
       `requires a token, and off-host it is refused unless the request arrives ` +

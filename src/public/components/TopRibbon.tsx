@@ -1,20 +1,38 @@
 import React, { useEffect, useState } from "react";
-import { RefreshCw, Sun, Moon, MonitorSmartphone, ShieldAlert, Database } from "lucide-react";
+import { RefreshCw, Sun, Moon, ShieldAlert, Database } from "lucide-react";
 import { useThemeStore } from "../stores/theme-store";
-import type { ThemePreference } from "../stores/theme-store";
 import { useToastStore } from "../stores/toast-store";
-import { getJson, postJson, errorMessage } from "../lib/http";
+import { postJson, errorMessage } from "../lib/http";
+import { useStatusStore } from "../stores/status-store";
+import { NavDrawer } from "./NavDrawer";
 
-interface SetupStatus {
-  profile: string;
-  loggedIn: boolean;
+/**
+ * Two-state colour scheme toggle: "follow the OS" or "the other one".
+ *
+ * Both faces are in the markup and styles.css shows the one matching the
+ * scheme on screen, so the button stays truthful when the OS switches scheme
+ * with no script running. Its accessible name is the visible face's hidden
+ * text, which names the action rather than the state.
+ */
+function ThemeToggle() {
+  const toggle = useThemeStore((s) => s.toggle);
+  return (
+    <button
+      type="button"
+      onClick={toggle}
+      className="theme-toggle rounded-lg border border-line p-1.5 text-ink-muted hover:text-ink hover:bg-hover"
+    >
+      <span data-when="light" className="items-center">
+        <Sun size={14} aria-hidden="true" />
+        <span className="sr-only">Switch to dark theme</span>
+      </span>
+      <span data-when="dark" className="items-center">
+        <Moon size={14} aria-hidden="true" />
+        <span className="sr-only">Switch to light theme</span>
+      </span>
+    </button>
+  );
 }
-
-const THEMES: Array<{ value: ThemePreference; icon: typeof Sun; label: string }> = [
-  { value: "light", icon: Sun, label: "Light" },
-  { value: "dark", icon: Moon, label: "Dark" },
-  { value: "auto", icon: MonitorSmartphone, label: "Match system" },
-];
 
 /**
  * Sticky global ribbon.
@@ -24,35 +42,17 @@ const THEMES: Array<{ value: ThemePreference; icon: typeof Sun; label: string }>
  * manual sync.
  */
 export function TopRibbon() {
-  const { preference, setPreference } = useThemeStore();
   const push = useToastStore((s) => s.push);
-  const [status, setStatus] = useState<SetupStatus | null>(null);
+  const status = useStatusStore((s) => s.status);
+  // The badge distinguishes "unavailable" from "loading" rather than showing
+  // an ellipsis forever when the request failed.
+  const statusFailed = useStatusStore((s) => s.failed);
+  const loadStatus = useStatusStore((s) => s.load);
   const [syncing, setSyncing] = useState(false);
-  const [statusFailed, setStatusFailed] = useState(false);
 
-  useEffect(() => {
-    // Cancelled on unmount: a response landing afterwards would set state on a
-    // component that is gone.
-    let live = true;
-    getJson<SetupStatus>("/api/setup/status")
-      .then((s) => {
-        if (!live) return;
-        setStatus(s);
-        setStatusFailed(false);
-      })
-      // Failure and "still loading" are both `status === null`, but they are
-      // not the same state: one resolves on its own, the other never will.
-      // The badge says which rather than showing a spinner forever.
-      .catch(() => {
-        if (!live) return;
-        setStatus(null);
-        setStatusFailed(true);
-      });
-
-    return () => {
-      live = false;
-    };
-  }, []);
+  // The ribbon is mounted on every page, so it owns the one status request;
+  // the brand header reads the version from the same response.
+  useEffect(() => loadStatus(), [loadStatus]);
 
   async function sync() {
     setSyncing(true);
@@ -73,7 +73,8 @@ export function TopRibbon() {
   const known = status !== null;
 
   return (
-    <header className="sticky top-0 z-30 flex items-center gap-4 h-12 px-5 border-b border-line bg-overlay/85 backdrop-blur-md">
+    <header className="sticky top-0 z-30 flex items-center gap-3 sm:gap-4 h-12 px-4 sm:px-5 border-b border-line bg-overlay/85 backdrop-blur-md">
+      <NavDrawer />
       <div
         className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium ${
           live && known
@@ -111,62 +112,7 @@ export function TopRibbon() {
         {syncing ? "Syncing…" : "Sync"}
       </button>
 
-      <div
-        className="flex items-center rounded-lg border border-line p-0.5"
-        role="group"
-        aria-label="Colour theme"
-      >
-        {THEMES.map(({ value, icon: Icon, label }) => (
-          <button
-            key={value}
-            onClick={() => setPreference(value)}
-            title={label}
-            aria-label={label}
-            aria-pressed={preference === value}
-            className={`rounded-md p-1.5 transition-colors ${
-              preference === value
-                ? "bg-hover text-ink"
-                : "text-ink-subtle hover:text-ink-muted"
-            }`}
-          >
-            <Icon size={14} />
-          </button>
-        ))}
-      </div>
+      <ThemeToggle />
     </header>
-  );
-}
-
-/** Transient feedback for ribbon and page actions. */
-export function ToastStack() {
-  const { toasts, dismiss } = useToastStore();
-  if (toasts.length === 0) return null;
-
-  return (
-    <div
-      className="fixed bottom-5 right-5 z-50 flex flex-col gap-2 max-w-sm"
-      role="log"
-      // Politeness follows severity: an error interrupts, a routine result
-      // waits for a pause. A fixed "polite" buries a failed deletion.
-      aria-live={toasts.some((t) => t.kind === "error") ? "assertive" : "polite"}
-    >
-      {toasts.map((t) => (
-        <button
-          key={t.id}
-          onClick={() => dismiss(t.id)}
-          className={`text-left rounded-lg border px-4 py-2.5 text-xs shadow-lg backdrop-blur ${
-            t.kind === "error"
-              ? "border-danger/40 bg-danger-soft text-danger"
-              : t.kind === "success"
-                ? "border-brand/40 bg-brand-soft text-brand"
-                : "border-line bg-overlay text-ink-muted"
-          }`}
-        >
-          {/* A span, not a pre: a button may only contain phrasing content,
-              and the wrapping is what mattered here, not the element. */}
-          <span className="block whitespace-pre-wrap font-sans">{t.message}</span>
-        </button>
-      ))}
-    </div>
   );
 }

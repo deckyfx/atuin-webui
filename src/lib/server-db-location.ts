@@ -1,0 +1,161 @@
+import { isAbsolute, join, resolve } from "node:path";
+
+/**
+ * Where the sync server's database path was learned from, in precedence order.
+ *
+ * - `ATUIN_SERVER_DB_PATH` / `ATUIN_DB_PATH`: a plain filesystem path, set for
+ *   the dashboard specifically (the second is the legacy name).
+ * - `ATUIN_DB_URI`: atuin server's *own* variable. When the dashboard runs
+ *   beside the server it can share the server's env and volume, so the path is
+ *   configured once, in one place, by the thing that owns the database.
+ * - `server.toml`: the `db_uri` key from the server's config file, for a
+ *   deployment that sets it there instead of in the environment.
+ * - `conventional`: `atuin.db` in the server's config directory, which is
+ *   where atuin's own docs and compose example put the SQLite file.
+ */
+export type ServerDbSource =
+  | "ATUIN_SERVER_DB_PATH"
+  | "ATUIN_DB_PATH"
+  | "ATUIN_DB_URI"
+  | "server.toml"
+  | "conventional";
+
+export type ServerDbLocation =
+  /** A SQLite file the admin pages can open. */
+  | { kind: "sqlite"; path: string; source: ServerDbSource }
+  /** Configured, but on a backend the dashboard cannot read (Postgres). */
+  | { kind: "unsupported"; scheme: string; source: ServerDbSource }
+  /** Nothing configured and nothing found: the admin pages stay hidden. */
+  | { kind: "none" };
+
+/** The result of reading a `db_uri`, before its source is attached. */
+export type ParsedDbUri =
+  | { kind: "sqlite"; path: string }
+  | { kind: "unsupported"; scheme: string };
+
+/** The environment variables the locator reads. */
+export interface ServerDbEnv {
+  ATUIN_SERVER_DB_PATH?: string;
+  ATUIN_DB_PATH?: string;
+  ATUIN_DB_URI?: string;
+  /** The server's config directory (its ATUIN_CONFIG_DIR, `/config` in atuin's image). */
+  ATUIN_SERVER_CONFIG_DIR?: string;
+}
+
+/** Filesystem access, injected so the precedence rules are testable without disk. */
+export interface LocatorFs {
+  exists(path: string): boolean;
+  /** Returns null when the file cannot be read. */
+  readText(path: string): string | null;
+}
+
+/**
+ * Parses an sqlx-style database URI as atuin server accepts it.
+ *
+ * sqlx strips `sqlite://` (or the bare `sqlite:` form) and treats the rest, up
+ * to any query string, as a file name, so `sqlite:///config/atuin.db?mode=rwc`
+ * is the absolute path `/config/atuin.db`. A relative name is relative to the
+ * *server's* working directory, which this process cannot see; it is resolved
+ * against the server's config directory when that is known, because that is
+ * the only directory the two processes are documented to share.
+ *
+ * @returns null for an empty or unrecognisable value.
+ */
+export function parseDbUri(uri: string, baseDir?: string): ParsedDbUri | null {
+  const trimmed = uri.trim();
+  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(trimmed)?.[1]?.toLowerCase();
+  if (!scheme) return null;
+
+  if (scheme === "sqlite") {
+    const rest = trimmed.slice("sqlite:".length).replace(/^\/\//, "");
+    const name = decodeURIComponent(rest.split("?")[0] ?? "");
+    // `sqlite::memory:` is a real sqlx form, but an in-memory database lives
+    // and dies inside the server process: there is no file to open.
+    if (!name || name === ":memory:") return { kind: "unsupported", scheme: "sqlite (in-memory)" };
+    if (isAbsolute(name)) return { kind: "sqlite", path: name };
+    return { kind: "sqlite", path: baseDir ? join(baseDir, name) : resolve(name) };
+  }
+
+  // atuin's default backend. Reported by name rather than as "unrecognised",
+  // so the operator learns that the configuration is fine and the dashboard
+  // is what lacks support.
+  if (scheme === "postgres" || scheme === "postgresql") {
+    return { kind: "unsupported", scheme: "postgres" };
+  }
+  return { kind: "unsupported", scheme };
+}
+
+/**
+ * Reads the top-level `db_uri` from a server.toml body.
+ *
+ * Returns null when the key is absent or commented out, which is the state of
+ * the file atuin writes on first start, so that the search can continue.
+ */
+export function readDbUriFromToml(text: string): string | null {
+  try {
+    const parsed: unknown = Bun.TOML.parse(text);
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const value = (parsed as Record<string, unknown>).db_uri;
+    return typeof value === "string" && value.trim() ? value : null;
+  } catch {
+    // A malformed file is the server's problem to report. Here it only means
+    // this source has nothing usable, and the search falls through.
+    return null;
+  }
+}
+
+/**
+ * Finds the sync server's database, trying each source in precedence order.
+ *
+ * The first source that is *set* wins, even if it names Postgres: falling
+ * through to a lower-precedence SQLite file in that case would show data from
+ * a database the server is not using, which is worse than showing none.
+ */
+export function locateServerDb(env: ServerDbEnv, fs: LocatorFs): ServerDbLocation {
+  const explicit = env.ATUIN_SERVER_DB_PATH?.trim();
+  if (explicit) return { kind: "sqlite", path: explicit, source: "ATUIN_SERVER_DB_PATH" };
+
+  const legacy = env.ATUIN_DB_PATH?.trim();
+  if (legacy) return { kind: "sqlite", path: legacy, source: "ATUIN_DB_PATH" };
+
+  const configDir = env.ATUIN_SERVER_CONFIG_DIR?.trim() || undefined;
+
+  const fromEnv = env.ATUIN_DB_URI ? parseDbUri(env.ATUIN_DB_URI, configDir) : null;
+  if (fromEnv) return { ...fromEnv, source: "ATUIN_DB_URI" };
+
+  if (configDir) {
+    const toml = fs.readText(join(configDir, "server.toml"));
+    const uri = toml === null ? null : readDbUriFromToml(toml);
+    const fromToml = uri ? parseDbUri(uri, configDir) : null;
+    if (fromToml) return { ...fromToml, source: "server.toml" };
+
+    // Only offered when the file actually exists. A guessed path that is
+    // missing would report "cannot open" for a database nobody configured.
+    const conventional = join(configDir, "atuin.db");
+    if (fs.exists(conventional)) {
+      return { kind: "sqlite", path: conventional, source: "conventional" };
+    }
+  }
+
+  return { kind: "none" };
+}
+
+/** One-line, operator-facing account of a location, for Doctor and errors. */
+export function describeLocation(loc: ServerDbLocation): string {
+  switch (loc.kind) {
+    case "sqlite":
+      return loc.source === "conventional"
+        ? `${loc.path} (found in the server's config directory)`
+        : `${loc.path} (from ${loc.source})`;
+    case "unsupported":
+      return (
+        `The sync server uses ${loc.scheme} (from ${loc.source}). The admin pages ` +
+        `read SQLite only, so Users, Sessions and Activity stay hidden.`
+      );
+    case "none":
+      return (
+        "Not configured. Optional: only the Users, Sessions and Activity pages need it. " +
+        "Share the server's ATUIN_DB_URI and volume, or set ATUIN_SERVER_DB_PATH."
+      );
+  }
+}

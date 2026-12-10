@@ -5,7 +5,7 @@
       "type": "bun",
       "request": "launch",
       "name": "Dev: Atuin Dashboard (watch)",
-      "program": "src/server.ts",
+      "program": "src/index.ts",
       "cwd": "${workspaceFolder}",
       "watchMode": true,
       "stopOnEntry": false,
@@ -15,7 +15,7 @@
       "type": "bun",
       "request": "launch",
       "name": "Debug: Atuin Dashboard",
-      "program": "src/server.ts",
+      "program": "src/index.ts",
       "cwd": "${workspaceFolder}",
       "watchMode": false,
       "stopOnEntry": false

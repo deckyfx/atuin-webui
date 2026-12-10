@@ -44,9 +44,17 @@ describe("api token", () => {
   });
 
   test("the session cookie is HttpOnly and SameSite=Strict", () => {
-    const c = auth.sessionCookie();
+    const c = auth.sessionCookie(req({}));
     expect(c).toContain("HttpOnly");
     expect(c).toContain("SameSite=Strict");
+  });
+
+  test("the cookie is Secure exactly when the visit arrived over TLS", () => {
+    // Secure on a plain-HTTP visit would make the browser drop the cookie, and
+    // the sign-in would loop; missing on a TLS visit would let a downgrade
+    // replay it in the clear.
+    expect(auth.sessionCookie(req({}, "http://127.0.0.1:3001/auth"))).not.toContain("Secure");
+    expect(auth.sessionCookie(req({}, "https://dash.example/auth"))).toContain("Secure");
   });
 });
 
@@ -98,5 +106,110 @@ describe("off-host requires TLS", () => {
         headers: { "x-dashboard-token": apiToken() },
       }))
     ).toBe(true);
+  });
+});
+
+/**
+ * The containerised local deployment: bound to 0.0.0.0, reached over plain
+ * HTTP from the host (via the Docker bridge) or the LAN. Opt-in, and gated on
+ * the client's address rather than on the bind.
+ */
+describe("ALLOW_LOCAL_HTTP", () => {
+  const plain = (token: string) =>
+    new Request("http://192.168.1.10:3001/api/x", { headers: { "x-dashboard-token": token } });
+
+  test("off by default: a private client over plain http is still refused", async () => {
+    Bun.env.HOST = "0.0.0.0";
+    delete Bun.env.ALLOW_LOCAL_HTTP;
+    const { isAuthorised, apiToken } = await import("../auth");
+    expect(isAuthorised(plain(apiToken()), "172.17.0.1")).toBe(false);
+  });
+
+  test("on: the Docker bridge, LAN and Tailscale clients are accepted", async () => {
+    Bun.env.HOST = "0.0.0.0";
+    Bun.env.ALLOW_LOCAL_HTTP = "1";
+    const { isAuthorised, apiToken } = await import("../auth");
+    for (const ip of ["172.17.0.1", "192.168.1.20", "100.100.1.2", "::1"]) {
+      expect(isAuthorised(plain(apiToken()), ip)).toBe(true);
+    }
+    delete Bun.env.ALLOW_LOCAL_HTTP;
+  });
+
+  test("on: a public client over plain http is still refused", async () => {
+    Bun.env.HOST = "0.0.0.0";
+    Bun.env.ALLOW_LOCAL_HTTP = "1";
+    const { isAuthorised, apiToken } = await import("../auth");
+    expect(isAuthorised(plain(apiToken()), "203.0.113.7")).toBe(false);
+    delete Bun.env.ALLOW_LOCAL_HTTP;
+  });
+
+  test("on: an unknown client address fails closed", async () => {
+    Bun.env.HOST = "0.0.0.0";
+    Bun.env.ALLOW_LOCAL_HTTP = "1";
+    const { isAuthorised, apiToken } = await import("../auth");
+    expect(isAuthorised(plain(apiToken()))).toBe(false);
+    expect(isAuthorised(plain(apiToken()), null)).toBe(false);
+    delete Bun.env.ALLOW_LOCAL_HTTP;
+  });
+
+  test("on: the token itself is still required", async () => {
+    Bun.env.HOST = "0.0.0.0";
+    Bun.env.ALLOW_LOCAL_HTTP = "1";
+    const { isAuthorised } = await import("../auth");
+    expect(isAuthorised(plain("wrong"), "192.168.1.20")).toBe(false);
+    delete Bun.env.ALLOW_LOCAL_HTTP;
+  });
+
+  test("the startup URL carries the token only in this mode", async () => {
+    Bun.env.HOST = "0.0.0.0";
+    const { startupUrl, apiToken } = await import("../auth");
+    delete Bun.env.ALLOW_LOCAL_HTTP;
+    expect(startupUrl()).not.toContain(apiToken());
+    Bun.env.ALLOW_LOCAL_HTTP = "1";
+    expect(startupUrl()).toContain(`/auth?token=${apiToken()}`);
+    delete Bun.env.ALLOW_LOCAL_HTTP;
+    Bun.env.HOST = "127.0.0.1";
+  });
+});
+
+/**
+ * A plain-HTTP reverse proxy in front (e.g. an http://atuin.home.lan alias).
+ * The socket peer is then the proxy -- always private -- so the real client
+ * must come from the proxy's own X-Forwarded-For entry.
+ */
+describe("ALLOW_LOCAL_HTTP behind a plain-HTTP proxy", () => {
+  const viaProxy = (token: string, xff: string) =>
+    new Request("http://atuin.home.lan/api/x", {
+      headers: { "x-dashboard-token": token, "x-forwarded-for": xff },
+    });
+  const PROXY = "172.18.0.5";
+
+  test("a LAN browser through a trusted proxy is accepted", async () => {
+    Bun.env.HOST = "0.0.0.0";
+    Bun.env.ALLOW_LOCAL_HTTP = "1";
+    Bun.env.TRUST_PROXY_HEADERS = "1";
+    const { isAuthorised, apiToken } = await import("../auth");
+    expect(isAuthorised(viaProxy(apiToken(), "192.168.1.20"), PROXY)).toBe(true);
+  });
+
+  test("a public browser through the same proxy is refused", async () => {
+    // The hole this closes: judging the peer would have admitted it, because
+    // the peer is the proxy and the proxy is private.
+    const { isAuthorised, apiToken } = await import("../auth");
+    expect(isAuthorised(viaProxy(apiToken(), "203.0.113.7"), PROXY)).toBe(false);
+  });
+
+  test("a spoofed leading entry does not help: only the proxy's own entry counts", async () => {
+    const { isAuthorised, apiToken } = await import("../auth");
+    expect(isAuthorised(viaProxy(apiToken(), "192.168.1.20, 203.0.113.7"), PROXY)).toBe(false);
+  });
+
+  test("without TRUST_PROXY_HEADERS the header is ignored", async () => {
+    delete Bun.env.TRUST_PROXY_HEADERS;
+    const { isAuthorised, apiToken } = await import("../auth");
+    // Judged by the public peer, so a forged private XFF cannot get it in.
+    expect(isAuthorised(viaProxy(apiToken(), "192.168.1.20"), "203.0.113.7")).toBe(false);
+    delete Bun.env.ALLOW_LOCAL_HTTP;
+    Bun.env.HOST = "127.0.0.1";
   });
 });

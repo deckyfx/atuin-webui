@@ -1,0 +1,135 @@
+import { describe, expect, test } from "bun:test";
+import {
+  locateServerDb,
+  parseDbUri,
+  readDbUriFromToml,
+  type LocatorFs,
+} from "../server-db-location";
+
+/** An in-memory filesystem: path → contents. */
+function fakeFs(files: Record<string, string> = {}): LocatorFs {
+  return {
+    exists: (p) => p in files,
+    readText: (p) => files[p] ?? null,
+  };
+}
+
+describe("parseDbUri", () => {
+  test("reads the URI atuin's own docker example uses", () => {
+    // The exact value from atuin's compose example and the running server.
+    expect(parseDbUri("sqlite:///config/atuin.db")).toEqual({
+      kind: "sqlite",
+      path: "/config/atuin.db",
+    });
+  });
+
+  test("drops sqlx query options", () => {
+    expect(parseDbUri("sqlite:///config/atuin.db?mode=rwc")).toEqual({
+      kind: "sqlite",
+      path: "/config/atuin.db",
+    });
+  });
+
+  test("accepts the bare sqlite: form", () => {
+    expect(parseDbUri("sqlite:/srv/atuin.db")).toEqual({ kind: "sqlite", path: "/srv/atuin.db" });
+  });
+
+  test("resolves a relative name against the server config dir", () => {
+    expect(parseDbUri("sqlite://atuin.db", "/config")).toEqual({
+      kind: "sqlite",
+      path: "/config/atuin.db",
+    });
+  });
+
+  test("reports postgres as unsupported rather than unrecognised", () => {
+    expect(parseDbUri("postgres://atuin:pw@db/atuin")).toEqual({
+      kind: "unsupported",
+      scheme: "postgres",
+    });
+    expect(parseDbUri("postgresql://db/atuin")).toEqual({ kind: "unsupported", scheme: "postgres" });
+  });
+
+  test("an in-memory database has no file to open", () => {
+    expect(parseDbUri("sqlite::memory:")?.kind).toBe("unsupported");
+  });
+
+  test("garbage is null, so the search can continue", () => {
+    expect(parseDbUri("")).toBeNull();
+    expect(parseDbUri("/just/a/path.db")).toBeNull();
+  });
+});
+
+describe("readDbUriFromToml", () => {
+  test("reads a top-level db_uri", () => {
+    expect(readDbUriFromToml('host = "0.0.0.0"\ndb_uri = "sqlite:///config/atuin.db"\n')).toBe(
+      "sqlite:///config/atuin.db"
+    );
+  });
+
+  test("a commented-out key is absent", () => {
+    // The shape of the server.toml atuin writes on first start.
+    expect(readDbUriFromToml('# db_uri = "postgres://..."\n')).toBeNull();
+  });
+
+  test("a malformed file is absent, not a crash", () => {
+    expect(readDbUriFromToml("db_uri = = =")).toBeNull();
+  });
+});
+
+describe("locateServerDb precedence", () => {
+  test("an explicit path wins over everything", () => {
+    const loc = locateServerDb(
+      { ATUIN_SERVER_DB_PATH: "/a.db", ATUIN_DB_PATH: "/b.db", ATUIN_DB_URI: "sqlite:///c.db" },
+      fakeFs()
+    );
+    expect(loc).toEqual({ kind: "sqlite", path: "/a.db", source: "ATUIN_SERVER_DB_PATH" });
+  });
+
+  test("the legacy name still works", () => {
+    expect(locateServerDb({ ATUIN_DB_PATH: "/b.db" }, fakeFs())).toEqual({
+      kind: "sqlite",
+      path: "/b.db",
+      source: "ATUIN_DB_PATH",
+    });
+  });
+
+  test("the server's own ATUIN_DB_URI is used when shared", () => {
+    expect(locateServerDb({ ATUIN_DB_URI: "sqlite:///config/atuin.db" }, fakeFs())).toEqual({
+      kind: "sqlite",
+      path: "/config/atuin.db",
+      source: "ATUIN_DB_URI",
+    });
+  });
+
+  test("a postgres URI stops the search instead of falling through to a stray file", () => {
+    // Showing a leftover SQLite file the server no longer uses would be worse
+    // than showing nothing.
+    const loc = locateServerDb(
+      { ATUIN_DB_URI: "postgres://db/atuin", ATUIN_SERVER_CONFIG_DIR: "/config" },
+      fakeFs({ "/config/atuin.db": "" })
+    );
+    expect(loc).toEqual({ kind: "unsupported", scheme: "postgres", source: "ATUIN_DB_URI" });
+  });
+
+  test("server.toml is read when the env is not shared", () => {
+    const loc = locateServerDb(
+      { ATUIN_SERVER_CONFIG_DIR: "/config" },
+      fakeFs({ "/config/server.toml": 'db_uri = "sqlite:///config/other.db"' })
+    );
+    expect(loc).toEqual({ kind: "sqlite", path: "/config/other.db", source: "server.toml" });
+  });
+
+  test("falls back to atuin.db in the config dir only when it exists", () => {
+    const env = { ATUIN_SERVER_CONFIG_DIR: "/config" };
+    expect(locateServerDb(env, fakeFs({ "/config/atuin.db": "" }))).toEqual({
+      kind: "sqlite",
+      path: "/config/atuin.db",
+      source: "conventional",
+    });
+    expect(locateServerDb(env, fakeFs())).toEqual({ kind: "none" });
+  });
+
+  test("nothing configured is none", () => {
+    expect(locateServerDb({}, fakeFs())).toEqual({ kind: "none" });
+  });
+});
