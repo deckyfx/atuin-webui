@@ -382,14 +382,20 @@ export class HistoryStore {
   }
 
   /**
-   * Commands that strictly extend `command`, i.e. what a prefix delete would
-   * also remove.
+   * Every live entry a prefix delete of `command` would ALSO remove: anything
+   * matching atuin's own predicate that is not byte-for-byte `command`.
    *
-   * The same guard `AtuinCli.previewExact` provides, answered by the database
-   * instead of a CLI search. For a multi-line heredoc the CLI form passes the
-   * whole 2KB command as a prefix query and scans every row — about 300ms
-   * each, twice per deletion. This is an indexed LIKE: microseconds, and it
-   * sees the same rows the delete will.
+   * atuin's prefix search is `command LIKE '<query with * as %>%'` with no
+   * ESCAPE clause (crates/atuin-client/src/database.rs, `and_where_like_left`
+   * with `query.replace('*', "%")`). So it ignores ASCII case and treats `_`,
+   * `%` and `*` as wildcards. Mirroring exactly that predicate here -- rather
+   * than `LIKE command || '_%'`, which missed same-length case variants (git /
+   * GIT) and rows reached only through a wildcard (ls *.txt / ls foo.txt) --
+   * means anything the delete can reach is counted, and any count refuses it.
+   * `!=` is SQLite's binary comparison, so case variants count as overmatches.
+   *
+   * Answered by the database instead of a CLI search: for a multi-line heredoc
+   * the CLI form scans every row, about 300ms each, twice per deletion.
    */
   static async overmatchesFor(command: string): Promise<number> {
     const [row] = await getHistoryDb()
@@ -398,7 +404,7 @@ export class HistoryStore {
       .where(
         and(
           this.liveOnly(),
-          like(clientHistory.command, `${command}_%`),
+          like(clientHistory.command, `${command.replaceAll("*", "%")}%`),
           ne(clientHistory.command, command)
         )
       );
