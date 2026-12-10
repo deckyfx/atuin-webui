@@ -29,6 +29,8 @@ jobs:
 
       - run: bun install --frozen-lockfile
 
+      - uses: ./.github/actions/setup-atuin
+
       # The embedded migration manifest is generated, and a stale committed
       # copy would typecheck against migrations the binary does not carry.
       # Regenerating alone would hide that, so fail if it changed anything.

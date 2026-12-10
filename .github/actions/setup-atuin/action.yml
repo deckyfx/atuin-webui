@@ -1,0 +1,36 @@
+name: Set up atuin
+description: >
+  Installs the atuin CLI from its GitHub release, sha256-verified. Some tests
+  drive the real binary (a read-only `atuin search`), because the behaviour
+  they guard -- how atuin reports "matched nothing" -- lives in atuin itself.
+
+inputs:
+  version:
+    description: atuin release to install. Keep in step with ATUIN_VERSION in the Dockerfile.
+    default: "18.23.0"
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        ATUIN_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        asset="atuin-x86_64-unknown-linux-musl.tar.gz"
+        base="https://github.com/atuinsh/atuin/releases/download/v${ATUIN_VERSION}"
+        dir="$(mktemp -d)"
+        curl -fsSL -o "$dir/$asset" "$base/$asset"
+        # The .sha256 file is "<hex>  <name>"; compare the digest only, so a
+        # differently-written file name cannot make the check vacuous.
+        expected="$(curl -fsSL "$base/$asset.sha256" | awk '{print tolower($1)}')"
+        actual="$(sha256sum "$dir/$asset" | awk '{print $1}')"
+        if [ "$expected" != "$actual" ]; then
+          echo "::error::sha256 mismatch for $asset: expected $expected, got $actual"
+          exit 1
+        fi
+        mkdir -p "$HOME/.local/bin"
+        tar -xzf "$dir/$asset" -C "$dir"
+        install -m 0755 "$dir"/*/atuin "$HOME/.local/bin/atuin"
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        "$HOME/.local/bin/atuin" --version
