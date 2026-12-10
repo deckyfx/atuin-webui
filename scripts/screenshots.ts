@@ -119,6 +119,11 @@ function isAlive(pid: number): boolean {
   }
 }
 
+/** The pid recorded in a workspace marker, or NaN when it cannot be read. */
+function markerOwner(marker: string): number {
+  return Number(readFileSync(marker, "utf8").trim().split(/\s+/).at(-1));
+}
+
 function claimWorkDir(): void {
   if (existsSync(WORK_DIR)) {
     const marker = join(WORK_DIR, MARKER);
@@ -128,20 +133,35 @@ function claimWorkDir(): void {
     // The marker records its owner's pid. The path is fixed (so the Doctor
     // shot is stable), which means two overlapping runs would otherwise
     // delete each other's live workspace.
-    const owner = Number(readFileSync(marker, "utf8").trim().split(/\s+/).at(-1));
+    const owner = markerOwner(marker);
     if (Number.isInteger(owner) && owner !== process.pid && isAlive(owner)) {
       throw new Error(`Another screenshot run (pid ${owner}) is using ${WORK_DIR}; wait for it to finish.`);
     }
     // Left behind by a run that was killed before its cleanup.
     rmSync(WORK_DIR, { recursive: true, force: true });
   }
-  mkdirSync(WORK_DIR, { recursive: true, mode: 0o700 });
+  // Not recursive: mkdir is the atomic claim. Two runs that both passed the
+  // check above race here, and the loser gets EEXIST rather than sharing the
+  // directory and later deleting it from under the winner.
+  try {
+    mkdirSync(WORK_DIR, { mode: 0o700 });
+  } catch (err) {
+    if (err instanceof Error && "code" in err && err.code === "EEXIST") {
+      throw new Error(`Another screenshot run claimed ${WORK_DIR} first; wait for it to finish.`);
+    }
+    throw err;
+  }
   // Synchronous: the marker must exist before anything else can fail.
   writeFileSync(join(WORK_DIR, MARKER), `scripts/screenshots.ts ${process.pid}\n`);
 }
 
 function releaseWorkDir(): void {
-  if (existsSync(join(WORK_DIR, MARKER))) rmSync(WORK_DIR, { recursive: true, force: true });
+  const marker = join(WORK_DIR, MARKER);
+  // Only the run the marker names deletes it: a run that lost the workspace
+  // to another must not take that run's files with it on the way out.
+  if (existsSync(marker) && markerOwner(marker) === process.pid) {
+    rmSync(WORK_DIR, { recursive: true, force: true });
+  }
 }
 
 // ─── atuin binary ─────────────────────────────────────────────────────────

@@ -83,8 +83,8 @@ describe("readDbUriFromToml", () => {
     expect(readDbUriFromToml('# db_uri = "postgres://..."\n')).toBeNull();
   });
 
-  test("a malformed file is absent, not a crash", () => {
-    expect(readDbUriFromToml("db_uri = = =")).toBeNull();
+  test("a malformed file is an error, not an absent key", () => {
+    expect(() => readDbUriFromToml("db_uri = = =")).toThrow(/not valid TOML/);
   });
 });
 
@@ -156,5 +156,24 @@ describe("locateServerDb precedence", () => {
     };
     const loc = locateServerDb({ ATUIN_SERVER_CONFIG_DIR: "/config" }, fs);
     expect(loc.kind).toBe("unreadable");
+  });
+
+  test("a malformed server.toml stops the search instead of guessing", () => {
+    // atuin's server will not start on it, so a leftover atuin.db beside it is
+    // not known to be the server's database and must not be opened.
+    const loc = locateServerDb(
+      { ATUIN_SERVER_CONFIG_DIR: "/config" },
+      fakeFs({ "/config/server.toml": "db_uri = = =", "/config/atuin.db": "" })
+    );
+    expect(loc.kind).toBe("unreadable");
+  });
+
+  test("a set but unrecognisable URI stops the search", () => {
+    // "The first source that is set wins" -- including when it is wrong.
+    const fs = fakeFs({ "/config/atuin.db": "" });
+    const env = { ATUIN_DB_URI: "/config/atuin.db", ATUIN_SERVER_CONFIG_DIR: "/config" };
+    expect(locateServerDb(env, fs).kind).toBe("unsupported");
+    const toml = fakeFs({ "/config/server.toml": 'db_uri = "atuin.db"', "/config/atuin.db": "" });
+    expect(locateServerDb({ ATUIN_SERVER_CONFIG_DIR: "/config" }, toml).kind).toBe("unsupported");
   });
 });

@@ -26,9 +26,9 @@ export type ServerDbLocation =
   /** Configured, but on a backend the dashboard cannot read (Postgres). */
   | { kind: "unsupported"; scheme: string; source: ServerDbSource }
   /**
-   * The server's config file exists but could not be read. Reported rather
-   * than skipped: falling through to the conventional atuin.db could show a
-   * stale database the server's real config no longer points at.
+   * The server's config file exists but could not be read or parsed.
+   * Reported rather than skipped: falling through to the conventional atuin.db
+   * could show a stale database the server's real config no longer points at.
    */
   | { kind: "unreadable"; path: string; reason: string }
   /** Nothing configured and nothing found: the admin pages stay hidden. */
@@ -122,18 +122,21 @@ export function parseDbUri(uri: string): ParsedDbUri | null {
  *
  * Returns null when the key is absent or commented out, which is the state of
  * the file atuin writes on first start, so that the search can continue.
+ *
+ * @throws When the file is not valid TOML. That is not "absent": atuin's
+ * server refuses to start on it, so which database it means is unknown, and
+ * falling through to the conventional atuin.db would guess -- read-write.
  */
 export function readDbUriFromToml(text: string): string | null {
+  let parsed: unknown;
   try {
-    const parsed: unknown = Bun.TOML.parse(text);
-    if (typeof parsed !== "object" || parsed === null) return null;
-    const value = (parsed as Record<string, unknown>).db_uri;
-    return typeof value === "string" && value.trim() ? value : null;
-  } catch {
-    // A malformed file is the server's problem to report. Here it only means
-    // this source has nothing usable, and the search falls through.
-    return null;
+    parsed = Bun.TOML.parse(text);
+  } catch (err) {
+    throw new Error(`not valid TOML: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
   }
+  if (typeof parsed !== "object" || parsed === null) return null;
+  const value = (parsed as Record<string, unknown>).db_uri;
+  return typeof value === "string" && value.trim() ? value : null;
 }
 
 /**
@@ -152,14 +155,24 @@ export function locateServerDb(env: ServerDbEnv, fs: LocatorFs): ServerDbLocatio
 
   const configDir = env.ATUIN_SERVER_CONFIG_DIR?.trim() || undefined;
 
-  const fromEnv = env.ATUIN_DB_URI ? parseDbUri(env.ATUIN_DB_URI) : null;
-  if (fromEnv) return { ...fromEnv, source: "ATUIN_DB_URI" };
+  // Set means decided: a value that is not a recognisable URI stops the
+  // search like any other set source, rather than letting a lower-precedence
+  // atuin.db stand in for a database the server is not using.
+  if (env.ATUIN_DB_URI?.trim()) {
+    const fromEnv = parseDbUri(env.ATUIN_DB_URI);
+    return fromEnv
+      ? { ...fromEnv, source: "ATUIN_DB_URI" }
+      : { kind: "unsupported", scheme: "an unrecognised URI", source: "ATUIN_DB_URI" };
+  }
 
   if (configDir) {
     const tomlPath = join(configDir, "server.toml");
-    let toml: string | null;
+    // A file that cannot be read and one that cannot be parsed both leave the
+    // server's own setting unknown, so both stop the search.
+    let uri: string | null;
     try {
-      toml = fs.readText(tomlPath);
+      const toml = fs.readText(tomlPath);
+      uri = toml === null ? null : readDbUriFromToml(toml);
     } catch (err) {
       return {
         kind: "unreadable",
@@ -167,9 +180,12 @@ export function locateServerDb(env: ServerDbEnv, fs: LocatorFs): ServerDbLocatio
         reason: err instanceof Error ? err.message : String(err),
       };
     }
-    const uri = toml === null ? null : readDbUriFromToml(toml);
-    const fromToml = uri ? parseDbUri(uri) : null;
-    if (fromToml) return { ...fromToml, source: "server.toml" };
+    if (uri) {
+      const fromToml = parseDbUri(uri);
+      return fromToml
+        ? { ...fromToml, source: "server.toml" }
+        : { kind: "unsupported", scheme: "an unrecognised URI", source: "server.toml" };
+    }
 
     // Only offered when the file actually exists. A guessed path that is
     // missing would report "cannot open" for a database nobody configured.

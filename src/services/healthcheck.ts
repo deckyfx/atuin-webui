@@ -9,10 +9,14 @@ const TIMEOUT_MS = 3_000;
  * A wildcard bind (0.0.0.0, ::) accepts loopback, and loopback is what a probe
  * running beside the server can always reach. A specific address is dialled
  * as-is, because the server is not listening on loopback in that case.
+ *
+ * A name such as `localhost` is dialled as the name, not pinned to 127.0.0.1:
+ * the listener bound whatever the resolver gave first, which is ::1 on an
+ * IPv6-first host, and the probe resolving it the same way reaches it.
  */
 export function probeHost(host: string): string {
   const h = host.trim().replace(/^\[|\]$/g, "");
-  if (h === "0.0.0.0" || h === "::" || h === "" || h === "localhost") return "127.0.0.1";
+  if (h === "0.0.0.0" || h === "::" || h === "") return "127.0.0.1";
   return h.includes(":") ? `[${h}]` : h;
 }
 

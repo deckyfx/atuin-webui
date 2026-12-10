@@ -6,30 +6,28 @@
  * network, or a network the operator controls (a LAN, a VPN like Tailscale).
  */
 
-/** Parses dotted-quad IPv4 into four octets, or null. */
-function ipv4Octets(ip: string): [number, number, number, number] | null {
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
-  if (!m) return null;
-  const octets = m.slice(1).map(Number);
-  if (octets.some((o) => o > 255)) return null;
-  return octets as [number, number, number, number];
-}
+import { BlockList, isIP } from "node:net";
 
-function isPrivateIPv4(ip: string): boolean {
-  const o = ipv4Octets(ip);
-  if (!o) return false;
-  const [a, b] = o;
-  return (
-    a === 127 || // loopback
-    a === 10 || // RFC 1918
-    (a === 172 && b >= 16 && b <= 31) || // RFC 1918, includes Docker's bridges
-    (a === 192 && b === 168) || // RFC 1918
-    (a === 169 && b === 254) || // link-local
-    // RFC 6598 shared address space: carrier-grade NAT, and the range
-    // Tailscale assigns, which is how a home-lab dashboard is often reached.
-    (a === 100 && b >= 64 && b <= 127)
-  );
-}
+/**
+ * Loopback and private ranges, both families. A parsed matcher rather than
+ * string patterns: every spelling of an address -- expanded loopback
+ * (0:0:0:0:0:0:0:1), IPv4-mapped in dotted or hex form (::ffff:172.17.0.1,
+ * ::ffff:ac11:1) -- is judged as the address it is, and an IPv4 rule also
+ * matches that address IPv4-mapped, which is how a dual-stack socket or a
+ * proxy may report an IPv4 client.
+ */
+const PRIVATE = new BlockList();
+PRIVATE.addSubnet("127.0.0.0", 8, "ipv4"); // loopback
+PRIVATE.addSubnet("10.0.0.0", 8, "ipv4"); // RFC 1918
+PRIVATE.addSubnet("172.16.0.0", 12, "ipv4"); // RFC 1918, includes Docker's bridges
+PRIVATE.addSubnet("192.168.0.0", 16, "ipv4"); // RFC 1918
+PRIVATE.addSubnet("169.254.0.0", 16, "ipv4"); // link-local
+// RFC 6598 shared address space: carrier-grade NAT, and the range
+// Tailscale assigns, which is how a home-lab dashboard is often reached.
+PRIVATE.addSubnet("100.64.0.0", 10, "ipv4");
+PRIVATE.addAddress("::1", "ipv6"); // loopback
+PRIVATE.addSubnet("fc00::", 7, "ipv6"); // unique local
+PRIVATE.addSubnet("fe80::", 10, "ipv6"); // link-local
 
 /**
  * Whether a client address is loopback or on a private network.
@@ -41,21 +39,7 @@ function isPrivateIPv4(ip: string): boolean {
 export function isPrivateAddress(address: string): boolean {
   // Brackets and a zone id ("fe80::1%eth0") are presentation, not address.
   const ip = address.trim().replace(/^\[|\]$/g, "").replace(/%.*$/, "").toLowerCase();
-  if (!ip) return false;
-
-  if (ipv4Octets(ip)) return isPrivateIPv4(ip);
-
-  // IPv4-mapped IPv6 (::ffff:10.0.0.1) is how a dual-stack socket reports an
-  // IPv4 client; judge it by the IPv4 address it carries.
-  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(ip);
-  if (mapped?.[1]) return isPrivateIPv4(mapped[1]);
-
-  if (!ip.includes(":")) return false;
-  if (ip === "::1") return true; // loopback
-  const first = Number.parseInt(ip.split(":")[0] || "0", 16);
-  if (Number.isNaN(first)) return false;
-  return (
-    (first & 0xfe00) === 0xfc00 || // fc00::/7 unique local
-    (first & 0xffc0) === 0xfe80 // fe80::/10 link-local
-  );
+  const family = isIP(ip);
+  if (family === 0) return false;
+  return PRIVATE.check(ip, family === 4 ? "ipv4" : "ipv6");
 }

@@ -125,8 +125,9 @@
   --light-c-series-1: #2a78d6;
   --light-c-series-2: #eb6834;
   --light-c-series-3: #1baf7a;
-  /* Scrollbar thumb: at least 3:1 against the track and the surface. */
-  --light-c-scroll-thumb: #94a3b8;
+  /* Scrollbar thumb: at least 3:1 against the track and the surface --
+     4.76:1 on surface, 4.55:1 on raised. (#94a3b8 was 2.56:1.) */
+  --light-c-scroll-thumb: #64748b;
 
   /* Dark. Same ink rule on the dark surfaces: worst case 5.72:1 (subtle on
      hover). The previous subtle step was 3.93:1 on raised. */
@@ -156,7 +157,8 @@
   --dark-c-series-1: #3987e5;
   --dark-c-series-2: #d95926;
   --dark-c-series-3: #199e70;
-  --dark-c-scroll-thumb: #4b5563;
+  /* 4.16:1 on surface, 3.87:1 on raised. (#4b5563 was 2.66:1.) */
+  --dark-c-scroll-thumb: #6b7280;
 }
 
 /*

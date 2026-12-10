@@ -13,7 +13,12 @@ export class ServerDbUnavailableError extends Error {
   }
 }
 
-let cached: BunSQLiteDatabase<typeof schema> | null = null;
+/**
+ * The open handle and the path it was opened for. The location is re-resolved
+ * on every read (env-config's SERVER_DB_LOCATION), so a handle is only reused
+ * while it still names the same file.
+ */
+let cached: { path: string; sqlite: Database; db: BunSQLiteDatabase<typeof schema> } | null = null;
 
 /**
  * Read handle on the atuin *sync server's* database.
@@ -26,9 +31,15 @@ let cached: BunSQLiteDatabase<typeof schema> | null = null;
  * text -- that comes from the client's history.db.
  */
 export function getServerDb(): BunSQLiteDatabase<typeof schema> {
-  if (cached) return cached;
   try {
     const path = envConfig.SERVER_DB_PATH;
+    // Resolved before the cache is consulted: returning the first handle
+    // unconditionally kept serving -- and, for the admin pages, writing to --
+    // a database the configuration no longer named, while Doctor reported the
+    // new one as open.
+    if (cached?.path === path) return cached.db;
+    cached?.sqlite.close();
+    cached = null;
     // `new Database(path)` creates the file when it is absent, so a typo in
     // ATUIN_SERVER_DB_PATH silently produced an empty database and the admin
     // pages reported zero users instead of a misconfiguration.
@@ -42,8 +53,8 @@ export function getServerDb(): BunSQLiteDatabase<typeof schema> {
     // and safe.
     const sqlite = new Database(path, { create: false, readwrite: true });
     sqlite.run("PRAGMA busy_timeout=5000;");
-    cached = drizzle(sqlite, { schema });
-    return cached;
+    cached = { path, sqlite, db: drizzle(sqlite, { schema }) };
+    return cached.db;
   } catch (err) {
     // Distinguished by which call failed, not by matching message text: the
     // config getter throws before the database is touched, and its message is

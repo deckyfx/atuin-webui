@@ -52,7 +52,7 @@ if (!envConfig.IS_LOOPBACK_HOST && envConfig.ALLOW_LOCAL_HTTP) {
   console.warn(
     `⚠️  Listening on ${envConfig.HOST} with ALLOW_LOCAL_HTTP set: the token is ` +
       `accepted over plain HTTP from loopback and private-network clients ` +
-      `(10/8, 172.16/12, 192.168/16, 100.64/10, link-local, fd00::/8). Public ` +
+      `(10/8, 172.16/12, 192.168/16, 100.64/10, link-local, fc00::/7). Public ` +
       `clients still need TLS. Publish the port only where you mean it to reach.`
   );
 } else if (!envConfig.IS_LOOPBACK_HOST) {

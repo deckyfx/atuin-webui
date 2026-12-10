@@ -21,6 +21,9 @@ describe("isPrivateAddress", () => {
     "fe80::1%eth0",
     "::ffff:192.168.0.2",
     "::ffff:127.0.0.1",
+    "::ffff:ac11:1", // ::ffff:172.17.0.1 in hex form
+    "0:0:0:0:0:0:0:1", // expanded loopback
+    "::ffff:6440:1", // ::ffff:100.64.0.1
   ])("%s is private", (ip) => {
     expect(isPrivateAddress(ip)).toBe(true);
   });
@@ -38,6 +41,10 @@ describe("isPrivateAddress", () => {
     "not-an-ip",
     "999.1.1.1",
     "10.0.0", // truncated
+    "::ffff:808:808", // ::ffff:8.8.8.8 in hex form
+    "fd00:evil", // a private-looking prefix on a non-address
+    "fe80:hello",
+    "::",
   ])("%s is not private", (ip) => {
     expect(isPrivateAddress(ip)).toBe(false);
   });

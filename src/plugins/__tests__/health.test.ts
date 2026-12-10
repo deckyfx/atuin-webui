@@ -35,4 +35,9 @@ describe("probeHost", () => {
     expect(probeHost("192.168.1.5")).toBe("192.168.1.5");
     expect(probeHost("::1")).toBe("[::1]");
   });
+
+  test("a name is resolved by the probe, as it was by the listener", () => {
+    // Pinning localhost to 127.0.0.1 missed a listener that bound ::1.
+    expect(probeHost("localhost")).toBe("localhost");
+  });
 });

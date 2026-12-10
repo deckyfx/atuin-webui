@@ -125,9 +125,11 @@ Images: `linux/amd64` and `linux/arm64`, distroless, non-root. Tags:
 
 Self-contained executables for Linux, macOS and Windows are attached to each
 [GitHub release](https://github.com/deckyfx/atuin-webui/releases), with a
-`SHA256SUMS` file. On a machine that already uses atuin:
+`SHA256SUMS` file. They are attached as bare files, so a download is not
+executable yet. On a machine that already uses atuin:
 
 ```bash
+chmod +x ./atuin-dashboard-linux-x64   # likewise for the macOS binaries
 ATUIN_PROFILE=live ./atuin-dashboard-linux-x64
 ```
 
