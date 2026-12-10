@@ -85,6 +85,14 @@ describe("maskSecrets", () => {
     expect(maskSecrets(`kubectl patch secret kubectl -p '{"data":{"k":"djE="}}'`)).toBe(
       "kubectl patch secret kubectl -p ****"
     );
+    // Neither does an escaped one, nor a quoted argument of any length.
+    expect(maskSecrets(String.raw`kubectl --kubeconfig /tmp/a\;b patch secret s -p x`)).toBe(
+      String.raw`kubectl --kubeconfig /tmp/a\;b patch secret s -p ****`
+    );
+    const long = "/tmp/" + "a".repeat(300);
+    expect(maskSecrets(`kubectl --kubeconfig '${long}' patch secret s -p x`)).toBe(
+      `kubectl --kubeconfig '${long}' patch secret s -p ****`
+    );
     // A quoted separator inside an argument does not end the command.
     expect(maskSecrets(`kubectl --kubeconfig '/tmp/a;b' patch secret s -p '{"data":{"k":"djE="}}'`)).toBe(
       "kubectl --kubeconfig '/tmp/a;b' patch secret s -p ****"

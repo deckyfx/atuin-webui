@@ -94,6 +94,7 @@ function skipDoubleQuoted(s: string, i: number): number {
   let j = i + 1;
   while (j < s.length && s[j] !== '"') {
     if (s[j] === "\\") j += 2;
+    else if (s.startsWith("$$", j)) j += 2;
     else if (s.startsWith("$(", j)) j = skipSubstitution(s, j);
     else if (s[j] === "`") j = skipBackticks(s, j);
     else j += 1;
@@ -129,6 +130,7 @@ function skipParameter(s: string, i: number): number {
       j = end === -1 ? s.length : end + 1;
     } else if (c === '"') j = skipDoubleQuoted(s, j);
     else if (c === "`") j = skipBackticks(s, j);
+    else if (s.startsWith("$$", j)) j += 2;
     else if (s.startsWith("$(", j)) j = skipSubstitution(s, j);
     else if (s.startsWith("${", j)) {
       depth += 1;
@@ -165,6 +167,7 @@ function skipSubstitution(s: string, i: number): number {
       const end = s.indexOf("'", j + 1);
       j = end === -1 ? s.length : end + 1;
     } else if (c === '"') j = skipDoubleQuoted(s, j);
+    else if (s.startsWith("$$", j)) j += 2;
     else if (s.startsWith("${", j)) j = skipParameter(s, j);
     else if (s.startsWith("$(", j)) j = skipSubstitution(s, j);
     else {
@@ -209,6 +212,10 @@ export function firstShellWord(command: string): string {
       i = end === -1 ? s.length : end + 1;
     } else if (c === '"') {
       i = skipDoubleQuoted(s, i);
+    } else if (s.startsWith("$$", i)) {
+      // `$$` is one expansion (the shell's pid); its second `$` cannot open
+      // `${` or `$(`.
+      i += 2;
     } else if (s.startsWith("$(", i)) {
       i = skipSubstitution(s, i);
     } else if (c === "`") {

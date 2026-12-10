@@ -546,16 +546,18 @@ const PATTERN_DEFS: readonly PatternDef[] = [
     literals: ["kubectl"],
     // Not upstream's exactly. Both runs, before the subcommand and before
     // `-p`, stop at a command separator or where the next kubectl command
-    // starts, step over quoted segments whole (a quoted `;` in
-    // `--kubeconfig '/tmp/a;b'` is not a separator), and are capped in
+    // starts, step over quoted segments and backslash escapes whole (a `;`
+    // in `--kubeconfig '/tmp/a;b'` or `/tmp/a\;b` is not a separator), and
+    // are capped in
     // length. Upstream's ran to the end of the line, which JS's backtracking
     // rescans from every mention: seconds on a long line. The cap keeps each
-    // mention's work constant even when quotes hide the next one; a kubectl
-    // command with more than 512 characters (a quoted string counting as
-    // one) before `secret`, or between it and `-p`, goes unreported. A `-p` from a later command is not this secret's patch, and
+    // mention's work bounded even when quotes hide the next one; a kubectl
+    // command with more than 512 characters (a quoted string or an escape
+    // counting as one) before `secret`, or between it and `-p`, goes
+    // unreported. A `-p` from a later command is not this secret's patch, and
     // after the subcommand a command start is `kubectl` plus a word, since a
     // Secret may itself be named `kubectl` (followed by `-p` or a flag).
-    source: String.raw`\bkubectl\s(?:'[^'\n]{0,256}'|"(?:[^"\\\n]|\\.){0,256}"|(?!\bkubectl\s)[^\n;&|'"]){0,512}?\b(?:create|patch|replace|edit)\s+secrets?\b(?:(?:'[^'\n]{0,256}'|"(?:[^"\\\n]|\\.){0,256}"|(?!\bkubectl\s+[A-Za-z])[^\n;&|'"]){0,512}?\s(?:-p|--patch)(?:=|[ \t]+)(?<secret>'[^'\n]*'|"(?:[^"\\\n]|\\.)*"|[^\s"']+))?`,
+    source: String.raw`\bkubectl\s(?:\\[\s\S]|'[^'\n]*'|"(?:[^"\\\n]|\\.)*"|(?!\bkubectl\s)[^\n;&|'"\\]){0,512}?\b(?:create|patch|replace|edit)\s+secrets?\b(?:(?:\\[\s\S]|'[^'\n]*'|"(?:[^"\\\n]|\\.)*"|(?!\bkubectl\s+[A-Za-z])[^\n;&|'"\\]){0,512}?\s(?:-p|--patch)(?:=|[ \t]+)(?<secret>'[^'\n]*'|"(?:[^"\\\n]|\\.)*"|[^\s"']+))?`,
   },
 ];
 

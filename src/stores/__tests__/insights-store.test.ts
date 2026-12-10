@@ -307,6 +307,8 @@ describe("InsightsStore edge rows", () => {
   test("a `#` inside a parameter expansion is text, not a comment", () => {
     expect(firstShellWord("$(printf '%s' ${unset:- #}) arg")).toBe("$(printf '%s' ${unset:- #})");
     expect(firstShellWord("$(echo ${x#prefix}) arg")).toBe("$(echo ${x#prefix})");
+    // `$$` is one expansion; its second `$` does not open `${`.
+    expect(firstShellWord("$(echo $${name) arg")).toBe("$(echo $${name)");
     // A backtick substitution inside the expansion hides its own braces.
     expect(firstShellWord("$(echo ${x:-(`printf }`)}) tail")).toBe("$(echo ${x:-(`printf }`)})");
   });
