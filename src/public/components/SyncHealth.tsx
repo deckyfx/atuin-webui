@@ -48,6 +48,13 @@ function formatBytes(n: number): string {
   return `${value.toFixed(unit === 0 ? 0 : 1)} ${units[unit]}`;
 }
 
+/** A whole number of days in the range the server accepts, or null. */
+export function parseDays(value: string): number | null {
+  if (!/^\d+$/.test(value.trim())) return null;
+  const n = Number(value);
+  return n >= 1 && n <= 3650 ? n : null;
+}
+
 function formatWhen(ms: number | null): string {
   return ms === null ? "never" : new Date(ms).toLocaleString();
 }
@@ -61,6 +68,9 @@ function formatWhen(ms: number | null): string {
  */
 export function SyncHealth() {
   const [staleDays, setStaleDays] = useState(30);
+  /** What the threshold field shows, possibly empty or mid-edit. */
+  const [draft, setDraft] = useState("30");
+  const draftValid = parseDays(draft) !== null;
   const [data, setData] = useState<SyncHealthData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const headingId = useId();
@@ -107,13 +117,21 @@ export function SyncHealth() {
             type="number"
             min={1}
             max={3650}
-            value={staleDays}
+            value={draft}
+            aria-invalid={!draftValid || undefined}
             onChange={(e) => {
-              const n = Math.trunc(Number(e.target.value));
-              // Ignored rather than clamped while the field is mid-edit (an
-              // empty value is 0): clamping would rewrite what the user is
-              // typing under their cursor.
-              if (n >= 1 && n <= 3650) setStaleDays(n);
+              // The field shows the draft as typed, so it can be cleared and
+              // retyped; a controlled number bound to `staleDays` snapped back
+              // to the last valid value on every keystroke that emptied it.
+              // Only a whole number in range moves the threshold.
+              setDraft(e.target.value);
+              const n = parseDays(e.target.value);
+              if (n !== null) setStaleDays(n);
+            }}
+            // Leaving the field with nothing usable in it shows the threshold
+            // actually in force again, rather than a value nothing reflects.
+            onBlur={() => {
+              if (!draftValid) setDraft(String(staleDays));
             }}
             className="w-20 rounded-lg border border-line bg-raised px-2 py-1 text-sm text-ink tabular-nums"
           />

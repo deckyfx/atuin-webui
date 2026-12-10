@@ -1,4 +1,4 @@
-import { and, desc, eq, isNull, like, ne, sql, count } from "drizzle-orm";
+import { and, desc, isNull, sql, count } from "drizzle-orm";
 import { getHistoryDb, readClientMeta } from "../db/history";
 import { clientHistory } from "../db/history-schema";
 import { searchHistory, sessionContext } from "./history-query";
@@ -348,45 +348,6 @@ export class HistoryStore {
     return clusterNearDuplicates(rows.map((r) => r.command), threshold)
       .flatMap((c) => c.remove)
       .slice(0, limit);
-  }
-
-  /** How many live entries are exactly this command. */
-  static async occurrencesOf(command: string): Promise<number> {
-    const [row] = await getHistoryDb()
-      .select({ n: count() })
-      .from(clientHistory)
-      .where(and(this.liveOnly(), eq(clientHistory.command, command)));
-    return row?.n ?? 0;
-  }
-
-  /**
-   * Every live entry a prefix delete of `command` would ALSO remove: anything
-   * matching atuin's own predicate that is not byte-for-byte `command`.
-   *
-   * atuin's prefix search is `command LIKE '<query with * as %>%'` with no
-   * ESCAPE clause (crates/atuin-client/src/database.rs, `and_where_like_left`
-   * with `query.replace('*', "%")`). So it ignores ASCII case and treats `_`,
-   * `%` and `*` as wildcards. Mirroring exactly that predicate here -- rather
-   * than `LIKE command || '_%'`, which missed same-length case variants (git /
-   * GIT) and rows reached only through a wildcard (ls *.txt / ls foo.txt) --
-   * means anything the delete can reach is counted, and any count refuses it.
-   * `!=` is SQLite's binary comparison, so case variants count as overmatches.
-   *
-   * Answered by the database instead of a CLI search: for a multi-line heredoc
-   * the CLI form scans every row, about 300ms each, twice per deletion.
-   */
-  static async overmatchesFor(command: string): Promise<number> {
-    const [row] = await getHistoryDb()
-      .select({ n: count() })
-      .from(clientHistory)
-      .where(
-        and(
-          this.liveOnly(),
-          like(clientHistory.command, `${command.replaceAll("*", "%")}%`),
-          ne(clientHistory.command, command)
-        )
-      );
-    return row?.n ?? 0;
   }
 
   /** Daily command counts for the trailing `days` window. */

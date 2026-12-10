@@ -183,36 +183,40 @@ export class SecretStore {
    *
    * Uses {@link ExactDelete.scope}, the check {@link ExactDelete.run} repeats
    * per command at delete time, so the preview and the delete agree on what
-   * each command covers. Returns the resolved commands too, for the delete
-   * route; they never leave the server.
+   * each command covers. `deletable` carries the raw commands, with their
+   * counts and masked forms, for the delete route only; it is never sent to
+   * the browser.
    */
   static async preview(
-    ids: readonly string[]
-  ): Promise<{ preview: SecretPreview; commands: string[] }> {
-    const { found, missing } = await this.resolve(ids);
+    ids: readonly string[],
+    db: HistoryDb = getHistoryDb()
+  ): Promise<{
+    preview: SecretPreview;
+    deletable: Array<{ command: string; masked: string; matched: number }>;
+  }> {
+    const { found, missing } = await this.resolve(ids, db);
     const items: SecretPreview["items"] = [];
-    const commands: string[] = [];
+    const deletable: Array<{ command: string; masked: string; matched: number }> = [];
     let total = 0;
 
     // Sequential, matching the delete: the counts are cheap indexed queries,
     // and a burst of parallel reads gains nothing on one sqlite file.
     for (const { id, command } of found) {
-      const scope = await ExactDelete.scope(command);
-      items.push({
-        id,
-        masked: redactCommand(command),
-        matched: scope.matched,
-        overmatches: scope.overmatches,
-      });
+      const scope = await ExactDelete.scope(command, db);
+      // redactCommand starts from maskSecrets, which masks every span
+      // findSecrets reports for this same text, so nothing resolve() matched
+      // on can survive into the masked form.
+      const masked = redactCommand(command);
+      items.push({ id, masked, matched: scope.matched, overmatches: scope.overmatches });
       if (scope.overmatches === 0) {
         total += scope.matched;
-        commands.push(command);
+        deletable.push({ command, masked, matched: scope.matched });
       }
     }
 
     return {
-      preview: { total, deletable: commands.length, items, missing },
-      commands,
+      preview: { total, deletable: deletable.length, items, missing },
+      deletable,
     };
   }
 }

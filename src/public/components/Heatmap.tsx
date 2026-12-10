@@ -31,14 +31,41 @@ function stepColor(step: number): string {
  * dwarf the rest), and a linear scale paints everything but the peak in the
  * palest shade.
  */
-function stepOf(count: number, max: number): number {
+export function stepOf(count: number, max: number): number {
   if (count <= 0 || max <= 0) return -1;
   return Math.min(STEPS.length - 1, Math.floor(Math.sqrt(count / max) * STEPS.length));
 }
 
-/** The smallest count that reaches `step` — the legend's boundary labels. */
-function stepFloor(step: number, max: number): number {
-  return Math.max(1, Math.ceil(max * (step / STEPS.length) ** 2));
+/**
+ * The legend: each shade a count can actually be drawn in, with the smallest
+ * count that gets it.
+ *
+ * Derived by asking {@link stepOf} rather than inverting its formula. The
+ * closed form `ceil(max * (step / 5) ** 2)` disagreed with it twice over:
+ * float error (max 25: 0.2 ** 2 * 25 = 1.0000000000000002, so the legend said
+ * the second shade starts at 2 while a count of 1 was drawn in it), and small
+ * peaks (max 3: only shades 2 and 4 are reachable, yet five swatches were
+ * listed, three of them "1+"). Steps no integer count reaches are omitted.
+ *
+ * stepOf is non-decreasing in the count, so each boundary is a binary search
+ * over 1..max — cheap even for a peak in the millions.
+ */
+export function legendSteps(max: number): Array<{ step: number; from: number }> {
+  const out: Array<{ step: number; from: number }> = [];
+  if (max < 1) return out;
+  for (let step = 0; step < STEPS.length; step++) {
+    // Smallest count whose step is at least `step`.
+    let lo = 1;
+    let hi = max;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (stepOf(mid, max) >= step) hi = mid;
+      else lo = mid + 1;
+    }
+    // If it overshoots, no count lands on this step exactly.
+    if (stepOf(lo, max) === step) out.push({ step, from: lo });
+  }
+  return out;
 }
 
 /**
@@ -132,10 +159,10 @@ export function Heatmap({ data, timeZone }: Props) {
             <span className="inline-block h-3 w-3 rounded-[3px]" style={{ background: "var(--c-hover)" }} aria-hidden="true" />
             0
           </li>
-          {STEPS.map((_, i) => (
-            <li key={i} className="flex items-center gap-1">
-              <span className="inline-block h-3 w-3 rounded-[3px]" style={{ background: stepColor(i) }} aria-hidden="true" />
-              {stepFloor(i, max).toLocaleString()}+
+          {legendSteps(max).map(({ step, from }) => (
+            <li key={step} className="flex items-center gap-1">
+              <span className="inline-block h-3 w-3 rounded-[3px]" style={{ background: stepColor(step) }} aria-hidden="true" />
+              {from.toLocaleString()}+
             </li>
           ))}
         </ul>

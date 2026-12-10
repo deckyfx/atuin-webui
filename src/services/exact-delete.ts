@@ -1,12 +1,18 @@
+import { and, isNull, sql } from "drizzle-orm";
 import { AtuinCli } from "./atuin-cli";
-import { HistoryStore } from "../stores/history-store";
+import { getHistoryDb } from "../db/history";
+import { clientHistory } from "../db/history-schema";
+import type { HistoryDb } from "../stores/history-query";
 
-/** What deleting one command exactly would touch. */
+/** What deleting one command through atuin's prefix delete would touch. */
 export interface ExactScope {
-  /** Live entries whose command is exactly this text. */
+  /** Live entries whose command is exactly this text (byte for byte). */
   matched: number;
-  /** Live entries a prefix delete would also take: longer commands that start
-   *  with this text. Any at all and the delete is refused. */
+  /**
+   * Live entries the CLI's prefix delete would also remove that are *not*
+   * exactly this text: longer commands, case variants ("GIT" for "git"), and
+   * anything the query's wildcards reach. Any at all and the delete is refused.
+   */
   overmatches: number;
 }
 
@@ -14,7 +20,25 @@ export interface ExactScope {
 export interface ExactDeleteResult {
   command: string;
   ok: boolean;
+  /** Entries removed: the scope checked immediately before the delete. 0 unless ok. */
+  removed: number;
   message?: string;
+}
+
+/**
+ * The LIKE pattern atuin's prefix search builds for `query`.
+ *
+ * Upstream (atuinsh/atuin@b70da94a, crates/atuin-client/src/database.rs,
+ * `search`): `DbSearchMode::Prefix => sql.and_where_like_left("command",
+ * query.replace('*', "%"))`, and sql-builder 3.1.1's `and_where_like_left`
+ * emits `command LIKE '<mask>%'`, escaping only `'`. So the CLI's prefix
+ * delete is a plain SQLite LIKE with no ESCAPE clause, which means:
+ * - ASCII case-insensitive: `git` also deletes `GIT` and `Git status`;
+ * - `_` matches any one character, `%` any run, and `*` is turned into `%`.
+ * The rest of that query, in global filter mode, is `deleted_at is null`.
+ */
+export function atuinPrefixPattern(query: string): string {
+  return `${query.replaceAll("*", "%")}%`;
 }
 
 /**
@@ -23,25 +47,40 @@ export interface ExactDeleteResult {
  * One implementation for every caller (History's batch delete, the secret
  * scanner) so the scope a preview reports and the scope a delete checks come
  * from the same function. atuin deletes by query, never by row: each command
- * goes as a global prefix delete, refused whenever a longer command shares the
- * prefix, because that delete would remove commands nobody previewed.
+ * goes as a global prefix delete, refused whenever that delete would reach
+ * anything other than the exact command.
  */
 export class ExactDelete {
   /**
    * The scope of deleting `command`, from the database.
    *
-   * SQLite rather than two CLI searches: for a long multi-line command the
-   * CLI form passes the whole text as a prefix query and scans every row —
-   * roughly 300ms each, twice — which is what made a 5,000-command purge take
-   * half an hour. The database answers the same questions against the same
-   * rows.
+   * Runs the CLI's own predicate — the same LIKE pattern, unescaped, against
+   * the same history.db — rather than an approximation of it. An earlier
+   * guard used `command = ?` plus `LIKE command || '_%'`, which is narrower
+   * than the CLI: a same-length case variant (`GIT` for `git`) or a row only
+   * the command's own `_`, `%` or `*` reached passed the guard and was then
+   * deleted unpreviewed on every synced machine. Exact equality here is
+   * SQLite's binary `=`, so a case variant is counted as an overmatch: the
+   * check fails closed.
+   *
+   * SQL rather than a CLI search: for a long multi-line command the CLI form
+   * passes the whole text as a prefix query and scans every row, roughly
+   * 300ms a time, which made a 5,000-command purge take half an hour.
    */
-  static async scope(command: string): Promise<ExactScope> {
-    const [matched, overmatches] = await Promise.all([
-      HistoryStore.occurrencesOf(command),
-      HistoryStore.overmatchesFor(command),
-    ]);
-    return { matched, overmatches };
+  static async scope(command: string, db: HistoryDb = getHistoryDb()): Promise<ExactScope> {
+    const [row] = await db
+      .select({
+        matched: sql<number>`coalesce(sum(${clientHistory.command} = ${command}), 0)`,
+        overmatches: sql<number>`coalesce(sum(${clientHistory.command} <> ${command}), 0)`,
+      })
+      .from(clientHistory)
+      .where(
+        and(
+          isNull(clientHistory.deletedAt),
+          sql`${clientHistory.command} LIKE ${atuinPrefixPattern(command)}`
+        )
+      );
+    return { matched: row?.matched ?? 0, overmatches: row?.overmatches ?? 0 };
   }
 
   /**
@@ -51,11 +90,28 @@ export class ExactDelete {
    * Sequential rather than parallel: each delete appends to the record store,
    * and concurrent writers would contend on the same sqlite file.
    *
-   * `removedRows` counts entries, not commands accepted: one command can match
-   * many entries, and counting successful requests understated the damage.
+   * `expected` (command → confirmed entry count) refuses a command whose
+   * scope moved since the operator confirmed it. Later commands in a batch
+   * are checked when their turn comes, not up front, so growth while earlier
+   * ones are deleting is caught too.
+   *
+   * Never throws. A failure on one command is recorded and the batch goes on,
+   * so the results always account for every delete that did complete — the
+   * caller writes them to the audit log, and losing completed deletions from
+   * it would misstate what was removed from every synced machine.
+   *
+   * Residual race, inherent to deleting through atuin's CLI: the final scope
+   * check and the CLI's own LIKE delete are separate statements in separate
+   * processes. An entry matching the command that lands in between — typed in
+   * a shell on this machine, or written by `atuin sync` or the daemon — is
+   * deleted without having been counted. The window is the time to spawn the
+   * CLI and run its query, typically well under a second. atuin offers no
+   * delete-by-id or compare-and-delete to close it, so it is narrowed (scope
+   * re-read per command, right before its delete), not eliminated.
    */
   static async run(
-    commands: readonly string[]
+    commands: readonly string[],
+    options: { expected?: ReadonlyMap<string, number>; db?: HistoryDb } = {}
   ): Promise<{ results: ExactDeleteResult[]; removedRows: number }> {
     const results: ExactDeleteResult[] = [];
     let removedRows = 0;
@@ -63,11 +119,12 @@ export class ExactDelete {
     for (const command of commands) {
       let scope: ExactScope;
       try {
-        scope = await this.scope(command);
+        scope = await this.scope(command, options.db);
       } catch (err) {
         results.push({
           command,
           ok: false,
+          removed: 0,
           message: `Skipped: could not establish scope. ${
             err instanceof Error ? err.message : ""
           }`.trim(),
@@ -76,27 +133,63 @@ export class ExactDelete {
       }
 
       if (scope.overmatches > 0) {
-        // Same refusal as the single-delete path: a prefix delete would take
-        // longer commands that were never previewed.
         results.push({
           command,
           ok: false,
-          message: `Refusing: ${scope.overmatches} longer command(s) share this prefix.`,
+          removed: 0,
+          message:
+            `Refusing: atuin's prefix delete would also remove ${scope.overmatches} ` +
+            `other entr${scope.overmatches === 1 ? "y" : "ies"} (longer commands, case ` +
+            `variants or wildcard matches).`,
         });
         continue;
       }
 
-      const res = await AtuinCli.deleteMatching({
-        query: command,
-        searchMode: "prefix",
-        filterMode: "global",
-      });
-      if (res.ok) removedRows += scope.matched;
-      results.push({
-        command,
-        ok: res.ok,
-        message: res.ok ? undefined : (res.stderr || "").trim(),
-      });
+      const confirmed = options.expected?.get(command);
+      if (confirmed !== undefined && confirmed !== scope.matched) {
+        results.push({
+          command,
+          ok: false,
+          removed: 0,
+          message: `Skipped: ${scope.matched} entries now, ${confirmed} when confirmed. Preview again.`,
+        });
+        continue;
+      }
+
+      if (scope.matched === 0) {
+        // Already gone. Running the CLI would delete nothing that was
+        // checked, and possibly something that arrived since.
+        results.push({ command, ok: true, removed: 0 });
+        continue;
+      }
+
+      try {
+        const res = await AtuinCli.deleteMatching({
+          query: command,
+          searchMode: "prefix",
+          filterMode: "global",
+        });
+        if (res.ok) removedRows += scope.matched;
+        results.push({
+          command,
+          ok: res.ok,
+          removed: res.ok ? scope.matched : 0,
+          message: res.ok ? undefined : (res.stderr || "").trim(),
+        });
+      } catch (err) {
+        // deleteMatching is written not to throw; if it ever does, the CLI
+        // may or may not have run. Recorded as a failure (nothing counted as
+        // removed) with that uncertainty stated, and the batch continues so
+        // the deletions already done stay in the results.
+        results.push({
+          command,
+          ok: false,
+          removed: 0,
+          message: `Outcome unknown: the delete raised ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        });
+      }
     }
 
     return { results, removedRows };

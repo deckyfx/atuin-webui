@@ -62,7 +62,11 @@ export function InsightsPage() {
   const [split, setSplit] = useState<AuthorSplit | null>(null);
   const [patterns, setPatterns] = useState<TimePatterns | null>(null);
   const [failures, setFailures] = useState<FailureStats | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  // Two error states, one per request family. A shared one let a later
+  // metrics success clear an authors failure, and the author filter then
+  // vanished with nothing saying why.
+  const [authorsError, setAuthorsError] = useState<string | null>(null);
+  const [metricsError, setMetricsError] = useState<string | null>(null);
 
   // The split decides whether the filter exists at all, so it loads once and
   // independently of the filter.
@@ -74,7 +78,7 @@ export function InsightsPage() {
     })
       .then(setSplit)
       .catch((e) => {
-        if (!isAbort(e)) setError(errorMessage(e, "Failed to load the author split"));
+        if (!isAbort(e)) setAuthorsError(errorMessage(e, "Failed to load the author split"));
       });
     return () => ctrl.abort();
   }, []);
@@ -86,6 +90,8 @@ export function InsightsPage() {
     const q = insightsQuery(author);
     setPatterns(null);
     setFailures(null);
+    // Cleared per load: an error from the previous filter no longer applies.
+    setMetricsError(null);
     Promise.all([
       getJson<TimePatterns>(`/api/insights/patterns?${q}`, {
         signal: ctrl.signal,
@@ -99,10 +105,9 @@ export function InsightsPage() {
       .then(([p, f]) => {
         setPatterns(p);
         setFailures(f);
-        setError(null);
       })
       .catch((e) => {
-        if (!isAbort(e)) setError(errorMessage(e, "Failed to load insights"));
+        if (!isAbort(e)) setMetricsError(errorMessage(e, "Failed to load insights"));
       });
     return () => ctrl.abort();
   }, [author]);
@@ -146,9 +151,16 @@ export function InsightsPage() {
         )}
       </header>
 
-      {error && (
-        <p className="text-danger text-sm bg-danger-soft border border-danger/30 rounded-lg px-4 py-3">
-          {error}
+      {/* Each failure says what it costs: the authors one explains why the
+          filter is missing, which otherwise just looks like an old atuin. */}
+      {authorsError && (
+        <p role="alert" className="text-danger text-sm bg-danger-soft border border-danger/30 rounded-lg px-4 py-3">
+          The human/agent filter is unavailable: {authorsError}
+        </p>
+      )}
+      {metricsError && (
+        <p role="alert" className="text-danger text-sm bg-danger-soft border border-danger/30 rounded-lg px-4 py-3">
+          {metricsError}
         </p>
       )}
 

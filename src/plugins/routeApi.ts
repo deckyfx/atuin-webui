@@ -746,7 +746,7 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       // it moved: history keeps arriving, and a command that gained entries
       // (or lost its last one) since the preview would otherwise be deleted
       // at a scope the user never saw.
-      const { preview, commands } = await SecretStore.preview(body.ids);
+      const { preview, deletable } = await SecretStore.preview(body.ids);
       if (
         preview.total !== body.expectedTotal ||
         preview.deletable !== body.expectedCommands
@@ -757,7 +757,7 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
           preview,
         };
       }
-      if (commands.length === 0) {
+      if (deletable.length === 0) {
         set.status = 400;
         return { message: "Nothing to delete: every selected command was refused or is gone." };
       }
@@ -765,20 +765,27 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       // The sample is the masked text the user confirmed against; AuditStore
       // redacts again on write. The raw commands are only ever handed to the
       // CLI.
-      const deletable = preview.items.filter((i) => i.overmatches === 0);
       const auditId = await AuditStore.begin({
         action: "delete-secrets",
         profile: envConfig.PROFILE,
         rule: { mode: "exact", source: "secret-scan", requested: body.ids.length },
         matchedCount: preview.total,
-        sample: deletable.map((i) => i.masked),
+        sample: deletable.map((d) => d.masked),
       });
 
-      const { results, removedRows } = await ExactDelete.run(commands);
+      // The per-command counts just re-verified against the confirmed totals
+      // go along as `expected`: run() re-reads each command's scope right
+      // before its own delete and skips any that moved, which catches growth
+      // while earlier commands in the batch were being deleted. What remains
+      // is the window between that last read and the CLI's query; see
+      // ExactDelete.run.
+      const commands = deletable.map((d) => d.command);
+      const { results, removedRows } = await ExactDelete.run(commands, {
+        expected: new Map(deletable.map((d) => [d.command, d.matched])),
+      });
       // Results name commands by their text; map them back to the masked form
-      // before they reach the log or the response. `commands` and `deletable`
-      // are built in the same order by SecretStore.preview.
-      const maskedOf = new Map(commands.map((c, i) => [c, deletable[i]?.masked ?? ""]));
+      // before they reach the log or the response.
+      const maskedOf = new Map(deletable.map((d) => [d.command, d.masked]));
       const refused = results
         .filter((r) => !r.ok)
         .map((r) => ({

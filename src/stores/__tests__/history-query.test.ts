@@ -116,6 +116,67 @@ for (const modern of [true, false]) {
   });
 }
 
+describe("cwd prefix outside the Basic Multilingual Plane", () => {
+  // "📁" is one character to SQLite's substr() and two UTF-16 units to JS, so
+  // a prefix length taken from JS compared one character too many.
+  const db = historyFixture(
+    [
+      { id: "e1", at: T0, command: "ls", cwd: "/home/u/📁docs" },
+      { id: "e2", at: T0 + 1, command: "ls", cwd: "/home/u/📁docs/sub" },
+      { id: "e3", at: T0 + 2, command: "ls", cwd: "/home/u/docs" },
+    ],
+    true
+  );
+
+  test("matches a prefix ending in an emoji", async () => {
+    const ids = (await searchHistory(db, { cwdPrefix: "/home/u/📁" })).rows.map((r) => r.id);
+    expect(ids).toEqual(["e2", "e1"]);
+  });
+
+  test("matches a prefix with the emoji in the middle", async () => {
+    const ids = (await searchHistory(db, { cwdPrefix: "/home/u/📁docs/" })).rows.map((r) => r.id);
+    expect(ids).toEqual(["e2"]);
+  });
+});
+
+describe("sessionContext boundaries, each predicate on its own", () => {
+  // Interleaved in time with the anchor's shell. Each outsider differs from
+  // it in exactly one of session or host, so dropping either predicate from
+  // the query makes one of these tests fail.
+  const db = historyFixture(
+    [
+      { id: "k1", at: T0, command: "one", session: "S", hostname: "H" },
+      { id: "sameSessionOtherHost", at: T0 + 1, command: "x", session: "S", hostname: "OTHER" },
+      { id: "sameHostOtherSession", at: T0 + 2, command: "y", session: "T", hostname: "H" },
+      { id: "k2", at: T0 + 3, command: "two", session: "S", hostname: "H" },
+      { id: "sameSessionOtherHost2", at: T0 + 4, command: "x2", session: "S", hostname: "OTHER" },
+      { id: "sameHostOtherSession2", at: T0 + 5, command: "y2", session: "T", hostname: "H" },
+      { id: "k3", at: T0 + 6, command: "three", session: "S", hostname: "H" },
+    ],
+    true
+  );
+
+  test("excludes the same session on another host", async () => {
+    const ctx = await sessionContext(db, "k2", 10);
+    const ids = [...(ctx?.before ?? []), ...(ctx?.after ?? [])].map((r) => r.id);
+    expect(ids).not.toContain("sameSessionOtherHost");
+    expect(ids).not.toContain("sameSessionOtherHost2");
+  });
+
+  test("excludes another session on the same host", async () => {
+    const ctx = await sessionContext(db, "k2", 10);
+    const ids = [...(ctx?.before ?? []), ...(ctx?.after ?? [])].map((r) => r.id);
+    expect(ids).not.toContain("sameHostOtherSession");
+    expect(ids).not.toContain("sameHostOtherSession2");
+  });
+
+  test("keeps exactly the anchor's own shell, in order", async () => {
+    const ctx = await sessionContext(db, "k2", 10);
+    expect(ctx?.before.map((r) => r.id)).toEqual(["k1"]);
+    expect(ctx?.after.map((r) => r.id)).toEqual(["k3"]);
+  });
+});
+
 describe("sessionContext with nanosecond-adjacent timestamps", () => {
   test("neighbours a few ns apart land on the right side", async () => {
     // Beyond 2^53 a double cannot tell these apart; compared in JS the

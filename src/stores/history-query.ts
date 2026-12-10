@@ -116,8 +116,11 @@ export function historyWhere(filters: HistoryFilters, caps: HistoryCapabilities)
   if (filters.exit !== undefined) conds.push(eq(clientHistory.exit, filters.exit));
   if (filters.session) conds.push(eq(clientHistory.session, filters.session));
   if (filters.cwdPrefix) {
+    // length() in SQL, not `.length` in JS: substr counts characters, JS
+    // counts UTF-16 units, and the two disagree on anything outside the BMP —
+    // an emoji in a path would compare the prefix with one character too many.
     conds.push(
-      sql`substr(${clientHistory.cwd}, 1, ${filters.cwdPrefix.length}) = ${filters.cwdPrefix}`
+      sql`substr(${clientHistory.cwd}, 1, length(${filters.cwdPrefix})) = ${filters.cwdPrefix}`
     );
   }
   if (filters.from !== undefined) {

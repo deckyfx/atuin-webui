@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { findSecrets, maskSecrets, REDACTED, SECRET_PATTERNS, secretPatternsIn } from "../secrets";
+import { redactCommand } from "../../stores/audit-store";
 
 /**
  * Credential-shaped test values are assembled from parts, as upstream's own
@@ -106,6 +107,30 @@ describe("maskSecrets", () => {
   test("masks the Slack webhook path and keeps the host", () => {
     const url = j("https://hooks.slack.com/services/", "T00000000/B00000000/", "XXXXXXXXXXXXXXXXXXXXXXXX");
     expect(maskSecrets(url)).toBe("https://hooks.slack.com/services/****");
+  });
+
+  test("redactCommand, which the scanner displays, hides every span findSecrets reports", () => {
+    // The scanner detects with findSecrets and displays redactCommand; this
+    // ties the two together for single, adjacent, repeated and mixed tokens.
+    const gh = j("ghp_", "A".repeat(36));
+    const aws = j("AKIA", "A".repeat(16));
+    const samples = [
+      `git push https://${gh}@x && aws --key ${aws}`,
+      `${aws} ${gh}`,
+      `${gh}${aws}`,
+      `${gh} ${gh}`,
+      `export AWS_SECRET_ACCESS_KEY=${gh} ${aws}`,
+      `atuin login -p "${gh}" -k ${aws}`,
+      `curl -H "X-Vault-Token: ${aws}" -H "Authorization: Bearer ${gh}"`,
+    ];
+    for (const sample of samples) {
+      const shown = redactCommand(sample);
+      const spans = findSecrets(sample);
+      expect(spans.length).toBeGreaterThan(0);
+      for (const m of spans) expect(shown).not.toContain(sample.slice(m.start, m.end));
+      expect(shown).not.toContain(gh);
+      expect(shown).not.toContain(aws);
+    }
   });
 
   test("is stable: masking masked text changes nothing", () => {

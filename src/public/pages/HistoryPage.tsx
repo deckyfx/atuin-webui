@@ -736,9 +736,16 @@ export function HistoryPage() {
         entryId={contextId}
         onClose={() => setContextId(null)}
         onFilterSession={(id) => {
-          // The search is cleared too: left in place it would show only the
-          // session's matching commands, not the session.
+          // Every other narrowing filter is cleared too: left in place, a
+          // search, host, directory, date range or author would show only the
+          // part of the session that matched it, not the session. Sort is
+          // kept; it reorders without hiding anything.
           setSearch("");
+          setHost("");
+          setCwd("");
+          setFromDate("");
+          setToDate("");
+          setAuthor("");
           setSession(id);
           setOffset(0);
         }}

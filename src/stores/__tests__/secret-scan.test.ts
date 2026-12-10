@@ -56,6 +56,30 @@ describe("SecretStore.scan", () => {
     expect(missing.sort()).toEqual(["d1", "p1", "zz"]);
   });
 
+  test("two different credentials in one command are both masked, in scan and preview", async () => {
+    // Built from parts so neither token is a contiguous literal in this file.
+    const gh = "ghp_" + "A".repeat(36);
+    const aws = "AKIA" + "A".repeat(16);
+    const fixture = historyFixture(
+      [{ id: "m1", at: T0, command: `git push https://${gh}@x && aws --key ${aws}` }],
+      true
+    );
+
+    const scan = await SecretStore.scan(fixture);
+    const finding = scan.groups.flatMap((g) => g.findings)[0];
+    expect(finding?.patterns).toEqual(["AWS Access Key ID", "GitHub PAT (old)"]);
+    const scanJson = JSON.stringify(scan);
+
+    const { preview } = await SecretStore.preview(["m1"], fixture);
+    const previewJson = JSON.stringify(preview);
+
+    for (const payload of [scanJson, previewJson]) {
+      expect(payload).not.toContain(gh);
+      expect(payload).not.toContain(aws);
+      expect(payload).toContain("git push https://****@x && aws --key ****");
+    }
+  });
+
   test("caps the findings it returns and says so", async () => {
     const scan = await SecretStore.scan(db(), 1);
     expect(scan.findingCount).toBe(2);
