@@ -34,11 +34,18 @@ describe("parseDbUri", () => {
     expect(parseDbUri("sqlite:/srv/atuin.db")).toEqual({ kind: "sqlite", path: "/srv/atuin.db" });
   });
 
-  test("resolves a relative name against the server config dir", () => {
-    expect(parseDbUri("sqlite://atuin.db", "/config")).toEqual({
+  test("a relative name is unsupported: it resolves against the server's cwd", () => {
+    // atuin's image runs from WORKDIR /app, not /config, and this process
+    // cannot see that directory -- so it must not guess.
+    expect(parseDbUri("sqlite://atuin.db")?.kind).toBe("unsupported");
+  });
+
+  test("a literal percent sign does not throw", () => {
+    expect(parseDbUri("sqlite:///data/100%/atuin.db")).toEqual({
       kind: "sqlite",
-      path: "/config/atuin.db",
+      path: "/data/100%/atuin.db",
     });
+    expect(parseDbUri("sqlite:///data/a%20b.db")).toEqual({ kind: "sqlite", path: "/data/a b.db" });
   });
 
   test("reports postgres as unsupported rather than unrecognised", () => {
@@ -131,5 +138,18 @@ describe("locateServerDb precedence", () => {
 
   test("nothing configured is none", () => {
     expect(locateServerDb({}, fakeFs())).toEqual({ kind: "none" });
+  });
+
+  test("an unreadable server.toml stops the search instead of guessing", () => {
+    // A stale atuin.db next to an unreadable config must not be picked: the
+    // config might point somewhere else entirely.
+    const fs: LocatorFs = {
+      exists: () => true,
+      readText: () => {
+        throw new Error("EACCES: permission denied");
+      },
+    };
+    const loc = locateServerDb({ ATUIN_SERVER_CONFIG_DIR: "/config" }, fs);
+    expect(loc.kind).toBe("unreadable");
   });
 });

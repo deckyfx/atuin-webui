@@ -17,8 +17,11 @@ const nodeLocatorFs: LocatorFs = {
   readText: (path) => {
     try {
       return readFileSync(path, "utf8");
-    } catch {
-      return null;
+    } catch (err) {
+      // Only absence continues the search; a permission or I/O failure is
+      // rethrown so the locator can report it instead of guessing past it.
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw err;
     }
   },
 };
@@ -60,6 +63,7 @@ class EnvConfig {
     // clear message, rather than on the first request that happens to read it.
     void this.PORT;
     void this.HOST;
+    void this.TRUST_PROXY_HOPS;
 
     if (this.KEY_INLINE && this.KEY_FILE) {
       throw new Error(
@@ -276,6 +280,24 @@ class EnvConfig {
   get TRUST_PROXY_HEADERS(): boolean {
     const raw = Bun.env.TRUST_PROXY_HEADERS;
     return raw === "1" || raw?.toLowerCase() === "true";
+  }
+
+  /**
+   * How many trusted reverse proxies sit in front, each appending to
+   * X-Forwarded-For. The client is the entry this many places from the end;
+   * with the default of 1 that is the address the single proxy saw. Set it to
+   * 2 for a chain such as an edge proxy in front of a LAN proxy. Too high is
+   * safe (the header is then too short and nothing is trusted); too low
+   * trusts an inner proxy's private address.
+   */
+  get TRUST_PROXY_HOPS(): number {
+    const raw = Bun.env.TRUST_PROXY_HOPS;
+    if (raw === undefined || raw === "") return 1;
+    const hops = Number(raw);
+    if (!Number.isInteger(hops) || hops < 1 || hops > 16) {
+      throw new Error(`Invalid TRUST_PROXY_HOPS ${JSON.stringify(raw)}: expected 1-16.`);
+    }
+    return hops;
   }
 
   /** Explicit confirmation required before binding beyond loopback. */

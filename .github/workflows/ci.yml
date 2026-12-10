@@ -29,10 +29,14 @@ jobs:
 
       - run: bun install --frozen-lockfile
 
-      # The embedded migration manifest is generated; a stale committed copy
-      # would typecheck against migrations the binary does not carry.
-      - name: Regenerate migration manifest
-        run: bun run scripts/embed-migrations.ts
+      # The embedded migration manifest is generated, and a stale committed
+      # copy would typecheck against migrations the binary does not carry.
+      # Regenerating alone would hide that, so fail if it changed anything.
+      # (.coderabbit.yaml filters this file from review, so CI is the check.)
+      - name: Check the migration manifest is current
+        run: |
+          bun run scripts/embed-migrations.ts
+          git diff --exit-code -- src/db/migrations-embedded.ts
 
       - name: Typecheck
         run: bun run typecheck

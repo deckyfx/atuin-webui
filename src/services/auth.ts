@@ -81,22 +81,34 @@ function overTls(request: Request): boolean {
   return forwarded?.split(",")[0]?.trim().toLowerCase() === "https";
 }
 
+/** Headers a reverse proxy adds. Their presence means the peer is not the client. */
+const PROXY_HEADERS = ["x-forwarded-for", "forwarded", "x-real-ip"] as const;
+
 /**
- * The address of the client this request is really from.
+ * The address of the client this request is really from, or null when it
+ * cannot be established -- which callers must treat as "not private".
  *
  * Behind a reverse proxy the socket peer is the proxy, which is always on a
- * private network -- so judging the peer would admit every client of a proxy
- * that happens to face the internet. With TRUST_PROXY_HEADERS the proxy is
- * declared, and the client is the *last* X-Forwarded-For entry: the one that
- * proxy appended itself. Earlier entries are whatever the client claimed and
- * are never trusted.
+ * private network, so judging the peer would admit every client of a proxy
+ * that happens to face the internet. With TRUST_PROXY_HEADERS the proxies are
+ * declared: each trusted proxy appends the address it saw to X-Forwarded-For,
+ * so with TRUST_PROXY_HOPS trusted proxies the client is the entry that many
+ * places from the end. Everything before it is the client's own claim.
+ *
+ * Fails closed in both directions: a declared proxy that sent no (or too
+ * short a) header yields null rather than the proxy's address, and an
+ * UNdeclared proxy -- forwarding headers present without TRUST_PROXY_HEADERS
+ * -- yields null too, because the peer is then known not to be the client.
  */
 export function clientAddressOf(request: Request, peer: string | null | undefined): string | null {
   if (envConfig.TRUST_PROXY_HEADERS) {
-    const hops = request.headers.get("x-forwarded-for")?.split(",").map((h) => h.trim()).filter(Boolean);
-    const last = hops?.at(-1);
-    if (last) return last;
+    const hops = (request.headers.get("x-forwarded-for") ?? "")
+      .split(",")
+      .map((h) => h.trim())
+      .filter(Boolean);
+    return hops.at(-envConfig.TRUST_PROXY_HOPS) ?? null;
   }
+  if (PROXY_HEADERS.some((h) => request.headers.has(h))) return null;
   return peer ?? null;
 }
 
@@ -107,12 +119,17 @@ export function clientAddressOf(request: Request, peer: string | null | undefine
  * client on loopback or a private network: that is the containerised local
  * deployment, where the request reaches the server from the Docker bridge
  * rather than from loopback, so the bind alone cannot tell local from remote.
- * The client address is the evidence; without one the answer is no.
+ *
+ * The address check is defence in depth, not the boundary: a port forwarder
+ * that rewrites source addresses (Docker with iptables disabled, some desktop
+ * VMs) makes every client look private. The boundary is not publishing the
+ * port beyond networks the operator controls.
  */
-function plainHttpAllowed(clientAddress: string | null | undefined): boolean {
+function plainHttpAllowed(request: Request, peer: string | null | undefined): boolean {
   if (envConfig.IS_LOOPBACK_HOST) return true;
-  if (!envConfig.ALLOW_LOCAL_HTTP || !clientAddress) return false;
-  return isPrivateAddress(clientAddress);
+  if (!envConfig.ALLOW_LOCAL_HTTP) return false;
+  const client = clientAddressOf(request, peer);
+  return client !== null && isPrivateAddress(client);
 }
 
 /**
@@ -130,7 +147,7 @@ function plainHttpAllowed(clientAddress: string | null | undefined): boolean {
  *   proxy the forwarded client address replaces it (see clientAddressOf).
  */
 export function isAuthorised(request: Request, clientAddress?: string | null): boolean {
-  if (!overTls(request) && !plainHttpAllowed(clientAddressOf(request, clientAddress))) return false;
+  if (!overTls(request) && !plainHttpAllowed(request, clientAddress)) return false;
 
   const header = request.headers.get("x-dashboard-token");
   if (header && matches(header.trim())) return true;

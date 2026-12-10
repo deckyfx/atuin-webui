@@ -114,7 +114,9 @@ export class Doctor {
     // when the actual fault was a path or a permission.
     const location = envConfig.SERVER_DB_LOCATION;
     let serverDbDetail = describeLocation(location);
-    let serverDbStatus: CheckStatus = "warn";
+    // "unreadable" is a fault in something the operator set up, so it fails;
+    // "none" and "unsupported" are informational.
+    let serverDbStatus: CheckStatus = location.kind === "unreadable" ? "fail" : "warn";
     if (location.kind === "sqlite") {
       try {
         getServerDb();

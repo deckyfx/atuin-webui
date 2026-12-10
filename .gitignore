@@ -45,3 +45,6 @@ binaries/
 
 # docker bind-mount state (client dbs, keys, downloaded binary)
 data/
+
+# Agent worktrees: separate checkouts, never part of this repo.
+.claude/worktrees/

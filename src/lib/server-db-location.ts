@@ -1,4 +1,4 @@
-import { isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, join } from "node:path";
 
 /**
  * Where the sync server's database path was learned from, in precedence order.
@@ -25,6 +25,12 @@ export type ServerDbLocation =
   | { kind: "sqlite"; path: string; source: ServerDbSource }
   /** Configured, but on a backend the dashboard cannot read (Postgres). */
   | { kind: "unsupported"; scheme: string; source: ServerDbSource }
+  /**
+   * The server's config file exists but could not be read. Reported rather
+   * than skipped: falling through to the conventional atuin.db could show a
+   * stale database the server's real config no longer points at.
+   */
+  | { kind: "unreadable"; path: string; reason: string }
   /** Nothing configured and nothing found: the admin pages stay hidden. */
   | { kind: "none" };
 
@@ -45,7 +51,11 @@ export interface ServerDbEnv {
 /** Filesystem access, injected so the precedence rules are testable without disk. */
 export interface LocatorFs {
   exists(path: string): boolean;
-  /** Returns null when the file cannot be read. */
+  /**
+   * Returns null when the file does not exist, and THROWS on any other
+   * failure (permission, I/O). The two must stay distinct: absence lets the
+   * search continue, an unreadable file must stop it.
+   */
   readText(path: string): string | null;
 }
 
@@ -54,26 +64,39 @@ export interface LocatorFs {
  *
  * sqlx strips `sqlite://` (or the bare `sqlite:` form) and treats the rest, up
  * to any query string, as a file name, so `sqlite:///config/atuin.db?mode=rwc`
- * is the absolute path `/config/atuin.db`. A relative name is relative to the
- * *server's* working directory, which this process cannot see; it is resolved
- * against the server's config directory when that is known, because that is
- * the only directory the two processes are documented to share.
+ * is the absolute path `/config/atuin.db`.
+ *
+ * A RELATIVE name is reported as unsupported. sqlx resolves it against the
+ * server process's working directory -- `/app` in atuin's own image, not its
+ * config directory -- which this process cannot see. Guessing would open a
+ * different file than the server uses.
  *
  * @returns null for an empty or unrecognisable value.
  */
-export function parseDbUri(uri: string, baseDir?: string): ParsedDbUri | null {
+export function parseDbUri(uri: string): ParsedDbUri | null {
   const trimmed = uri.trim();
   const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(trimmed)?.[1]?.toLowerCase();
   if (!scheme) return null;
 
   if (scheme === "sqlite") {
     const rest = trimmed.slice("sqlite:".length).replace(/^\/\//, "");
-    const name = decodeURIComponent(rest.split("?")[0] ?? "");
+    const raw = rest.split("?")[0] ?? "";
+    let name: string;
+    try {
+      name = decodeURIComponent(raw);
+    } catch {
+      // A literal "%" that is not an escape ("/data/100%/atuin.db") throws
+      // URIError. Keep the name as written rather than let the exception
+      // escape a function its callers treat as total.
+      name = raw;
+    }
     // `sqlite::memory:` is a real sqlx form, but an in-memory database lives
     // and dies inside the server process: there is no file to open.
     if (!name || name === ":memory:") return { kind: "unsupported", scheme: "sqlite (in-memory)" };
-    if (isAbsolute(name)) return { kind: "sqlite", path: name };
-    return { kind: "sqlite", path: baseDir ? join(baseDir, name) : resolve(name) };
+    if (!isAbsolute(name)) {
+      return { kind: "unsupported", scheme: `sqlite with a relative path ("${name}")` };
+    }
+    return { kind: "sqlite", path: name };
   }
 
   // atuin's default backend. Reported by name rather than as "unrecognised",
@@ -120,13 +143,23 @@ export function locateServerDb(env: ServerDbEnv, fs: LocatorFs): ServerDbLocatio
 
   const configDir = env.ATUIN_SERVER_CONFIG_DIR?.trim() || undefined;
 
-  const fromEnv = env.ATUIN_DB_URI ? parseDbUri(env.ATUIN_DB_URI, configDir) : null;
+  const fromEnv = env.ATUIN_DB_URI ? parseDbUri(env.ATUIN_DB_URI) : null;
   if (fromEnv) return { ...fromEnv, source: "ATUIN_DB_URI" };
 
   if (configDir) {
-    const toml = fs.readText(join(configDir, "server.toml"));
+    const tomlPath = join(configDir, "server.toml");
+    let toml: string | null;
+    try {
+      toml = fs.readText(tomlPath);
+    } catch (err) {
+      return {
+        kind: "unreadable",
+        path: tomlPath,
+        reason: err instanceof Error ? err.message : String(err),
+      };
+    }
     const uri = toml === null ? null : readDbUriFromToml(toml);
-    const fromToml = uri ? parseDbUri(uri, configDir) : null;
+    const fromToml = uri ? parseDbUri(uri) : null;
     if (fromToml) return { ...fromToml, source: "server.toml" };
 
     // Only offered when the file actually exists. A guessed path that is
@@ -151,6 +184,11 @@ export function describeLocation(loc: ServerDbLocation): string {
       return (
         `The sync server uses ${loc.scheme} (from ${loc.source}). The admin pages ` +
         `read SQLite only, so Users, Sessions and Activity stay hidden.`
+      );
+    case "unreadable":
+      return (
+        `Cannot read the server's config at ${loc.path} (${loc.reason}). ` +
+        `Not guessing a database while the server's own setting is unknown.`
       );
     case "none":
       return (

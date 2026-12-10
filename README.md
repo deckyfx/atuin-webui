@@ -73,13 +73,21 @@ the admin pages read SQLite only.
   docker compose cp atuin-webui:/var/lib/atuin-dashboard/dashboard/api-token .
   ```
 
+Plain HTTP means the token and session cookie cross your LAN unencrypted:
+anyone who can sniff that network can take them. The address check refuses
+public clients, but it is a safety net, not the boundary. The boundary is
+not publishing the port beyond networks you trust.
+
 **A local hostname such as `http://atuin.home.lan`.** Local mode covers it.
 Either publish the port on the LAN (`"3001:3001"` instead of the loopback-only
 `127.0.0.1:3001`) and point the name at the server, or put a plain-HTTP
 reverse proxy in front. With a proxy, also set `TRUST_PROXY_HEADERS=1`: the
 dashboard then judges the browser by the address the proxy appended to
 `X-Forwarded-For`, not by the proxy's own (always private) address, so the
-proxy cannot pass internet clients through by accident.
+proxy cannot pass internet clients through by accident. For a chain of
+proxies (an edge proxy in front of a LAN one), set `TRUST_PROXY_HOPS` to the
+number of proxies. A proxy that is *not* declared this way is detected by its
+forwarding headers and refused plain HTTP, so it cannot vouch for anyone.
 
 Images: `linux/amd64` and `linux/arm64`, distroless, non-root. Tags:
 `<version>`, `<major>.<minor>`, `latest`, and `edge` for the tip of `main`.

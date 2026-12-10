@@ -89,7 +89,14 @@ export const useRouteStore = create<RouteState>((set, get) => ({
   },
 
   init: () => {
+    // Bumped on every sync. A view transition's update callback runs
+    // asynchronously, so A -> B -> A in quick succession could otherwise let
+    // the stale B callback commit after A and leave the page out of step with
+    // the hash. Each callback commits only if it is still the latest sync.
+    let generation = 0;
+
     const sync = (initial: boolean) => {
+      const mine = ++generation;
       const route = parseHash(window.location.hash);
 
       // An unsupported fragment falls back to the default section, so rewrite
@@ -118,11 +125,14 @@ export const useRouteStore = create<RouteState>((set, get) => ({
       // the new state when the callback returns, and a deferred render would
       // be captured as "nothing changed".
       const transition = document.startViewTransition(() => {
+        if (mine !== generation) return;
         flushSync(() => set({ route }));
       });
       // finally, not then: a skipped transition rejects, and focus must still
-      // move when it does.
-      transition.finished.finally(focusMain);
+      // move when it does. Only the latest navigation moves focus.
+      transition.finished.finally(() => {
+        if (mine === generation) focusMain();
+      });
     };
     sync(true);
 

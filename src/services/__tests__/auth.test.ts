@@ -213,3 +213,50 @@ describe("ALLOW_LOCAL_HTTP behind a plain-HTTP proxy", () => {
     Bun.env.HOST = "127.0.0.1";
   });
 });
+
+/** The fail-closed edges of client-address resolution. */
+describe("proxy edge cases", () => {
+  const plain = (token: string, headers: Record<string, string> = {}) =>
+    new Request("http://atuin.home.lan/api/x", { headers: { "x-dashboard-token": token, ...headers } });
+
+  test("a declared proxy that sends no X-Forwarded-For is not judged by its own address", async () => {
+    Bun.env.HOST = "0.0.0.0";
+    Bun.env.ALLOW_LOCAL_HTTP = "1";
+    Bun.env.TRUST_PROXY_HEADERS = "1";
+    const { isAuthorised, apiToken } = await import("../auth");
+    expect(isAuthorised(plain(apiToken()), "172.18.0.5")).toBe(false);
+  });
+
+  test("TRUST_PROXY_HOPS=2 skips the inner proxy's private entry", async () => {
+    const { isAuthorised, apiToken } = await import("../auth");
+    const chain = { "x-forwarded-for": "198.51.100.10, 10.0.0.5" };
+    // One hop would judge 10.0.0.5 (the inner proxy) and wrongly admit.
+    Bun.env.TRUST_PROXY_HOPS = "2";
+    expect(isAuthorised(plain(apiToken(), chain), "172.18.0.5")).toBe(false);
+    expect(
+      isAuthorised(plain(apiToken(), { "x-forwarded-for": "192.168.1.20, 10.0.0.5" }), "172.18.0.5")
+    ).toBe(true);
+    // A header shorter than the declared chain trusts nothing.
+    expect(isAuthorised(plain(apiToken(), { "x-forwarded-for": "10.0.0.5" }), "172.18.0.5")).toBe(false);
+    delete Bun.env.TRUST_PROXY_HOPS;
+    delete Bun.env.TRUST_PROXY_HEADERS;
+  });
+
+  test("an undeclared proxy is refused plain HTTP, whatever it forwards", async () => {
+    // Forwarding headers without TRUST_PROXY_HEADERS mean the private peer is
+    // a proxy, not the browser, so the peer proves nothing.
+    const { isAuthorised, apiToken } = await import("../auth");
+    const headerSets: Record<string, string>[] = [
+      { "x-forwarded-for": "192.168.1.20" },
+      { forwarded: "for=192.168.1.20" },
+      { "x-real-ip": "192.168.1.20" },
+    ];
+    for (const h of headerSets) {
+      expect(isAuthorised(plain(apiToken(), h), "172.18.0.5")).toBe(false);
+    }
+    // The same peer with no proxy headers is a direct local client.
+    expect(isAuthorised(plain(apiToken()), "172.18.0.5")).toBe(true);
+    delete Bun.env.ALLOW_LOCAL_HTTP;
+    Bun.env.HOST = "127.0.0.1";
+  });
+});
