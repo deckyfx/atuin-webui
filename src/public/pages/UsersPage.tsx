@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { getJson, deleteJson, errorMessage, isArray, hasNumber, HttpError } from "../lib/http";
 import { formatServerLocal } from "../lib/datetime";
+import { TableRegion } from "../components/TableRegion";
 interface User {
   id: number;
   username: string;
@@ -134,7 +135,9 @@ export function UsersPage() {
   if (error) return <div className="text-danger text-sm p-8">{error}</div>;
 
   return (
-    <div className="space-y-6">
+    // Same padding as every other page: without it the admin pages sat flush
+    // against the sidebar.
+    <div className="p-4 sm:p-8 space-y-6">
       <div>
         <h1 className="text-xl font-semibold text-ink">Users</h1>
         {deleteError && (
@@ -148,8 +151,8 @@ export function UsersPage() {
       {users.length === 0 ? (
         <div className="text-ink-subtle text-sm">No users found.</div>
       ) : (
-        <div className="rounded-xl border border-line overflow-hidden">
-          <table aria-label="Sync-server user accounts" className="w-full text-sm">
+        <TableRegion label="Sync-server user accounts">
+          <table data-stack aria-label="Sync-server user accounts" className="w-full text-sm">
             <thead>
               <tr className="border-b border-line bg-hover">
                 <th className="text-left px-4 py-3 text-ink-subtle font-medium">ID</th>
@@ -158,7 +161,7 @@ export function UsersPage() {
                 <th className="text-right px-4 py-3 text-ink-subtle font-medium">Sessions</th>
                 <th className="text-right px-4 py-3 text-ink-subtle font-medium">Records</th>
                 <th className="text-left px-4 py-3 text-ink-subtle font-medium">Registered</th>
-                <th className="px-4 py-3"></th>
+                <th className="px-4 py-3"><span className="sr-only">Actions</span></th>
               </tr>
             </thead>
             <tbody>
@@ -167,14 +170,16 @@ export function UsersPage() {
                   key={user.id}
                   className={`border-b border-line ${i % 2 === 0 ? "" : "bg-raised"}`}
                 >
-                  <td className="px-4 py-3 text-ink-subtle text-xs">{user.id}</td>
-                  <td className="px-4 py-3 font-medium text-ink">{user.username}</td>
-                  <td className="px-4 py-3 text-ink-muted">{user.email}</td>
-                  <td className="px-4 py-3 text-right text-ink-muted">{user.sessionCount}</td>
-                  <td className="px-4 py-3 text-right text-brand font-medium">
+                  <td data-label="ID" className="px-4 py-3 text-ink-subtle text-xs">{user.id}</td>
+                  <th scope="row" data-label="Username" className="px-4 py-3 text-left font-medium text-ink">
+                    {user.username}
+                  </th>
+                  <td data-label="Email" className="px-4 py-3 text-ink-muted">{user.email}</td>
+                  <td data-label="Sessions" className="px-4 py-3 text-right text-ink-muted">{user.sessionCount}</td>
+                  <td data-label="Records" className="px-4 py-3 text-right text-brand font-medium">
                     {user.storeRecords.toLocaleString()}
                   </td>
-                  <td className="px-4 py-3 text-ink-subtle text-xs">{formatServerLocal(user.createdAt)}</td>
+                  <td data-label="Registered" className="px-4 py-3 text-ink-subtle text-xs">{formatServerLocal(user.createdAt)}</td>
                   <td className="px-4 py-3 text-right">
                     {confirmDelete === user.id ? (
                       <div className="flex items-center gap-2 justify-end">
@@ -219,7 +224,7 @@ export function UsersPage() {
               ))}
             </tbody>
           </table>
-        </div>
+        </TableRegion>
       )}
     </div>
   );

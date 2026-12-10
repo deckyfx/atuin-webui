@@ -1,74 +1,99 @@
 import { create } from "zustand";
 
-export type ThemePreference = "light" | "dark" | "auto";
+/** A pinned scheme. Absence of one means "follow the OS". */
+export type SchemeOverride = "light" | "dark";
 
 interface ThemeState {
-  preference: ThemePreference;
-  /** What is actually on screen once "auto" is resolved against the OS. */
-  resolved: "light" | "dark";
-  setPreference: (pref: ThemePreference) => void;
-  /** Subscribes to OS changes; returns an unsubscribe. */
+  /** The stored override, or null while following the OS. */
+  override: SchemeOverride | null;
+  /** Flips to the opposite of what is on screen right now. */
+  toggle: () => void;
+  /** Applies the stored override and keeps tabs in sync; returns a teardown. */
   init: () => () => void;
 }
 
+/** Shared with the inline script in index.html — change both together. */
 const STORAGE_KEY = "atuin-dashboard:theme";
 
-function systemTheme(): "light" | "dark" {
+function systemScheme(): SchemeOverride {
   return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 
-function readStored(): ThemePreference {
+/**
+ * Reads the override. Anything else — including the "auto" this key held
+ * before the toggle became two-state — means "follow the OS".
+ */
+function readStored(): SchemeOverride | null {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw === "light" || raw === "dark" || raw === "auto") return raw;
+    return raw === "light" || raw === "dark" ? raw : null;
   } catch {
-    // Private mode or blocked storage: fall through to the default.
+    // Storage blocked: there is no override to honour.
+    return null;
   }
-  return "auto";
+}
+
+function writeStored(value: SchemeOverride | null): void {
+  try {
+    if (value) localStorage.setItem(STORAGE_KEY, value);
+    else localStorage.removeItem(STORAGE_KEY);
+  } catch {
+    // Non-fatal: the scheme still applies, it just will not survive a reload.
+  }
 }
 
 /**
- * Applies the preference to the document.
+ * Writes the override into <meta name="color-scheme">.
  *
- * "auto" removes the attribute entirely rather than stamping a value, so the
- * stylesheet's prefers-color-scheme block is what decides -- keeping one source
- * of truth instead of mirroring the OS setting in JS.
+ * The meta is the single switch: styles.css maps its content onto the
+ * `color-scheme` property, and every token resolves through light-dark() from
+ * there. No class or attribute is stamped on the document, so if this script
+ * never runs the page still follows the OS correctly.
  */
-function apply(pref: ThemePreference): "light" | "dark" {
-  const root = document.documentElement;
-  if (pref === "auto") {
-    root.removeAttribute("data-theme");
-    return systemTheme();
-  }
-  root.setAttribute("data-theme", pref);
-  return pref;
+function apply(value: SchemeOverride | null): void {
+  const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
+  if (meta) meta.content = value ?? "light dark";
 }
 
+/**
+ * Two-state colour scheme toggle.
+ *
+ * The control offers "the opposite of what you see" rather than a three-way
+ * light/dark/system picker: in a persistent header control the intent is a
+ * comfort adjustment, and the reachable states are "system" and "the other
+ * one". Selecting the scheme the OS already uses therefore *removes* the
+ * override instead of storing a value that would silently pin it.
+ */
 export const useThemeStore = create<ThemeState>((set, get) => ({
-  preference: "auto",
-  // Resolved from the OS at construction rather than assumed: a hardcoded
-  // "dark" is wrong for a light-mode viewer for the first render, which is
-  // exactly when a flash of the wrong theme is visible.
-  resolved: typeof window === "undefined" ? "light" : systemTheme(),
+  override: null,
 
-  setPreference: (pref) => {
-    try {
-      localStorage.setItem(STORAGE_KEY, pref);
-    } catch {
-      // Non-fatal: the choice just will not survive a reload.
-    }
-    set({ preference: pref, resolved: apply(pref) });
+  toggle: () => {
+    const rendered = get().override ?? systemScheme();
+    const target: SchemeOverride = rendered === "dark" ? "light" : "dark";
+    // Compared only now, at storage time. A stored value the OS later comes
+    // to match is deliberately kept: many systems switch scheme by time of
+    // day, and clearing on coincidence would make pinning impossible.
+    const next = target === systemScheme() ? null : target;
+    writeStored(next);
+    apply(next);
+    set({ override: next });
   },
 
   init: () => {
-    const pref = readStored();
-    set({ preference: pref, resolved: apply(pref) });
+    const stored = readStored();
+    // Clears a legacy "auto" (or any junk) so the key holds only real overrides.
+    if (stored === null) writeStored(null);
+    apply(stored);
+    set({ override: stored });
 
-    const mq = window.matchMedia("(prefers-color-scheme: dark)");
-    const onChange = () => {
-      if (get().preference === "auto") set({ resolved: systemTheme() });
+    // Another tab toggled: follow it, or the two disagree until a reload.
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== STORAGE_KEY && e.key !== null) return;
+      const value = readStored();
+      apply(value);
+      set({ override: value });
     };
-    mq.addEventListener("change", onChange);
-    return () => mq.removeEventListener("change", onChange);
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
   },
 }));

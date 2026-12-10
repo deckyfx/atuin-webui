@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { getJson, deleteJson, errorMessage, isArray } from "../lib/http";
+import { TableRegion } from "../components/TableRegion";
 
 interface Session {
   id: number;
@@ -60,7 +61,9 @@ export function SessionsPage() {
   if (error) return <div className="text-danger text-sm p-8">{error}</div>;
 
   return (
-    <div className="space-y-6">
+    // Same padding as every other page: without it the admin pages sat flush
+    // against the sidebar.
+    <div className="p-4 sm:p-8 space-y-6">
       <div>
         <h1 className="text-xl font-semibold text-ink">Sessions</h1>
         {revokeError && (
@@ -76,14 +79,14 @@ export function SessionsPage() {
       {sessions.length === 0 ? (
         <div className="text-ink-subtle text-sm">No active sessions.</div>
       ) : (
-        <div className="rounded-xl border border-line overflow-hidden">
-          <table aria-label="Active sync-server sessions" className="w-full text-sm">
+        <TableRegion label="Active sync-server sessions">
+          <table data-stack aria-label="Active sync-server sessions" className="w-full text-sm">
             <thead>
               <tr className="border-b border-line bg-hover">
                 <th className="text-left px-4 py-3 text-ink-subtle font-medium">ID</th>
                 <th className="text-left px-4 py-3 text-ink-subtle font-medium">User</th>
                 <th className="text-left px-4 py-3 text-ink-subtle font-medium">Token</th>
-                <th className="px-4 py-3"></th>
+                <th className="px-4 py-3"><span className="sr-only">Actions</span></th>
               </tr>
             </thead>
             <tbody>
@@ -92,11 +95,11 @@ export function SessionsPage() {
                   key={session.id}
                   className={`border-b border-line ${i % 2 === 0 ? "" : "bg-raised"}`}
                 >
-                  <td className="px-4 py-3 text-ink-subtle text-xs">{session.id}</td>
-                  <td className="px-4 py-3">
+                  <td data-label="ID" className="px-4 py-3 text-ink-subtle text-xs">{session.id}</td>
+                  <td data-label="User" className="px-4 py-3">
                     <p className="text-ink font-medium">{session.username ?? "—"}</p>
                   </td>
-                  <td className="px-4 py-3 font-mono text-xs text-ink-muted">
+                  <td data-label="Token" className="px-4 py-3 font-mono text-xs text-ink-muted">
                     {session.tokenFingerprint}
                   </td>
                   <td className="px-4 py-3 text-right">
@@ -136,7 +139,7 @@ export function SessionsPage() {
               ))}
             </tbody>
           </table>
-        </div>
+        </TableRegion>
       )}
     </div>
   );

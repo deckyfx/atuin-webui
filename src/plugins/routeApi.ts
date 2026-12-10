@@ -13,6 +13,7 @@ import { Doctor } from "../services/doctor";
 import { installAtuin } from "../services/atuin-binary";
 import { envConfig } from "../env-config";
 import { isAuthorised } from "../services/auth";
+import { APP_VERSION } from "../version";
 
 /** Body schema for a batch-selection rule. Mirrors {@link SearchRule}. */
 /**
@@ -60,8 +61,10 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   // another local account can reach 127.0.0.1, and these endpoints read
   // command text containing credentials and delete history on every synced
   // machine.
-  .onBeforeHandle(({ request, set }) => {
-    if (isAuthorised(request)) return;
+  .onBeforeHandle(({ request, set, server }) => {
+    // The peer address is what lets the opt-in local mode tell a browser on
+    // the host or LAN from one on the internet; see isAuthorised.
+    if (isAuthorised(request, server?.requestIP(request)?.address)) return;
     set.status = 401;
     return { message: "Unauthorised: supply the dashboard token." };
   })
@@ -79,6 +82,7 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
     const meta = readClientMeta();
     const atuinInstalled = await AtuinCli.isInstalled();
     return {
+      version: APP_VERSION,
       profile: envConfig.PROFILE,
       loggedIn: meta.loggedIn,
       hostId: meta.hostId,

@@ -1,5 +1,30 @@
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
+import {
+  describeLocation,
+  locateServerDb,
+  type LocatorFs,
+  type ServerDbLocation,
+} from "./lib/server-db-location";
+
+/**
+ * Synchronous on purpose: the location is read from property getters, and the
+ * only file involved is a server.toml of about a kilobyte.
+ */
+const nodeLocatorFs: LocatorFs = {
+  exists: (path) => existsSync(path),
+  readText: (path) => {
+    try {
+      return readFileSync(path, "utf8");
+    } catch (err) {
+      // Only absence continues the search; a permission or I/O failure is
+      // rethrown so the locator can report it instead of guessing past it.
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw err;
+    }
+  },
+};
 
 /** Which atuin client profile the dashboard drives. */
 export type AtuinProfile = "live" | "sandbox";
@@ -38,6 +63,7 @@ class EnvConfig {
     // clear message, rather than on the first request that happens to read it.
     void this.PORT;
     void this.HOST;
+    void this.TRUST_PROXY_HOPS;
 
     if (this.KEY_INLINE && this.KEY_FILE) {
       throw new Error(
@@ -99,8 +125,9 @@ class EnvConfig {
     return join(dir, "..");
   }
 
-  /** Sync server. Only consulted during bootstrap; afterwards the client's
-   *  own config.toml governs. */
+  /** Sync server address. Forwarded to every atuin CLI call as
+   *  ATUIN_SYNC_ADDRESS, which atuin applies over config.toml's
+   *  `sync_address` -- see atuinSettingOverrides. Unset, config.toml governs. */
   get SYNC_ADDRESS(): string | undefined {
     return Bun.env.ATUIN_SYNC_ADDRESS;
   }
@@ -153,31 +180,45 @@ class EnvConfig {
     return this.KEY_INLINE?.trim();
   }
 
-  /** True when a sync-server database is configured. */
+  /**
+   * Where the sync server's database is, and how that was learned.
+   *
+   * Recomputed on every read rather than cached: it is a stat and at most one
+   * small file read, and caching would pin a "not found" from before the
+   * server's volume finished mounting.
+   *
+   * @see locateServerDb for the precedence order.
+   */
+  get SERVER_DB_LOCATION(): ServerDbLocation {
+    // Named explicitly rather than passing Bun.env whole: the locator's input
+    // is then exactly the four variables it documents, and nothing else.
+    return locateServerDb(
+      {
+        ATUIN_SERVER_DB_PATH: Bun.env.ATUIN_SERVER_DB_PATH,
+        ATUIN_DB_PATH: Bun.env.ATUIN_DB_PATH,
+        ATUIN_DB_URI: Bun.env.ATUIN_DB_URI,
+        ATUIN_SERVER_CONFIG_DIR: Bun.env.ATUIN_SERVER_CONFIG_DIR,
+      },
+      nodeLocatorFs
+    );
+  }
+
+  /** True when a sync-server SQLite database has been located. */
   get HAS_SERVER_DB(): boolean {
-    return Boolean(Bun.env.ATUIN_SERVER_DB_PATH ?? Bun.env.ATUIN_DB_PATH);
+    return this.SERVER_DB_LOCATION.kind === "sqlite";
   }
 
   /**
-   * Read-only path to the sync server's own SQLite db, used for the
-   * user/session admin views. Its `history.data` and `store.data` columns are
-   * E2E-encrypted and can never yield command text -- that comes from
-   * {@link HISTORY_DB_PATH} instead.
+   * Path to the sync server's own SQLite db, used for the user/session admin
+   * views. Its `history.data` and `store.data` columns are E2E-encrypted and
+   * can never yield command text -- that comes from {@link HISTORY_DB_PATH}.
    *
-   * Falls back to the legacy ATUIN_DB_PATH name.
-   *
-   * @throws if neither ATUIN_SERVER_DB_PATH nor ATUIN_DB_PATH is set.
+   * @throws when no SQLite database was located; the message says why.
    */
   get SERVER_DB_PATH(): string {
-    const path = Bun.env.ATUIN_SERVER_DB_PATH ?? Bun.env.ATUIN_DB_PATH;
-    if (!path) {
-      throw new Error(
-        "Missing required env var: ATUIN_SERVER_DB_PATH\n" +
-        "Set it to your self-hosted Atuin server's SQLite database.\n" +
-        "Example: ATUIN_SERVER_DB_PATH=/DATA/AppData/atuin/atuin.db"
-      );
-    }
-    return path;
+    const loc = this.SERVER_DB_LOCATION;
+    if (loc.kind !== "sqlite") throw new Error(describeLocation(loc));
+    return loc.path;
   }
 
   /**
@@ -242,6 +283,28 @@ class EnvConfig {
     return raw === "1" || raw?.toLowerCase() === "true";
   }
 
+  /**
+   * How many trusted reverse proxies sit in front, each appending to
+   * X-Forwarded-For. The client is the entry this many places from the end;
+   * with the default of 1 that is the address the single proxy saw. Set it to
+   * 2 for a chain such as an edge proxy in front of a LAN proxy.
+   *
+   * It must match the real chain EXACTLY, in both directions. Too low judges
+   * an inner proxy's private address. Too high judges an entry the client
+   * wrote itself: with one proxy and a value of 2, a client sending
+   * "X-Forwarded-For: 10.0.0.7" reaches us as "10.0.0.7, <its real address>"
+   * and is judged as 10.0.0.7. Nothing here can detect a wrong count.
+   */
+  get TRUST_PROXY_HOPS(): number {
+    const raw = Bun.env.TRUST_PROXY_HOPS;
+    if (raw === undefined || raw === "") return 1;
+    const hops = Number(raw);
+    if (!Number.isInteger(hops) || hops < 1 || hops > 16) {
+      throw new Error(`Invalid TRUST_PROXY_HOPS ${JSON.stringify(raw)}: expected 1-16.`);
+    }
+    return hops;
+  }
+
   /** Explicit confirmation required before binding beyond loopback. */
   /** Whether HOST refers to the loopback interface. */
   get IS_LOOPBACK_HOST(): boolean {
@@ -250,6 +313,20 @@ class EnvConfig {
     // 127.0.0.2 is as local as 127.0.0.1, and ::1 is what an IPv6-first host
     // resolves "localhost" to. Both were refused as if they were public.
     return h === "localhost" || h === "::1" || /^127\.\d+\.\d+\.\d+$/.test(h);
+  }
+
+  /**
+   * Accept the API token over plain HTTP from loopback and private-network
+   * clients even when bound beyond loopback.
+   *
+   * The containerised local deployment needs it: inside a container the
+   * server binds 0.0.0.0, and a request from the host's own browser arrives
+   * from the Docker bridge, so without this nothing can sign in unless a TLS
+   * proxy is in front. Public clients are still refused over plain HTTP.
+   */
+  get ALLOW_LOCAL_HTTP(): boolean {
+    const raw = Bun.env.ALLOW_LOCAL_HTTP;
+    return raw === "1" || raw?.toLowerCase() === "true";
   }
 
   get ALLOW_PUBLIC_BIND(): boolean {

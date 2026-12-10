@@ -1,0 +1,75 @@
+# Gate for every change: typecheck, tests, a compiled binary that actually
+# starts, and a Dockerfile that still builds. Nothing is published here.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Typecheck, test, build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          # Reads packageManager ("bun@x.y.z"), so CI runs the toolchain the
+          # project pins rather than whatever "latest" is today.
+          bun-version-file: package.json
+
+      - run: bun install --frozen-lockfile
+
+      - uses: ./.github/actions/setup-atuin
+
+      # The embedded migration manifest is generated, and a stale committed
+      # copy would typecheck against migrations the binary does not carry.
+      # Regenerating alone would hide that, so fail if it changed anything.
+      # (.coderabbit.yaml filters this file from review, so CI is the check.)
+      - name: Check the migration manifest is current
+        run: |
+          bun run scripts/embed-migrations.ts
+          git diff --exit-code -- src/db/migrations-embedded.ts
+
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: Test
+        run: bun test
+
+      - name: Compile binary
+        run: bun run build.ts --current --skip-web
+
+      # Proves the artefact, not the source tree: the version is the one
+      # package.json declares, read from inside the compiled binary.
+      - name: Smoke-test binary
+        run: |
+          expected="$(jq -r .version package.json)"
+          actual="$(./binaries/atuin-dashboard-linux-x64 --version)"
+          echo "package.json=$expected binary=$actual"
+          test "$expected" = "$actual"
+
+  docker:
+    name: Docker build (no push)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      # Both platforms, because the cross-compile path is the part most likely
+      # to break, and it is free: the builder stage never runs emulated.
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

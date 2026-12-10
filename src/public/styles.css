@@ -63,63 +63,80 @@
   --color-warn-soft: var(--c-warn-soft);
 }
 
-/* Light is the base definition. */
+/*
+ * Colour scheme.
+ *
+ * The base declaration stays `light dark`, so with no script at all the page
+ * follows the OS. A manual override is written to <meta name="color-scheme">
+ * (by the inline script in index.html before first paint, and by theme-store
+ * afterwards); these two rules map that hint back onto the property, because
+ * an author `color-scheme` declaration otherwise wins over the <meta>.
+ *
+ * Every token below resolves through light-dark(), which keys off the
+ * computed color-scheme -- so one switch here re-themes tokens, form
+ * controls, scrollbars and the canvas together. The previous design stamped a
+ * data-theme attribute from JS after React mounted, which painted the wrong
+ * scheme for a frame on every load with a stored override.
+ */
 :root {
+  color-scheme: light dark;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) {
+  color-scheme: dark;
+}
+:root:has(> head > meta[name="color-scheme"][content="light"]) {
   color-scheme: light;
+}
 
-  --c-surface: #ffffff;
-  --c-raised: #f8fafc;
-  --c-overlay: #ffffff;
-  --c-hover: #f1f5f9;
-
-  --c-line: #e2e8f0;
-  --c-line-strong: #cbd5e1;
-
-  /* All three meet 4.5:1 against every surface they appear on — surface,
-     raised and hover — measured, not assumed. The previous subtle step was
-     2.45:1 on raised, under even the 3:1 large-text floor, and it carries
-     timestamps and helper text at 12px. "Subtle" cannot mean unreadable, so
-     the whole scale shifted rather than one token. */
-  --c-ink: #0f172a;
-  --c-ink-muted: #475569;
-  --c-ink-subtle: #5d6b80;
-
-  --c-brand: #047857;
-  --c-brand-soft: #ecfdf5;
-  --c-danger: #b91c1c;
-  --c-danger-soft: #fef2f2;
-  --c-warn: #b45309;
-  --c-warn-soft: #fffbeb;
-
+/*
+ * Raw palettes, one per scheme.
+ *
+ * Kept as separate properties rather than inlined into light-dark(), so the
+ * measured values stay readable side by side and each can be referenced on its
+ * own (e.g. a surface forced to one scheme).
+ */
+:root {
+  /* Light. All three ink steps meet 4.5:1 against every surface they appear
+     on — surface, raised and hover — measured, not assumed. The previous
+     subtle step was 2.45:1 on raised, under even the 3:1 large-text floor,
+     and it carries timestamps and helper text at 12px. "Subtle" cannot mean
+     unreadable, so the whole scale shifted rather than one token. */
+  --light-c-surface: #ffffff;
+  --light-c-raised: #f8fafc;
+  --light-c-overlay: #ffffff;
+  --light-c-hover: #f1f5f9;
+  --light-c-line: #e2e8f0;
+  --light-c-line-strong: #cbd5e1;
+  --light-c-ink: #0f172a;
+  --light-c-ink-muted: #475569;
+  --light-c-ink-subtle: #5d6b80;
+  --light-c-brand: #047857;
+  --light-c-brand-soft: #ecfdf5;
+  --light-c-danger: #b91c1c;
+  --light-c-danger-soft: #fef2f2;
+  --light-c-warn: #b45309;
+  --light-c-warn-soft: #fffbeb;
   /* Chart ink, kept in step with the surface it is validated against. */
-  --c-grid: #e2e8f0;
-
+  --light-c-grid: #e2e8f0;
   /* Categorical series, validated all-pairs against the light raised surface
      (#f8fafc): CVD dE 9.2, normal-vision dE 24.0. Slot 3 sits at 2.69:1, below
      the 3:1 contrast floor -- the relief rule applies, and BarList discharges
      it by direct-labelling every row. */
-  --c-series-1: #2a78d6;
-  --c-series-2: #eb6834;
-  --c-series-3: #1baf7a;
-}
+  --light-c-series-1: #2a78d6;
+  --light-c-series-2: #eb6834;
+  --light-c-series-3: #1baf7a;
+  /* Scrollbar thumb: at least 3:1 against the track and the surface --
+     4.76:1 on surface, 4.55:1 on raised. (#94a3b8 was 2.56:1.) */
+  --light-c-scroll-thumb: #64748b;
 
-/*
- * The dark palette, defined once.
- *
- * It previously appeared twice — under the media query and under the theme
- * attribute — and the two drifted: a set of chart colours was added to one
- * block and not the other, so explicit dark mode rendered bars with an
- * undefined fill. The values live here; the two scopes only reference them.
- */
-:root {
+  /* Dark. Same ink rule on the dark surfaces: worst case 5.72:1 (subtle on
+     hover). The previous subtle step was 3.93:1 on raised. */
   --dark-c-surface: #030712;
   --dark-c-raised: #0b1220;
   --dark-c-overlay: #111827;
   --dark-c-hover: #1f2937;
   --dark-c-line: #1f2937;
   --dark-c-line-strong: #374151;
-  /* Same rule on the dark surfaces: worst case 5.72:1 (subtle on hover).
-     The previous subtle step was 3.93:1 on raised. */
   --dark-c-ink: #f1f5f9;
   --dark-c-ink-muted: #cbd5e1;
   --dark-c-ink-subtle: #94a3b8;
@@ -140,57 +157,339 @@
   --dark-c-series-1: #3987e5;
   --dark-c-series-2: #d95926;
   --dark-c-series-3: #199e70;
+  /* 4.16:1 on surface, 3.87:1 on raised. (#4b5563 was 2.66:1.) */
+  --dark-c-scroll-thumb: #6b7280;
 }
 
-/* "Auto": no data-theme attribute, so the OS decides. The :not() guard below
-   keeps an explicit light choice winning over OS dark. */
+/*
+ * The live tokens, defined once.
+ *
+ * The dark palette used to be applied in two places — under the media query
+ * and under the theme attribute — and the two drifted: chart colours were
+ * added to one block and not the other. light-dark() removes the second copy
+ * entirely, so there is nothing left to drift.
+ */
+:root {
+  --c-surface: light-dark(var(--light-c-surface), var(--dark-c-surface));
+  --c-raised: light-dark(var(--light-c-raised), var(--dark-c-raised));
+  --c-overlay: light-dark(var(--light-c-overlay), var(--dark-c-overlay));
+  --c-hover: light-dark(var(--light-c-hover), var(--dark-c-hover));
+  --c-line: light-dark(var(--light-c-line), var(--dark-c-line));
+  --c-line-strong: light-dark(var(--light-c-line-strong), var(--dark-c-line-strong));
+  --c-ink: light-dark(var(--light-c-ink), var(--dark-c-ink));
+  --c-ink-muted: light-dark(var(--light-c-ink-muted), var(--dark-c-ink-muted));
+  --c-ink-subtle: light-dark(var(--light-c-ink-subtle), var(--dark-c-ink-subtle));
+  --c-brand: light-dark(var(--light-c-brand), var(--dark-c-brand));
+  --c-brand-soft: light-dark(var(--light-c-brand-soft), var(--dark-c-brand-soft));
+  --c-danger: light-dark(var(--light-c-danger), var(--dark-c-danger));
+  --c-danger-soft: light-dark(var(--light-c-danger-soft), var(--dark-c-danger-soft));
+  --c-warn: light-dark(var(--light-c-warn), var(--dark-c-warn));
+  --c-warn-soft: light-dark(var(--light-c-warn-soft), var(--dark-c-warn-soft));
+  --c-grid: light-dark(var(--light-c-grid), var(--dark-c-grid));
+  --c-series-1: light-dark(var(--light-c-series-1), var(--dark-c-series-1));
+  --c-series-2: light-dark(var(--light-c-series-2), var(--dark-c-series-2));
+  --c-series-3: light-dark(var(--light-c-series-3), var(--dark-c-series-3));
+  --c-scroll-thumb: light-dark(var(--light-c-scroll-thumb), var(--dark-c-scroll-thumb));
+
+  /* Native controls in the brand colour. Brand is ≥ 3:1 on every surface in
+     both schemes, which matters because Safari keeps a fixed white/black
+     indicator rather than picking a contrasting one. */
+  accent-color: var(--c-brand);
+  /* Never transitioned: WebKit flickers the scrollbar on every change. */
+  scrollbar-color: var(--c-scroll-thumb) var(--c-surface);
+}
+
+/*
+ * Theme toggle: both states are in the markup and CSS picks the visible one,
+ * so the control stays correct when the OS flips scheme with no JS involved.
+ * Shows the scheme currently rendered; its hidden text names the action.
+ */
+.theme-toggle [data-when] {
+  display: inline-flex;
+}
+.theme-toggle [data-when="dark"] {
+  display: none;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .theme-toggle [data-when="light"] {
+  display: none;
+}
+:root:has(> head > meta[name="color-scheme"][content="dark"]) .theme-toggle [data-when="dark"] {
+  display: inline-flex;
+}
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    color-scheme: dark;
-    --c-surface: var(--dark-c-surface);
-    --c-raised: var(--dark-c-raised);
-    --c-overlay: var(--dark-c-overlay);
-    --c-hover: var(--dark-c-hover);
-    --c-line: var(--dark-c-line);
-    --c-line-strong: var(--dark-c-line-strong);
-    --c-ink: var(--dark-c-ink);
-    --c-ink-muted: var(--dark-c-ink-muted);
-    --c-ink-subtle: var(--dark-c-ink-subtle);
-    --c-brand: var(--dark-c-brand);
-    --c-brand-soft: var(--dark-c-brand-soft);
-    --c-danger: var(--dark-c-danger);
-    --c-danger-soft: var(--dark-c-danger-soft);
-    --c-warn: var(--dark-c-warn);
-    --c-warn-soft: var(--dark-c-warn-soft);
-    --c-grid: var(--dark-c-grid);
-    --c-series-1: var(--dark-c-series-1);
-    --c-series-2: var(--dark-c-series-2);
-    --c-series-3: var(--dark-c-series-3);
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .theme-toggle [data-when="light"] {
+    display: none;
+  }
+  :root:not(:has(> head > meta[name="color-scheme"][content="light"])) .theme-toggle [data-when="dark"] {
+    display: inline-flex;
   }
 }
 
-/* Explicit dark choice wins in both directions. */
-:root[data-theme="dark"] {
-  color-scheme: dark;
-  --c-surface: var(--dark-c-surface);
-  --c-raised: var(--dark-c-raised);
-  --c-overlay: var(--dark-c-overlay);
-  --c-hover: var(--dark-c-hover);
-  --c-line: var(--dark-c-line);
-  --c-line-strong: var(--dark-c-line-strong);
-  --c-ink: var(--dark-c-ink);
-  --c-ink-muted: var(--dark-c-ink-muted);
-  --c-ink-subtle: var(--dark-c-ink-subtle);
-  --c-brand: var(--dark-c-brand);
-  --c-brand-soft: var(--dark-c-brand-soft);
-  --c-danger: var(--dark-c-danger);
-  --c-danger-soft: var(--dark-c-danger-soft);
-  --c-warn: var(--dark-c-warn);
-  --c-warn-soft: var(--dark-c-warn-soft);
-  --c-grid: var(--dark-c-grid);
-  --c-series-1: var(--dark-c-series-1);
-  --c-series-2: var(--dark-c-series-2);
-  --c-series-3: var(--dark-c-series-3);
+/*
+ * Navigation drawer (below the lg breakpoint).
+ *
+ * A modal <dialog> holding a horizontal scroll-snap track: the sheet is one
+ * snap stop, an empty viewport-wide spacer the other. Swiping is therefore
+ * native scrolling — momentum and interruption included — and NavDrawer.tsx
+ * only scrolls between the stops and closes the dialog once the sheet has
+ * left the viewport.
+ */
+.nav-drawer {
+  /* Caps the sheet on tablets, and on a phone leaves a strip of page
+     visible: the affordance that says "tap outside to dismiss". */
+  --drawer-width: min(18rem, 80dvw, 100dvw - 24px);
+  /* 0 = closed (transparent backdrop), 1 = open. */
+  --drawer-backdrop: 0;
+
+  /* Reset the UA dialog box so the swipe surface spans the viewport. */
+  inset: 0;
+  width: auto;
+  height: auto;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  overflow: visible;
+}
+
+.nav-drawer::backdrop {
+  background: #000;
+  /* Halved, so the page behind stays legible as context. */
+  opacity: calc(var(--drawer-backdrop) / 2);
+}
+
+.nav-drawer-scroller {
+  position: relative;
+  display: grid;
+  grid-template-columns: var(--drawer-width) 100%;
+  overflow-x: scroll;
+  /* A swipe at either edge must not chain into the page's scroll. */
+  overscroll-behavior: none;
+  scrollbar-width: none;
+  /* mandatory: the drawer always settles fully open or fully closed. */
+  scroll-snap-type: x mandatory;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .nav-drawer-scroller {
+    scroll-behavior: smooth;
+  }
+}
+
+/* The empty spacer that is the "closed" snap stop. */
+.nav-drawer-scroller::after {
+  content: "";
+  scroll-snap-align: end;
+  /* Enter the top layer already at the closed stop, so opening is a scroll
+     that animates the sheet in. NavDrawer jump-scrolls where unsupported. */
+  scroll-initial-target: nearest;
+}
+
+.nav-drawer-sheet {
+  display: grid;
+  grid-template-rows: auto 1fr;
+  /* svh, not dvh: the sheet must not jump while iOS resizes its address bar
+     mid-swipe. */
+  height: 100svh;
+  overflow-y: auto;
+  scroll-snap-align: start;
+  scrollbar-width: none;
+}
+
+/* Registered, or the value is a string that jumps 0→1 instead of fading.
+   Top level rather than inside the gate below: the CSS compiler rejects a
+   nested @property, and registering it everywhere is harmless — only the
+   keyframes need gating. */
+@property --drawer-backdrop {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 0;
+}
+
+/* Gated: a browser without scroll timelines still parses the keyframes and
+   would pin --drawer-backdrop at its 0% value, leaving the backdrop opaque
+   permanently. NavDrawer writes the value from a scroll listener there. */
+@supports (animation-timeline: scroll()) {
+  .nav-drawer {
+    /* Lets the dialog see a timeline declared on its descendant. */
+    timeline-scope: --drawer-fade;
+    animation: nav-drawer-backdrop linear both;
+    animation-timeline: --drawer-fade;
+  }
+
+  .nav-drawer-scroller {
+    scroll-timeline: --drawer-fade x;
+  }
+
+  @keyframes nav-drawer-backdrop {
+    0% {
+      --drawer-backdrop: 1;
+    }
+    100% {
+      --drawer-backdrop: 0;
+    }
+  }
+}
+
+/*
+ * Section changes run inside a same-document view transition (route-store).
+ * Only the content area is named, so the sidebar and ribbon — identical in
+ * both states — stay put while the page beneath them cross-fades and rises.
+ */
+.page-content {
+  view-transition-name: page-content;
+}
+
+@keyframes page-out {
+  to {
+    opacity: 0;
+  }
+}
+@keyframes page-in {
+  from {
+    opacity: 0;
+    translate: 0 6px;
+  }
+}
+
+::view-transition-old(page-content) {
+  animation: page-out 120ms ease-in both;
+}
+::view-transition-new(page-content) {
+  animation: page-in 200ms ease-out 60ms both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
+  }
+}
+
+/*
+ * Toasts. The region is a popover="manual" element so it sits in the top
+ * layer above every stacking context, and is not light-dismissed by clicks
+ * elsewhere the way an "auto" popover would be.
+ */
+.toast-region {
+  position: fixed;
+  inset: auto 1.25rem 1.25rem auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  overflow: visible;
+  max-inline-size: min(24rem, calc(100dvw - 2.5rem));
+}
+
+/* Kept mounted for one transition after dismissal (ToastStack). */
+.toast[data-leaving] {
+  opacity: 0;
+  translate: 0 8px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .toast {
+    transition: opacity 180ms ease-out, translate 180ms ease-out;
+  }
+
+  /* Entry: a freshly inserted toast starts from here. */
+  @starting-style {
+    .toast {
+      opacity: 0;
+      translate: 0 8px;
+    }
+  }
+
+  /* The region enters and leaves the top layer. display and overlay must
+     transition too, or it is removed before the fade can play. */
+  .toast-region {
+    transition: opacity 180ms ease-out, display 180ms, overlay 180ms;
+    /* A separate declaration, not part of the shorthand: inside it, older
+       browsers drop the whole transition. */
+    transition-behavior: allow-discrete;
+  }
+  .toast-region:not(:popover-open) {
+    opacity: 0;
+  }
+  @starting-style {
+    .toast-region:popover-open {
+      opacity: 0;
+    }
+  }
+}
+
+/*
+ * Scrollable table region.
+ *
+ * Bounded, so the header can stick inside it; a container, so the narrow
+ * layout responds to the table's own width (a card in a sidebar is as narrow
+ * as a phone) rather than the viewport's.
+ */
+.table-region {
+  overflow: auto;
+  max-inline-size: 100%;
+  max-block-size: min(70dvh, 48rem);
+  container-type: inline-size;
+}
+
+.table-region table {
+  /* separate, not collapse: collapsed borders scroll away from a sticky
+     header and leave it floating without its bottom rule. */
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.table-region thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  background: var(--c-raised);
+}
+
+/* Stacked "card" layout for tables that opt in (data-stack). Each row becomes
+   a block whose cells carry their column name from data-label, since the
+   header row that normally supplies it is hidden. */
+@container (width < 40rem) {
+  .table-region table[data-stack],
+  .table-region table[data-stack] :is(tbody, tfoot, tr, th, td) {
+    display: block;
+  }
+
+  .table-region table[data-stack] thead {
+    /* Hidden from layout and from assistive tech alike: in this mode the
+       labels travel with each cell instead. */
+    display: none;
+  }
+
+  .table-region table[data-stack] tr {
+    padding-block: 0.5rem;
+    border-block-end: 1px solid var(--c-line);
+  }
+
+  .table-region table[data-stack] :is(td, th) {
+    display: flex;
+    justify-content: space-between;
+    gap: 1rem;
+    text-align: end;
+    padding-block: 0.375rem;
+  }
+
+  /* Unlabelled cells hold row actions: keep them at the end of the card. */
+  .table-region table[data-stack] :is(td, th):not([data-label]) {
+    justify-content: flex-end;
+  }
+
+  .table-region table[data-stack] :is(td, th)[data-label]::before {
+    content: attr(data-label);
+    color: var(--c-ink-subtle);
+    font-size: 0.75rem;
+    font-weight: 500;
+    text-align: start;
+  }
 }
 
 @layer base {
@@ -198,6 +497,19 @@
     font-family: var(--font-sans);
     background-color: var(--c-surface);
     color: var(--c-ink);
+  }
+
+  /* Headings rarely run past two lines here; balancing stops a lone word
+     wrapping onto the second. */
+  h1, h2, h3 {
+    text-wrap: balance;
+  }
+
+  /* One focus indicator everywhere, in the brand colour (≥ 3:1 on every
+     surface in both schemes). :focus-visible keeps it off mouse clicks. */
+  :focus-visible {
+    outline: 2px solid var(--c-brand);
+    outline-offset: 2px;
   }
 
   code, pre, .font-mono {

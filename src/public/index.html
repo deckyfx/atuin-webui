@@ -4,9 +4,19 @@
     <meta charset="UTF-8" />
     <title>Atuin Dashboard</title>
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <!-- Both schemes: without this the UA paints form controls and scrollbars
-         for light only, which reads as unstyled against the dark surface. -->
+    <!-- Both schemes by default, so the OS decides. A stored override replaces
+         this content (styles.css maps it back onto color-scheme). -->
     <meta name="color-scheme" content="light dark" />
+    <!-- Classic and inline on purpose: it must run before first paint, which a
+         module or deferred script does not. It does nothing but apply the
+         stored override; theme-store.ts owns everything else. -->
+    <script>
+      try {
+        var s = localStorage.getItem("atuin-dashboard:theme");
+        if (s === "light" || s === "dark")
+          document.querySelector('meta[name="color-scheme"]').content = s;
+      } catch (e) {}
+    </script>
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body class="bg-surface text-ink antialiased">

@@ -222,64 +222,35 @@ async function performInstall(
   }
 
   onProgress({ step: "extracting" });
-  // Unique per install: two concurrent requests sharing one directory would
-  // have the first's rm delete the second's partly-extracted files.
-  const workDir = join(
-    envConfig.RUNTIME_CONFIG_DIR,
-    `.atuin-download-${process.pid}-${Date.now().toString(36)}`
-  );
-  await mkdir(workDir, { recursive: true });
+  // Read in-process with Bun.Archive rather than by spawning `tar`: the
+  // runtime image is distroless and has no tar, and the archive is already in
+  // memory. Only the one entry needed is materialised, and nothing is written
+  // to a scratch directory that a failure could leave behind.
+  //
+  // The release nests the binary one level down ("atuin-<triple>/atuin");
+  // the top-level pattern covers a release that ever flattens it.
+  const entries = await new Bun.Archive(bytes).files(["*/atuin", "atuin"]);
+  const extracted = entries.values().next().value;
+  if (!extracted) {
+    throw new Error("Archive did not contain an `atuin` binary.");
+  }
 
-  // try/finally from here: every throw below (extract failure, missing
-  // binary, a failed write or chmod) previously left the full archive behind
-  // under RUNTIME_CONFIG_DIR, and the unique name means the next attempt
-  // cannot reclaim it. The endpoint is reachable over HTTP, so repeated
-  // failures accumulate disk until someone deletes them by hand.
+  await mkdir(join(envConfig.RUNTIME_CONFIG_DIR, "bin"), { recursive: true });
+
+  // Staged beside the destination, then renamed. Writing straight to `dest`
+  // is not atomic: a 39MB copy leaves the file truncated for most of its
+  // duration, and any CLI call landing in that window executes a partial
+  // binary. rename(2) within one filesystem is atomic, so readers see either
+  // the old file or the complete new one.
   const dest = managedBinPath();
+  const staged = `${dest}.incoming-${process.pid}-${Date.now().toString(36)}`;
   try {
-    const tarPath = join(workDir, asset);
-    await Bun.write(tarPath, bytes);
-
-    // --strip-components drops the versioned top-level directory in the tarball.
-    const untar = Bun.spawn(["tar", "-xzf", tarPath, "-C", workDir, "--strip-components=1"], {
-      // stdout is ignored rather than piped: nothing reads it, and an unread
-      // pipe is another buffer that can fill and block the child.
-      stdout: "ignore",
-      stderr: "pipe",
-    });
-    // Drained before awaiting exit. tar writes errors to a pipe with a finite
-    // buffer; if it fills, tar blocks on the write while we block on its exit,
-    // and neither side moves again.
-    const [untarErr, untarCode] = await Promise.all([
-      new Response(untar.stderr).text(),
-      untar.exited,
-    ]);
-    if (untarCode !== 0) {
-      throw new Error(`Extract failed: ${untarErr.trim() || `tar exited ${untarCode}`}`);
-    }
-
-    await mkdir(join(envConfig.RUNTIME_CONFIG_DIR, "bin"), { recursive: true });
-    const extracted = Bun.file(join(workDir, "atuin"));
-    if (!(await extracted.exists())) {
-      throw new Error("Archive did not contain an `atuin` binary.");
-    }
-
-    // Staged beside the destination, then renamed. Writing straight to `dest`
-    // is not atomic: a 39MB copy leaves the file truncated for most of its
-    // duration, and any CLI call landing in that window executes a partial
-    // binary. rename(2) within one filesystem is atomic, so readers see either
-    // the old file or the complete new one.
-    const staged = `${dest}.incoming-${process.pid}-${Date.now().toString(36)}`;
-    try {
-      await Bun.write(staged, extracted);
-      await chmod(staged, 0o755);
-      await rename(staged, dest);
-    } catch (err) {
-      await rm(staged, { force: true });
-      throw err;
-    }
-  } finally {
-    await rm(workDir, { recursive: true, force: true });
+    await Bun.write(staged, extracted);
+    await chmod(staged, 0o755);
+    await rename(staged, dest);
+  } catch (err) {
+    await rm(staged, { force: true });
+    throw err;
   }
 
   onProgress({ step: "installed", detail: dest });

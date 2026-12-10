@@ -1,7 +1,8 @@
 import React, { useEffect } from "react";
 import ReactDOM from "react-dom/client";
 import { Sidebar } from "./components/Sidebar";
-import { TopRibbon, ToastStack } from "./components/TopRibbon";
+import { TopRibbon } from "./components/TopRibbon";
+import { ToastStack } from "./components/ToastStack";
 import { SetupGate } from "./components/SetupGate";
 import { DashboardPage } from "./pages/DashboardPage";
 import { AnalysisPage } from "./pages/AnalysisPage";
@@ -21,7 +22,7 @@ function App() {
   const initRoute = useRouteStore((s) => s.init);
   const initTheme = useThemeStore((s) => s.init);
 
-  // Both subscribe to browser-level events (hashchange, prefers-color-scheme)
+  // Both subscribe to browser-level events (hashchange, cross-tab storage)
   // and return their own teardown.
   useEffect(() => initRoute(), [initRoute]);
   useEffect(() => initTheme(), [initTheme]);
@@ -47,7 +48,14 @@ function App() {
         <Sidebar />
         <div className="flex-1 flex flex-col min-w-0">
           <TopRibbon />
-          <main className="flex-1 overflow-auto">{content}</main>
+          {/* The focus target after a section change (route-store), and the
+              one element named for the view transition, so only the page
+              content animates. tabIndex -1: focusable by script, not a tab
+              stop; its outline is suppressed because a ring around the whole
+              page communicates nothing a heading would not. */}
+          <main id="main" tabIndex={-1} className="page-content flex-1 min-w-0 focus:outline-none">
+            {content}
+          </main>
         </div>
       </div>
       <ToastStack />

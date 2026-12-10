@@ -134,8 +134,12 @@ local run and the image:
 ```bash
 # local
 cat ~/.local/share/atuin-dashboard/api-token
-# container (DASHBOARD_CONFIG_DIR=/config/dashboard)
-docker compose exec atuin-dashboard cat /config/dashboard/api-token
+
+# container (DASHBOARD_CONFIG_DIR=/var/lib/atuin-dashboard/dashboard).
+# The image is distroless -- there is no shell or cat to `exec` -- so copy the
+# file out instead. `docker cp` works without anything inside the container.
+docker compose cp atuin-webui:/var/lib/atuin-dashboard/dashboard/api-token ./api-token
+chmod 600 ./api-token
 ```
 
 A non-loopback bind does not print the token at all, and refuses token
@@ -147,14 +151,37 @@ cleartext hop, but the header and `?token=` forms would still put the token on
 the wire, and a captured token is as good as the file it came from. So put TLS
 in front and read the file directly.
 
+The container always binds `0.0.0.0`, so this applies to it even when the port
+is published only on the host's loopback: the request reaches the container
+from the Docker bridge, not from loopback, and the bind alone cannot tell the
+difference. Two ways through:
+
+- `ALLOW_LOCAL_HTTP=1` (the compose default) accepts plain HTTP when the
+  *client address* is loopback or private (RFC 1918, link-local, `fc00::/7`,
+  and `100.64.0.0/10` for Tailscale). Public clients are still refused, and a
+  request whose address cannot be read fails closed. The startup log prints
+  the sign-in URL in this mode.
+- A TLS-terminating proxy with `TRUST_PROXY_HEADERS=1`, for anything reachable
+  beyond networks you control.
+
+Behind a reverse proxy the socket peer is the proxy, which is always private,
+so judging it would admit every client of a proxy that faces the internet.
+With `TRUST_PROXY_HEADERS=1` the client is instead the last `X-Forwarded-For`
+entry, the one the proxy appended itself; earlier entries are client claims and
+are ignored. A plain-HTTP alias such as `http://atuin.home.lan` in front of the
+container should therefore set both `ALLOW_LOCAL_HTTP=1` and
+`TRUST_PROXY_HEADERS=1`.
+
+The session cookie is `Secure` exactly when the sign-in visit itself arrived
+over TLS, so it works in both modes.
+
 Scripts can send it as a header instead. Read it from the file rather than
 interpolating it into the command — `$(cat …)` expands before `curl` runs, so
 the token lands in the process arguments where any local process can read it:
 
 ```bash
 # The token path follows DASHBOARD_CONFIG_DIR, so derive it rather than
-# hardcoding: the container sets /config/dashboard and a hardcoded local path
-# would build a header that fails to authenticate.
+# hardcoding it. For the container, point tokfile at the copy made above.
 tokfile="${DASHBOARD_CONFIG_DIR:-$HOME/.local/share/atuin-dashboard}/api-token"
 
 # mktemp creates the file with 0600 already set, and the trap removes it even
@@ -168,18 +195,25 @@ hdr=$(mktemp) && trap 'rm -f "$hdr"' EXIT
 curl -H @"$hdr" http://127.0.0.1:3001/api/client/overview
 ```
 
-Inside the container the same recipe works with `DASHBOARD_CONFIG_DIR` already
-set:
+## Health
 
-```bash
-docker compose exec atuin-dashboard sh -c '
-  hdr=$(mktemp) && trap "rm -f $hdr" EXIT
-  { printf "X-Dashboard-Token: "; cat "$DASHBOARD_CONFIG_DIR/api-token"; } > "$hdr"
-  curl -H @"$hdr" http://127.0.0.1:3001/api/client/overview'
-```
+`GET /health` answers `{"status":"ok"}` without a token and carries no data.
+The image's `HEALTHCHECK` runs `atuin-dashboard --healthcheck`, which probes it
+from inside the container, so the image needs no curl.
 
-In a container the token lives in the config volume instead:
+## Releasing
 
-```bash
-docker compose exec atuin-dashboard cat /config/dashboard/api-token
-```
+`package.json` `"version"` is the only version. The compiled binary reports it
+(`atuin-dashboard --version`), the API returns it from `/api/setup/status`, and
+the release workflow names everything after it.
+
+1. Bump `"version"` in `package.json`.
+2. Merge to `main`.
+
+`.github/workflows/release.yml` then sees that `v<version>` does not exist yet
+and publishes `deckyfx/atuin-webui:<version>`, `:<major>.<minor>` and `:latest`
+(linux/amd64 and linux/arm64), attaches binaries for every platform with a
+`SHA256SUMS` file to a GitHub release, and finally creates the `v<version>`
+tag. A push to `main` that leaves the version alone publishes `:edge` only.
+
+Repository secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` must be set.

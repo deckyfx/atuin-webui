@@ -54,6 +54,18 @@ reviews:
         The atuin client is fetched at runtime rather than baked in, so
         upgrading it does not require rebuilding this image. A bind-mounted
         binary must be the musl build; a glibc one will not start on this base.
+        The runtime is distroless: no shell, no tar, no curl. Anything that
+        needs one (RUN in the runtime stage, a shell-form HEALTHCHECK, spawning
+        tar) breaks the image. The builder runs on BUILDPLATFORM and
+        cross-compiles; it must never run emulated. The container runs as uid
+        1000 to match atuin's server image, and /config is reserved for the
+        server's volume.
+    - path: ".github/workflows/**"
+      instructions: |
+        package.json "version" is the only release version. Image tags, the
+        binary's --version and the v<version> git tag must all derive from it.
+        The v<version> tag is created last, after the image is pushed, because
+        its existence is what marks a version as released.
 
 chat:
   auto_reply: true

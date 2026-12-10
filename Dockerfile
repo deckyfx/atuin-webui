@@ -1,10 +1,19 @@
 # syntax=docker/dockerfile:1
 
+# Declared globally so a builder without BuildKit can be handed them with
+# --build-arg; BuildKit fills both in automatically.
+ARG BUILDPLATFORM
+ARG BUN_VERSION=1.4.5
+
 # ─── Build the dashboard ─────────────────────────────────────────────────────
-# Pinned, not the floating 1.4 tag: the build runs `bun check`, which does not
-# exist before 1.4.3, so a tag that resolves to an older patch would fail the
-# typecheck step with an unrecognised command rather than a type error.
-FROM oven/bun:1.4.3-debian AS builder
+# Runs on the *build* platform, not the target. Bun cross-compiles, so an arm64
+# image is produced on an amd64 runner natively, in seconds, rather than by
+# compiling under QEMU emulation for many minutes.
+#
+# Pinned to the toolchain package.json declares: the build uses `bun check`
+# and Bun.Archive, neither of which exists in older releases.
+FROM --platform=${BUILDPLATFORM} oven/bun:${BUN_VERSION}-debian AS builder
+ARG TARGETARCH
 WORKDIR /build
 
 # Dependencies first, so source edits do not invalidate the install layer.
@@ -12,70 +21,85 @@ COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile
 
 COPY . .
-# Regenerates the embedded migration manifest, typechecks, then compiles.
-# Migrations are imported as text, so they travel inside the binary.
-RUN bun run build.ts --current
+# Regenerates the embedded migration manifest, then compiles one binary for
+# the target. Migrations are imported as text, so they travel inside it.
+# TARGETARCH is empty on a builder without BuildKit; it then builds for the
+# machine it is running on, which is the only platform such a builder targets.
+RUN set -eu; \
+    arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
+    case "$arch" in \
+      amd64) target=linux-x64 ;; \
+      arm64) target=linux-arm64 ;; \
+      *) echo "Unsupported TARGETARCH: $arch" >&2; exit 1 ;; \
+    esac; \
+    bun run build.ts --target="$target" --skip-web; \
+    install -D -m 0755 "binaries/atuin-dashboard-$target" /out/atuin-dashboard; \
+    # The state volume's mount point, pre-created so it is owned by the
+    # runtime user: Docker seeds a new named volume from the image's
+    # directory, ownership included. Distroless has no shell to mkdir/chown.
+    mkdir -p /out/state
 
 # ─── Runtime ─────────────────────────────────────────────────────────────────
-FROM debian:bookworm-slim AS runtime
+# Distroless: glibc and CA certificates, no shell, no package manager. The
+# dashboard binary is self-contained and spawns nothing but atuin, which it
+# unpacks itself (Bun.Archive, not tar) and which is a static musl build.
+FROM gcr.io/distroless/base-debian13 AS runtime
+
+ARG VERSION=dev
+ARG REVISION=unknown
+LABEL org.opencontainers.image.title="atuin-webui" \
+      org.opencontainers.image.description="Web dashboard for Atuin shell history and its self-hosted sync server" \
+      org.opencontainers.image.source="https://github.com/deckyfx/atuin-webui" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}"
+
+COPY --from=builder /out/atuin-dashboard /usr/local/bin/atuin-dashboard
+COPY --from=builder --chown=1000:1000 /out/state /var/lib/atuin-dashboard
 
 # The atuin client is NOT baked in. It is fetched at runtime from GitHub
-# Releases (sha256-verified) into /config, which means upgrading atuin is an
-# ATUIN_VERSION change and a restart rather than a dashboard image rebuild.
-# Egress to GitHub is therefore required on first boot; if it is unavailable,
-# Doctor reports the failure rather than the container degrading silently.
+# Releases (sha256-verified) into the state volume, so upgrading atuin is an
+# ATUIN_VERSION change and a restart rather than an image rebuild. Egress to
+# GitHub is needed on first boot; without it Doctor reports the failure.
+# Alternatively bind-mount a MUSL atuin binary and set ATUIN_BIN to it -- the
+# glibc build from atuin's installer will not start on an unrelated libc.
 #
-# The alternative, for a host that already has atuin: bind-mount it and point
-# ATUIN_BIN at the mount, e.g.
-#   -v /path/to/atuin:/usr/local/bin/atuin:ro -e ATUIN_BIN=/usr/local/bin/atuin
-# Discovery prefers ATUIN_BIN, then PATH, then the downloaded copy.
+# Layout of the one state volume:
+#   client/data/atuin    the client's history.db, records.db, meta.db and key
+#   client/config/atuin  the client's config.toml
+#   dashboard            the dashboard's own db, its API token, the atuin binary
+# Losing it means a full re-sync, and losing the key means unreadable records,
+# so it must persist.
 #
-# That binary must be the MUSL build. atuin's official installer places a glibc
-# build, which links against the host's libc: an Ubuntu 24.04 binary needs
-# GLIBC 2.38+ and will not start on this bookworm base (2.36). The musl release
-# is statically linked and runs anywhere -- it is what the runtime download
-# fetches, so bind-mounting is only worth it to avoid the download entirely.
+# /config is left free on purpose: it is where atuin's server image keeps its
+# own data (ATUIN_CONFIG_DIR=/config). Mount the server's volume at the same
+# path here and its ATUIN_DB_URI (sqlite:///config/atuin.db) resolves
+# unchanged -- see docker-compose.yml.
 #
-# ca-certificates: HTTPS to the sync server and to GitHub.
-# tar: unpacks the release. curl: healthcheck.
-RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates tar curl \
- && rm -rf /var/lib/apt/lists/*
-
-# uid 1000 so bind-mounted host directories line up with a typical user.
-RUN useradd --uid 1000 --create-home --shell /usr/sbin/nologin atuin \
- && mkdir -p /data /config \
- && chown -R atuin:atuin /data /config
-
-COPY --from=builder /build/binaries/atuin-dashboard-linux-* /usr/local/bin/atuin-dashboard
-
-# 0.0.0.0 inside the container, because loopback there is unreachable from the
-# host. The API is unauthenticated, so docker-compose publishes the port on the
-# host's loopback only -- exposing it beyond that needs auth in front.
 # HOST=0.0.0.0 because loopback inside a container is unreachable from the
-# host. ALLOW_PUBLIC_BIND is deliberately NOT set here: baking it in would
-# answer the "should this be reachable?" question on the operator's behalf for
-# every container, which is the question the gate exists to ask. docker-compose
-# sets it alongside a loopback-published port, so the decision is visible in
-# the file an operator edits.
+# host. ALLOW_PUBLIC_BIND is deliberately NOT set: baking it in would answer
+# "should this be reachable?" on every operator's behalf. docker-compose sets
+# it beside a loopback-published port, where the decision is visible.
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=3001 \
+    HOME=/var/lib/atuin-dashboard \
     ATUIN_PROFILE=live \
-    ATUIN_CLIENT_DATA_DIR=/data/atuin \
-    ATUIN_CLIENT_CONFIG_DIR=/config/atuin \
-    DASHBOARD_CONFIG_DIR=/config/dashboard \
-    ATUIN_VERSION=18.20.1
+    ATUIN_CLIENT_DATA_DIR=/var/lib/atuin-dashboard/client/data/atuin \
+    ATUIN_CLIENT_CONFIG_DIR=/var/lib/atuin-dashboard/client/config/atuin \
+    DASHBOARD_CONFIG_DIR=/var/lib/atuin-dashboard/dashboard \
+    ATUIN_SERVER_CONFIG_DIR=/config \
+    ATUIN_VERSION=18.23.0
 
-# /data holds the atuin client's databases and key; /config holds the
-# dashboard's own database and the binary it downloads. Both must persist:
-# losing /data means a full re-sync, losing the key means unreadable records.
-VOLUME ["/data", "/config"]
+VOLUME ["/var/lib/atuin-dashboard"]
 
-USER atuin
+# uid 1000 is the user atuin's own server image runs as. Matching it is what
+# lets the dashboard open the server's SQLite database in a shared volume:
+# WAL mode writes the -shm file even for a read.
+USER 1000:1000
 EXPOSE 3001
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD curl -fsS -o /dev/null "http://localhost:${PORT}/api/setup/status" || exit 1
+# The binary probes itself (GET /health), so the image needs no curl.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD ["/usr/local/bin/atuin-dashboard", "--healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/atuin-dashboard"]

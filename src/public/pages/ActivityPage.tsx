@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { getJson, errorMessage, isArray } from "../lib/http";
+import { TableRegion } from "../components/TableRegion";
 
 interface ActivityDay {
   date: string;
@@ -25,7 +26,9 @@ export function ActivityPage() {
   const total = activity.reduce((sum, a) => sum + a.count, 0);
 
   return (
-    <div className="space-y-6">
+    // Same padding as every other page: without it the admin pages sat flush
+    // against the sidebar.
+    <div className="p-4 sm:p-8 space-y-6">
       <div>
         <h1 className="text-xl font-semibold text-ink">Sync Activity</h1>
         <p className="text-ink-subtle text-sm mt-1">
@@ -64,8 +67,8 @@ export function ActivityPage() {
           </div>
 
           {/* Table */}
-          <div className="rounded-xl border border-line overflow-hidden">
-            <table aria-label="Record-store activity by day" className="w-full text-sm">
+          <TableRegion label="Record-store activity by day">
+            <table data-stack aria-label="Record-store activity by day" className="w-full text-sm">
               <thead>
                 <tr className="border-b border-line bg-hover">
                   <th className="text-left px-4 py-3 text-ink-subtle font-medium">Date</th>
@@ -79,11 +82,13 @@ export function ActivityPage() {
                     key={day.date}
                     className={`border-b border-line ${i % 2 === 0 ? "" : "bg-raised"}`}
                   >
-                    <td className="px-4 py-3 text-ink">{day.date}</td>
-                    <td className="px-4 py-3 text-right text-brand font-medium">
+                    <th scope="row" data-label="Date" className="px-4 py-3 text-left font-normal text-ink">
+                      {day.date}
+                    </th>
+                    <td data-label="Records synced" className="px-4 py-3 text-right text-brand font-medium">
                       {day.count.toLocaleString()}
                     </td>
-                    <td className="px-4 py-3 text-right text-ink-subtle">
+                    <td data-label="% of total" className="px-4 py-3 text-right text-ink-subtle">
                       {total > 0 ? ((day.count / total) * 100).toFixed(1) : "0.0"}%
                     </td>
                   </tr>
@@ -91,15 +96,15 @@ export function ActivityPage() {
               </tbody>
               <tfoot>
                 <tr className="border-t border-line-strong bg-hover">
-                  <td className="px-4 py-3 text-ink-muted font-medium">Total</td>
-                  <td className="px-4 py-3 text-right text-ink font-bold">
+                  <th scope="row" className="px-4 py-3 text-left text-ink-muted font-medium">Total</th>
+                  <td data-label="Records synced" className="px-4 py-3 text-right text-ink font-bold">
                     {total.toLocaleString()}
                   </td>
-                  <td className="px-4 py-3 text-right text-ink-muted">100%</td>
+                  <td data-label="% of total" className="px-4 py-3 text-right text-ink-muted">100%</td>
                 </tr>
               </tfoot>
             </table>
-          </div>
+          </TableRegion>
         </div>
       )}
     </div>

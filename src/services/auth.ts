@@ -1,6 +1,7 @@
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { envConfig } from "../env-config";
+import { isPrivateAddress } from "../lib/net";
 
 /**
  * Access token for the dashboard API.
@@ -80,16 +81,73 @@ function overTls(request: Request): boolean {
   return forwarded?.split(",")[0]?.trim().toLowerCase() === "https";
 }
 
+/** Headers a reverse proxy adds. Their presence means the peer is not the client. */
+const PROXY_HEADERS = ["x-forwarded-for", "forwarded", "x-real-ip"] as const;
+
+/**
+ * The address of the client this request is really from, or null when it
+ * cannot be established -- which callers must treat as "not private".
+ *
+ * Behind a reverse proxy the socket peer is the proxy, which is always on a
+ * private network, so judging the peer would admit every client of a proxy
+ * that happens to face the internet. With TRUST_PROXY_HEADERS the proxies are
+ * declared: each trusted proxy appends the address it saw to X-Forwarded-For,
+ * so with TRUST_PROXY_HOPS trusted proxies the client is the entry that many
+ * places from the end. Everything before it is the client's own claim.
+ *
+ * Fails closed in both directions: a declared proxy that sent no (or too
+ * short a) header yields null rather than the proxy's address, and an
+ * UNdeclared proxy -- forwarding headers present without TRUST_PROXY_HEADERS
+ * -- yields null too, because the peer is then known not to be the client.
+ */
+export function clientAddressOf(request: Request, peer: string | null | undefined): string | null {
+  if (envConfig.TRUST_PROXY_HEADERS) {
+    const hops = (request.headers.get("x-forwarded-for") ?? "")
+      .split(",")
+      .map((h) => h.trim())
+      .filter(Boolean);
+    return hops.at(-envConfig.TRUST_PROXY_HOPS) ?? null;
+  }
+  if (PROXY_HEADERS.some((h) => request.headers.has(h))) return null;
+  return peer ?? null;
+}
+
+/**
+ * Whether plain HTTP is acceptable for this request.
+ *
+ * Always on a loopback bind. Off-host only with ALLOW_LOCAL_HTTP *and* a
+ * client on loopback or a private network: that is the containerised local
+ * deployment, where the request reaches the server from the Docker bridge
+ * rather than from loopback, so the bind alone cannot tell local from remote.
+ *
+ * The address check is defence in depth, not the boundary: a port forwarder
+ * that rewrites source addresses (Docker with iptables disabled, some desktop
+ * VMs) makes every client look private. The boundary is not publishing the
+ * port beyond networks the operator controls.
+ */
+function plainHttpAllowed(request: Request, peer: string | null | undefined): boolean {
+  if (envConfig.IS_LOOPBACK_HOST) return true;
+  if (!envConfig.ALLOW_LOCAL_HTTP) return false;
+  const client = clientAddressOf(request, peer);
+  return client !== null && isPrivateAddress(client);
+}
+
 /**
  * Whether a request carries the token.
  *
- * Off-host without TLS, no credential is accepted at all. `Secure` keeps the
- * cookie off a cleartext hop, but the header and `?token=` forms would still
- * put the token on the wire for a passive observer, and a token that has been
- * captured is as good as the file it came from.
+ * Off-host without TLS, no credential is accepted at all -- unless the
+ * operator opted into local plain HTTP and the client is on a private
+ * network (see {@link plainHttpAllowed}). `Secure` keeps the cookie off a
+ * cleartext hop, but the header and `?token=` forms would still put the token
+ * on the wire for a passive observer, and a token that has been captured is as
+ * good as the file it came from.
+ *
+ * @param clientAddress The socket peer, from `server.requestIP()`. Omitted,
+ *   only the loopback-bind and TLS paths can succeed. Behind a declared
+ *   proxy the forwarded client address replaces it (see clientAddressOf).
  */
-export function isAuthorised(request: Request): boolean {
-  if (!envConfig.IS_LOOPBACK_HOST && !overTls(request)) return false;
+export function isAuthorised(request: Request, clientAddress?: string | null): boolean {
+  if (!overTls(request) && !plainHttpAllowed(request, clientAddress)) return false;
 
   const header = request.headers.get("x-dashboard-token");
   if (header && matches(header.trim())) return true;
@@ -106,21 +164,35 @@ export function isAuthorised(request: Request): boolean {
   return false;
 }
 
-/** The Set-Cookie value that turns a `?token=` visit into a session. */
-export function sessionCookie(): string {
+/**
+ * The Set-Cookie value that turns a `?token=` visit into a session.
+ *
+ * @param request The visit being answered. `Secure` follows how *it* arrived:
+ *   over TLS the cookie is pinned to TLS, so a later downgrade to http cannot
+ *   replay it in the clear. Over plain HTTP -- a loopback bind, or the opt-in
+ *   local mode -- it is omitted, because the browser would otherwise refuse to
+ *   store it and the sign-in would loop back to the token page.
+ */
+export function sessionCookie(request: Request): string {
   // HttpOnly so page scripts cannot read it; SameSite=Strict so another site
   // cannot make authenticated requests on the user's behalf.
-  //
-  // Secure whenever the bind is not loopback: off-host the cookie crosses a
-  // network, and without this flag a downgrade to http replays it in the
-  // clear. It is omitted on loopback because the browser would then refuse to
-  // store it over http://127.0.0.1, which is the normal local case.
-  const secure = envConfig.IS_LOOPBACK_HOST ? "" : " Secure;";
+  const secure = overTls(request) ? " Secure;" : "";
   return `${COOKIE}=${apiToken()}; HttpOnly;${secure} SameSite=Strict; Path=/; Max-Age=604800`;
 }
 
 /** The URL to open, including the token, for printing at startup. */
 export function startupUrl(): string {
+  if (!envConfig.IS_LOOPBACK_HOST && envConfig.ALLOW_LOCAL_HTTP) {
+    // The server cannot know which host port it was published on, so it
+    // prints the conventional loopback mapping. The token is in the log
+    // here on purpose: this mode is for a machine the operator owns, and
+    // reading container logs already takes Docker access.
+    return (
+      `http://127.0.0.1:${envConfig.PORT}/auth?token=${apiToken()}\n` +
+      `  (ALLOW_LOCAL_HTTP: plain HTTP accepted from loopback and private networks only. ` +
+      `Adjust the host and port to wherever this container is published.)`
+    );
+  }
   const host = envConfig.IS_LOOPBACK_HOST ? "127.0.0.1" : envConfig.HOST;
   if (!envConfig.IS_LOOPBACK_HOST) {
     // Off-host, the token in this URL would cross the network in cleartext.
@@ -129,8 +201,8 @@ export function startupUrl(): string {
     // prints an instruction rather than a link that leaks on first use.
     return (
       `http://${host}:${envConfig.PORT} — token NOT shown for a non-loopback bind.\n` +
-      `  Put TLS in front and read the token from ${tokenPath()}; sending it over ` +
-      `plain http off-host would expose it on the wire.`
+      `  Put TLS in front and read the token from ${tokenPath()}, or set ` +
+      `ALLOW_LOCAL_HTTP=1 for a local or private-network deployment.`
     );
   }
   // /auth rather than /: the shell route must stay a bare HTML module, and

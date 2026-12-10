@@ -1,7 +1,8 @@
 import { AtuinCli } from "./atuin-cli";
 import { findAtuinBin, managedBinPath, resolveTarget } from "./atuin-binary";
 import { historyAvailable, readClientMeta } from "../db/history";
-import { serverDbAvailable } from "../db";
+import { getServerDb } from "../db";
+import { describeLocation } from "../lib/server-db-location";
 import { envConfig } from "../env-config";
 
 export type CheckStatus = "ok" | "warn" | "fail";
@@ -108,18 +109,37 @@ export class Doctor {
     });
 
     // ── sync-server database (optional) ─────────────────────────────────────
-    const hasServerDb = serverDbAvailable();
+    // Three distinct states. "Located but cannot be opened" used to read as
+    // "not configured", which sent the operator looking for a missing setting
+    // when the actual fault was a path or a permission.
+    const location = envConfig.SERVER_DB_LOCATION;
+    let serverDbDetail = describeLocation(location);
+    // "unreadable" is a fault in something the operator set up, so it fails;
+    // "none" and "unsupported" are informational.
+    let serverDbStatus: CheckStatus = location.kind === "unreadable" ? "fail" : "warn";
+    if (location.kind === "sqlite") {
+      try {
+        getServerDb();
+        serverDbStatus = "ok";
+      } catch (err) {
+        serverDbStatus = "fail";
+        serverDbDetail = err instanceof Error ? err.message : String(err);
+      }
+    }
     checks.push({
       id: "server-db",
       label: "Sync-server database",
-      status: hasServerDb ? "ok" : "warn",
-      detail: hasServerDb
-        ? envConfig.SERVER_DB_PATH
-        : "Not configured. Optional — only the Users/Sessions/Activity admin pages need it.",
+      // A located database that will not open is a fault, not an absence:
+      // the operator asked for the admin pages and is not getting them.
+      // It still does not block the client-side pages (see `healthy` below).
+      status: serverDbStatus,
+      detail: serverDbDetail,
     });
 
-    // A warn is informational; only a fail blocks.
-    const healthy = !checks.some((c) => c.status === "fail");
+    // A warn is informational; only a fail blocks. The server database is
+    // optional, so its failure is reported but never locks the operator out
+    // of the client-side pages, which do not depend on it.
+    const healthy = !checks.some((c) => c.status === "fail" && c.id !== "server-db");
     return { healthy, profile: envConfig.PROFILE, checks };
   }
 }

@@ -16,15 +16,20 @@ import { isAuthorised, sessionCookie } from "../services/auth";
  * address bar, browser history and any Referer header after one use.
  */
 export const appPlugin = new Elysia()
-  .get("/auth", ({ request, set }) => {
-    if (!isAuthorised(request)) {
+  .get("/auth", ({ request, set, server }) => {
+    if (!isAuthorised(request, server?.requestIP(request)?.address)) {
       set.status = 401;
       return { message: "Invalid or missing token." };
     }
-    set.headers["set-cookie"] = sessionCookie();
+    set.headers["set-cookie"] = sessionCookie(request);
     set.status = 302;
     set.headers["location"] = "/";
     return "";
   })
+  // Liveness for container orchestration. Deliberately outside /api: every
+  // /api route requires the token, so the previous probe of
+  // /api/setup/status was answered 401 and the container was never healthy.
+  // Carries no data -- not even the version -- because it is unauthenticated.
+  .get("/health", () => ({ status: "ok" }))
   .get("/", index)
   .get("/*", index);

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Search, ChevronLeft, ChevronRight, Terminal, Trash2, X, AlertTriangle } from "lucide-react";
 import { useToastStore } from "../stores/toast-store";
 import { getJson, postJson, errorMessage, isAbort, isArray, hasNumber } from "../lib/http";
+import { TableRegion } from "../components/TableRegion";
 
 interface HistoryRow {
   id: string;
@@ -226,7 +227,7 @@ export function HistoryPage() {
   }
 
   return (
-    <div className="p-8">
+    <div className="p-4 sm:p-8">
       <h1 className="text-2xl font-bold text-ink mb-1 flex items-center gap-2">
         <Terminal size={22} className="text-ink-muted" />
         Command History
@@ -330,8 +331,11 @@ export function HistoryPage() {
         </p>
       )}
 
-      <div className="rounded-xl border border-line overflow-hidden">
-        <table aria-label="Command history" className="w-full text-sm">
+      {/* Scrolls sideways on narrow screens rather than stacking: the
+          select-all checkbox lives in the header row, which the stacked
+          layout would have to hide. */}
+      <TableRegion label="Command history">
+        <table aria-label="Command history" className="w-full min-w-[52rem] text-sm">
           <thead className="bg-raised text-ink-subtle text-xs uppercase tracking-wider">
             <tr>
               <th className="w-10 px-3 py-3">
@@ -439,7 +443,7 @@ export function HistoryPage() {
               })}
           </tbody>
         </table>
-      </div>
+      </TableRegion>
 
       {data && data.total > limit && (
         <div className="flex items-center justify-between mt-4">

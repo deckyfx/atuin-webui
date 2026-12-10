@@ -1,15 +1,308 @@
-# atuin-dashboard
+# atuin-webui
 
-To install dependencies:
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/overview-dark.webp">
+  <img alt="The Overview page: command, machine and session totals, daily activity for the last 30 days, most-run commands and a per-machine breakdown" src="https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/overview-light.webp" width="100%">
+</picture>
+
+A web dashboard for [Atuin](https://atuin.sh) shell history and its self-hosted
+sync server.
+
+- **Your history**: totals, daily activity, most-run commands, per-machine breakdown.
+- **Analysis**: command categories and near-duplicate detection.
+- **Search and clean up**: filter history, delete commands in batches, and prune by
+  rule, always previewed before anything is deleted. Every deletion is recorded
+  in an audit log.
+- **Sync-server admin**: users, sessions and per-day sync activity, read from the
+  server's database.
+- **Doctor**: checks the environment and fixes what it can, including downloading
+  the atuin client.
+
+Deletions go through the `atuin` CLI and propagate to every synced machine, the
+same as deleting from the terminal. The dashboard never reimplements atuin's
+sync or encryption.
+
+## Tour
+
+| | |
+|---|---|
+| ![History: searchable, host-filterable list of commands with directory, duration and exit code](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/history.webp) | ![Analysis: history composition by category, and near-duplicate clusters at a chosen similarity](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/analysis.webp) |
+| **History.** Search, filter by machine, select commands and delete them in a batch after a preview. | **Analysis.** What the history is made of (agent output, multi-line scripts, exact duplicates, trivial lookups, `cd`, interrupted commands) and near-duplicates at an adjustable similarity, each with a purge. |
+| ![Batch Prune: a rule previewed before deletion, showing the matching commands and the entry count](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/prune-preview.webp) | ![Doctor: every check passing, with the paths in use](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/doctor.webp) |
+| **Batch Prune.** One-click purges of the noisiest commands, rules by prefix, substring or fuzzy match with an optional age limit, and duplicate removal. The preview runs the same `atuin search` the delete will. | **Doctor.** The atuin binary, the client's history database, the sync login, the dashboard's own database and the sync-server database, each checked separately. |
+| ![Users: sync-server accounts with session and record counts](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/users.webp) | ![Activity: records synced to the server per day](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/activity.webp) |
+| **Users and Sessions.** Accounts on the sync server with their session and record counts. Deleting a user shows what goes with it first; sessions can be revoked. | **Activity.** Records written to the server's store per day, for the last 30 days. |
+
+<p>
+  <img alt="On a phone the navigation moves into a drawer" src="https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/mobile-nav.webp" width="260" align="right">
+</p>
+
+Light and dark themes follow the OS, with a toggle to pin either. Below the
+`lg` breakpoint the sidebar becomes a swipeable drawer.
+
+The screenshots show generated demo data (see
+[Regenerating the screenshots](#regenerating-the-screenshots)), not a real
+history.
+
+<br clear="right">
+
+## Run with Docker, next to the atuin server
+
+```yaml
+x-atuin-db: &atuin-db
+  ATUIN_DB_URI: "sqlite:///config/atuin.db"
+
+services:
+  atuin:
+    image: ghcr.io/atuinsh/atuin:latest
+    command: start
+    environment:
+      <<: *atuin-db
+      ATUIN_HOST: "0.0.0.0"
+    volumes:
+      - ./data/server:/config
+
+  atuin-webui:
+    image: deckyfx/atuin-webui:latest
+    environment:
+      <<: *atuin-db
+      ALLOW_PUBLIC_BIND: "1"
+      ALLOW_LOCAL_HTTP: "1"            # plain-HTTP sign-in from local/private networks
+      ATUIN_SYNC_ADDRESS: "http://atuin:8888"
+    volumes:
+      - ./data/server:/config          # the server's volume, at the server's path
+      - atuin-webui-state:/var/lib/atuin-dashboard
+    ports:
+      - "127.0.0.1:3001:3001"
+
+volumes:
+  atuin-webui-state:
+```
+
+The dashboard finds the server's database from **atuin's own `ATUIN_DB_URI`**,
+so the path is configured once, for both services. If the variable isn't
+shared, it reads `db_uri` from `/config/server.toml`, then falls back to
+`/config/atuin.db`. A Postgres-backed server is detected and reported, but
+the admin pages read SQLite only. Both containers run as uid 1000, so keep the
+server's data directory owned by 1000.
+
+If `ATUIN_DB_URI` and `server.toml` both set a database and they disagree, the
+dashboard refuses to pick one, because which wins depends on the server version
+(`server.toml` before atuin v18.24.2, the environment since). They agree when:
+
+- both are file-backed SQLite URIs whose paths are identical after URI decoding
+  (`%61tuin.db` = `atuin.db`; file-mode options such as `?mode=rwc` are
+  ignored). There is no path normalisation, so `/config/./atuin.db` and
+  `/config/atuin.db` disagree: spell the path the same way in both; or
+- both are in-memory (`sqlite::memory:` or `?mode=memory`), which Doctor then
+  reports, since there is no file to open; or
+- both use the same non-SQLite backend (e.g. both Postgres, whatever the host),
+  which Doctor reports too, since the admin pages read SQLite only.
+
+`ATUIN_SERVER_DB_PATH` (or the legacy `ATUIN_DB_PATH`) overrides all of this,
+conflict check included, so set it only when you are sure which file the server
+uses.
+
+[`docker-compose.yml`](docker-compose.yml) is the full, commented version.
+
+**Signing in.** The API requires a token. There are two ways to reach it:
+
+- **Local (the default above).** `ALLOW_LOCAL_HTTP=1` accepts the token over
+  plain HTTP, but only from loopback and private-network addresses: this
+  machine, the Docker bridge, your LAN, Tailscale. Public addresses are still
+  refused. `docker compose logs atuin-webui` prints a ready-made sign-in URL.
+- **Behind a TLS reverse proxy.** Drop `ALLOW_LOCAL_HTTP`, set
+  `TRUST_PROXY_HEADERS=1`, copy the token out, and open
+  `https://<proxy>/auth?token=<token>`:
+
+  ```bash
+  docker compose cp atuin-webui:/var/lib/atuin-dashboard/dashboard/api-token .
+  ```
+
+Plain HTTP means the token and session cookie cross your LAN unencrypted:
+anyone who can sniff that network can take them. The address check refuses
+public clients, but it is a safety net, not the boundary. The boundary is
+not publishing the port beyond networks you trust.
+
+**A local hostname such as `http://atuin.home.lan`.** Local mode covers it.
+Either publish the port on the LAN (`"3001:3001"` instead of the loopback-only
+`127.0.0.1:3001`) and point the name at the server, or put a plain-HTTP
+reverse proxy in front. With a proxy, also set `TRUST_PROXY_HEADERS=1`: the
+dashboard then judges the browser by the address the proxy appended to
+`X-Forwarded-For`, not by the proxy's own (always private) address, so the
+proxy cannot pass internet clients through by accident. For a chain of
+proxies (an edge proxy in front of a LAN one), set `TRUST_PROXY_HOPS` to the
+exact number of proxies; too many lets a client's forged entry through. A proxy that is *not* declared this way is detected by its
+forwarding headers and refused plain HTTP, so it cannot vouch for anyone.
+
+Images: `linux/amd64` and `linux/arm64`, distroless, non-root. Tags:
+`<version>`, `<major>.<minor>`, `latest`, and `edge` for the tip of `main`.
+
+## Run the binary
+
+Self-contained executables for Linux, macOS and Windows are attached to each
+[GitHub release](https://github.com/deckyfx/atuin-webui/releases), with a
+`SHA256SUMS` file. They are attached as bare files, so a download is not
+executable yet. On a machine that already uses atuin:
+
+```bash
+chmod +x ./atuin-dashboard-linux-x64   # likewise for the macOS binaries
+ATUIN_PROFILE=live ./atuin-dashboard-linux-x64
+```
+
+It listens on `127.0.0.1:3001` and prints a one-time sign-in URL. See
+[`.env.example`](.env.example) for every setting.
+
+## Configuration
+
+Everything is set through environment variables, read by
+[`src/env-config.ts`](src/env-config.ts); [`.env.example`](.env.example) lists
+them with comments. Boolean flags accept `1` or `true`.
+
+**Which client, and where**
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ATUIN_PROFILE` | `sandbox` | `live` drives this machine's real client. `sandbox` drives a throwaway client under `./sandbox/clients/alpha`, so a misconfigured run cannot touch real history. The image sets `live`. |
+| `ATUIN_CLIENT_DATA_DIR` | live: `~/.local/share/atuin` | The client's `history.db`, `meta.db`, `records.db` and `key`. Must end in `atuin`: the CLI is handed its parent as `XDG_DATA_HOME`. |
+| `ATUIN_CLIENT_CONFIG_DIR` | live: `~/.config/atuin` | The client's `config.toml`, handed to the CLI as `ATUIN_CONFIG_DIR`. |
+| `ATUIN_BIN` | unset | An atuin binary to use. Otherwise `atuin` on `PATH`, then one the dashboard downloaded. |
+| `ATUIN_VERSION` | `18.23.0` | The release Doctor downloads when no binary is found. |
+
+**Sync-server admin pages (optional).** `ATUIN_SERVER_DB_PATH` (or
+`ATUIN_DB_PATH`), when set, wins outright. Otherwise, when
+`ATUIN_SERVER_CONFIG_DIR` is set, the `db_uri` in its `server.toml` is read
+too, and if it and `ATUIN_DB_URI` both name a database they must agree: when
+they disagree the dashboard reports a conflict instead of choosing (see
+[Run with Docker](#run-with-docker-next-to-the-atuin-server) for when they
+agree). Without `ATUIN_SERVER_CONFIG_DIR`, `ATUIN_DB_URI` is used unchecked.
+SQLite only: a Postgres server is reported by Doctor, and the Users, Sessions
+and Activity pages stay in the navigation but show that the server database
+cannot be read.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ATUIN_SERVER_DB_PATH` | unset | Path to the server's SQLite file. `ATUIN_DB_PATH` is the legacy name. |
+| `ATUIN_DB_URI` | unset | atuin server's own variable, e.g. `sqlite:///config/atuin.db`. Share it with the server so the path is set once. |
+| `ATUIN_SERVER_CONFIG_DIR` | unset | The server's config directory: `db_uri` from its `server.toml`, else `atuin.db` in it if that file exists. The image sets `/config`. |
+
+**Network and sign-in**
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `HOST` | `127.0.0.1` | Listen address. The image sets `0.0.0.0`. |
+| `PORT` | `3001` | Listen port. |
+| `ALLOW_PUBLIC_BIND` | off | Required to listen beyond loopback; without it the server refuses to start. |
+| `ALLOW_LOCAL_HTTP` | off | Off loopback, accept the token over plain HTTP from loopback and private-network clients. |
+| `TRUST_PROXY_HEADERS` | off | A trusted reverse proxy is in front: honour `X-Forwarded-Proto` for TLS, and take the client address from the `X-Forwarded-For` entry the proxy appended. |
+| `TRUST_PROXY_HOPS` | `1` | How many trusted proxies are chained in front. The client is the `X-Forwarded-For` entry this many places from the end. Must match the real chain exactly: a higher value lets a client's own forged entry be judged. |
+| `ATUIN_SYNC_ADDRESS` | unset | The sync server the dashboard's atuin client uses, forwarded to every CLI call (atuin applies it over `config.toml`'s `sync_address`). |
+
+**Dashboard state**
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DASHBOARD_CONFIG_DIR` | `~/.local/share/atuin-dashboard` | The dashboard's own directory: its database, the `api-token` file, and a downloaded atuin binary under `bin/`. The image sets `/var/lib/atuin-dashboard/dashboard`. |
+| `DASHBOARD_DB_PATH` | `<DASHBOARD_CONFIG_DIR>/dashboard.db` | The dashboard's database (audit log). Never an atuin file. |
+| `NODE_ENV` | `development` | The image sets `production`. |
+
+`ATUIN_USERNAME`, `ATUIN_PASSWORD`, `ATUIN_KEY_FILE` and `ATUIN_KEY` also
+appear in `.env.example` and are read by the config, but the login itself
+takes the username, password and key from the setup form, and setting both
+`ATUIN_KEY_FILE` and `ATUIN_KEY` is a startup error.
+
+## How it works
+
+**Client history is read, never written.** The atuin client keeps a plaintext
+copy of your history in `history.db`, decrypted at sync time. The dashboard
+opens it read-only, so it needs no encryption key to show anything. Every
+change goes through the `atuin` binary (`atuin search --delete`,
+`atuin history dedup`, `atuin sync`), which appends a deletion record that
+syncs to your other machines and survives `atuin store rebuild`. Each
+history deletion shows its scope first and is recorded in the audit log.
+
+**The server database is metadata only.** Command text on the server is
+end-to-end encrypted, so the admin pages show accounts, sessions and record
+counts, never commands. The file is opened read-write but never created:
+SQLite in WAL mode writes its `-shm` file even to read, and the admin pages
+can revoke sessions and delete users.
+
+**Access needs a token.** On first start the dashboard writes a random token to
+`<DASHBOARD_CONFIG_DIR>/api-token` (mode 0600). Every `/api` route requires it,
+on loopback too: another account on the same machine can reach 127.0.0.1.
+Opening `/auth?token=<token>` swaps it for an `HttpOnly`, `SameSite=Strict`
+cookie (also `Secure` over TLS) and redirects to the app, so the token leaves
+the address bar.
+
+**Where the token is accepted:**
+
+- On a loopback bind, always. The startup log prints the sign-in URL.
+- Beyond loopback, only after `ALLOW_PUBLIC_BIND=1`, and then:
+  - **over TLS**: a direct `https` request, or `X-Forwarded-Proto: https` from
+    a proxy you declared with `TRUST_PROXY_HEADERS=1`; or
+  - **over plain HTTP from a private network**, with `ALLOW_LOCAL_HTTP=1`:
+    loopback, 10/8, 172.16/12, 192.168/16, 169.254/16, 100.64/10 (Tailscale),
+    `::1`, fc00::/7 and fe80::/10. Public addresses are refused. Behind a proxy
+    with `TRUST_PROXY_HEADERS=1`, the address judged is the `X-Forwarded-For`
+    entry the proxy appended (`TRUST_PROXY_HOPS` from the end), not the
+    proxy's own. A proxy that sends forwarding headers without being declared
+    is refused plain HTTP, and so is a declared one that sends none.
+
+`GET /health` is unauthenticated and returns only `{"status":"ok"}`; the
+image's `HEALTHCHECK` runs `atuin-dashboard --healthcheck` against it.
+
+## Troubleshooting
+
+Open **Doctor** first. It names what is missing and, where it can, fixes it:
+
+- **atuin binary not found**: *Download* fetches the release named by
+  `ATUIN_VERSION` from GitHub and checks its published sha256 before making it
+  executable. Or install atuin yourself, or set `ATUIN_BIN`.
+- **No session token in meta.db**: the client has never logged in. The setup
+  screen runs `atuin login` once with the credentials you type; the dashboard
+  does not store them.
+- **Client history database not readable**: it appears after the client logs
+  in and syncs. Check `ATUIN_PROFILE` and `ATUIN_CLIENT_DATA_DIR`.
+- **Sync-server database**: a warning means none is configured (the admin
+  pages are optional); a failure means it was found but would not open, with
+  the reason. A Postgres-backed server is reported here too.
+
+A "Token required" page means the browser has no valid session: open the
+sign-in URL from the startup log again, or read the token file.
+
+## Develop
 
 ```bash
 bun install
+bun run dev          # hot reload; uses a throwaway sandbox client by default
+bun run typecheck
+bun test
+bun run build        # all binaries into ./binaries
 ```
 
-To run:
+The version in `package.json` is the release version. Bump it and merge to
+`main`, and CI publishes the image and the binaries. See
+[`docs/WORKFLOW.md`](docs/WORKFLOW.md).
+
+### Regenerating the screenshots
 
 ```bash
-bun run src/server.ts
+bun run screenshots              # every image in docs/images/
+bun run screenshots analysis     # only shots whose name contains "analysis"
 ```
 
-This project was created using `bun init` in bun v1.4.0. [Bun](https://bun.com) is a fast all-in-one JavaScript runtime.
+[`scripts/screenshots.ts`](scripts/screenshots.ts) seeds a fictional dataset
+with [`scripts/demo/seed.ts`](scripts/demo/seed.ts) (three hosts, ~90 days of
+commands, three sync-server users; obviously fake "secrets" so the cleanup
+pages have something to find), starts the dashboard on `127.0.0.1` with every
+path inside a scratch directory and no `.env` loaded, signs in, and captures
+each page with headless Chromium through `playwright-core`. It stops the server
+and deletes the scratch directory when it finishes, and never reads a real
+history. The data is seeded deterministically, so re-running on the same day
+reproduces the images byte for byte.
+
+It needs an `atuin` binary already installed (or `ATUIN_BIN`): the UI waits for
+`atuin --version`, and the prune preview runs a read-only `atuin search`
+against the demo database. Chromium comes from Playwright's cache
+(`bunx playwright-core install chromium-headless-shell`); set
+`SCREENSHOT_CHROMIUM` to use another Chromium-based browser.
