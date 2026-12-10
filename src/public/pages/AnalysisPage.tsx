@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ChartPie, Trash2, Eye, AlertTriangle, X, Info } from "lucide-react";
 import { Card, Skeleton } from "../components/Card";
 import { getJson, postJson, errorMessage, hasNumber } from "../lib/http";
-import { useToastStore } from "../stores/toast-store";
+import { useToastStore, type ToastKind } from "../stores/toast-store";
 
 interface Category {
   id: string;
@@ -26,6 +26,80 @@ interface Analysis {
   total: number;
   remaining: number;
   categories: Category[];
+}
+
+/** What /api/history/delete-batch answers when not every command was refused. */
+/** Why a purge loop stopped early; see {@link purgeStop}. */
+type PurgeStop = "refused" | "uncertain" | "changed" | "repeated";
+
+interface BatchBody {
+  deleted?: number;
+  alreadyGone?: number;
+  outcomeUnknown?: boolean;
+  refused?: Array<{ command: string; message?: string; outcomeUnknown?: boolean; scopeChanged?: boolean }>;
+}
+
+/**
+ * Why a purge loop must stop after a round, or null to carry on.
+ *
+ * - "refused": no progress at all. "Already gone" counts as progress, since
+ *   those commands have left history.
+ * - "uncertain": atuin failed partway through a delete, so some entries may
+ *   be gone and the counts shown when the purge was confirmed no longer
+ *   describe what is on disk. The next batch is not submitted unseen.
+ * - "changed": a command's scope moved between its checks (a sync landed)
+ *   and it was skipped untouched. Nothing failed, but what the purge was
+ *   confirmed against has changed, so it stops for a fresh look too.
+ * - "repeated": the server handed back the batch it just processed. Not a
+ *   refusal: the commands may have been deleted and recorded again since
+ *   (the producers read live rows), and such a round's deletions count. It is
+ *   the backstop against looping forever on a batch that keeps coming back,
+ *   since the near-duplicate purge has no Stop button.
+ */
+export function purgeStop(
+  body: BatchBody,
+  batch: readonly string[],
+  previous: readonly string[] | null
+): PurgeStop | null {
+  if (!body.deleted && !body.alreadyGone) return "refused";
+  const refused = body.refused ?? [];
+  if (body.outcomeUnknown === true || refused.some((r) => r.outcomeUnknown === true)) return "uncertain";
+  if (refused.some((r) => r.scopeChanged === true)) return "changed";
+  const repeated =
+    previous !== null && previous.length === batch.length && previous.every((c, i) => c === batch[i]);
+  return repeated ? "repeated" : null;
+}
+
+/**
+ * The toast for a purge loop that stopped, given everything it removed
+ * (`removed`, including the last round) and the size of the last batch.
+ */
+export function describePurgeStop(
+  stop: PurgeStop,
+  removed: number,
+  batchSize: number,
+  noun: string
+): { kind: ToastKind; text: string } {
+  const after = `Stopped after ${removed.toLocaleString()}`;
+  switch (stop) {
+    case "refused":
+      return { kind: "error", text: `${after}: ${batchSize} ${noun} could not be removed.` };
+    case "uncertain":
+      return {
+        kind: "error",
+        text: `${after}: atuin failed partway through a delete and may have removed more. Review the counts before purging again.`,
+      };
+    case "changed":
+      return {
+        kind: "info",
+        text: `${after}: some ${noun} changed while being checked and were left alone. Review the counts before purging again.`,
+      };
+    case "repeated":
+      return {
+        kind: "info",
+        text: `${after}: the same ${noun} came back after being deleted, so they are still being recorded.`,
+      };
+  }
 }
 
 /** How long an exact-delete category takes, roughly, at ~2 CLI calls each. */
@@ -92,6 +166,8 @@ export function AnalysisPage() {
     setProgress(null);
     try {
       let removed = 0;
+      // Set when the loop ends early; the toast there says how, so no success follows.
+      let halted = false;
 
       if (c.mechanism === "dedup") {
         const pre = await getJson<{ removable: number; fingerprint: string }>(
@@ -120,9 +196,11 @@ export function AnalysisPage() {
         // Smaller batches than the cap: progress is only visible between
         // requests, and a 200-command batch left the UI silent for minutes.
         cancelRef.current = false;
+        let previous: string[] | null = null;
         for (;;) {
           if (cancelRef.current) {
             push("info", `Stopped after ${removed.toLocaleString()}.`);
+            halted = true;
             break;
           }
           const batch = await getJson<{ commands: string[]; distinct: number }>(
@@ -132,21 +210,24 @@ export function AnalysisPage() {
           setProgress(
             `${removed.toLocaleString()} removed · ${batch.distinct.toLocaleString()} distinct left`
           );
-          const body = await postJson<{ deleted: number; refused?: unknown[] }>(
-            "/api/history/delete-batch",
-            { commands: batch.commands }
-          );
+          const body = await postJson<BatchBody>("/api/history/delete-batch", {
+            commands: batch.commands,
+          });
           removed += body.deleted ?? 0;
           // Every command in the batch refused means the remainder cannot be
           // removed either — stop rather than re-fetch the same head forever.
-          if (!body.deleted) {
-            push("error", `Stopped: ${batch.commands.length} commands could not be removed.`);
+          const stop = purgeStop(body, batch.commands, previous);
+          if (stop) {
+            const toast = describePurgeStop(stop, removed, batch.commands.length, "commands");
+            push(toast.kind, toast.text);
+            halted = true;
             break;
           }
+          previous = batch.commands;
         }
       }
 
-      push("success", `Removed ${removed.toLocaleString()} from ${c.label}.`);
+      if (!halted) push("success", `Removed ${removed.toLocaleString()} from ${c.label}.`);
       setConfirming(null);
       load();
     } catch (err) {
@@ -180,18 +261,31 @@ export function AnalysisPage() {
     setFuzzyBusy(true);
     try {
       let removed = 0;
+      let stopped: { kind: ToastKind; text: string } | null = null;
+      let previous: string[] | null = null;
       for (;;) {
         const batch = await getJson<{ commands: string[] }>(
           `/api/history/near-duplicates/commands?threshold=${threshold}`
         );
         if (batch.commands.length === 0) break;
-        const body = await postJson<{ deleted: number }>("/api/history/delete-batch", {
+        const body = await postJson<BatchBody>("/api/history/delete-batch", {
           commands: batch.commands,
         });
-        if (!body.deleted) break;
-        removed += body.deleted;
+        removed += body.deleted ?? 0;
+        const stop = purgeStop(body, batch.commands, previous);
+        if (stop) {
+          stopped = describePurgeStop(stop, removed, batch.commands.length, "near-duplicates");
+          break;
+        }
+        previous = batch.commands;
       }
-      push("success", `Removed ${removed.toLocaleString()} near-duplicates.`);
+      // A stalled purge is reported as one, as the category purge does:
+      // "Removed 0 near-duplicates." read as a success.
+      if (stopped) {
+        push(stopped.kind, stopped.text);
+      } else {
+        push("success", `Removed ${removed.toLocaleString()} near-duplicates.`);
+      }
       setFuzzy(null);
       setFuzzyConfirm(false);
       load();

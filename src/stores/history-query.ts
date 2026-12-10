@@ -1,0 +1,275 @@
+import { and, asc, count, desc, eq, isNull, sql } from "drizzle-orm";
+import type { SQL } from "drizzle-orm";
+import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
+import { clientHistory } from "../db/history-schema";
+import type * as historySchema from "../db/history-schema";
+import { agentPredicate } from "./insights-store";
+
+/** A handle on a client history.db; the live one, or a fixture in tests. */
+export type HistoryDb = BunSQLiteDatabase<typeof historySchema>;
+
+/** Orderings offered by the history list. Both are newest/longest first. */
+export type HistorySort = "time" | "duration";
+
+/** atuin's `author_kind`: 1 is a human at a shell, 2 an agent's tool call. */
+export type AuthorFilter = "human" | "agent";
+
+const AUTHOR_KIND: Record<AuthorFilter, number> = { human: 1, agent: 2 };
+
+/** Every filter the history list accepts. All optional; all ANDed. */
+export interface HistoryFilters {
+  /** Literal substring of the command, ASCII case-insensitive. */
+  search?: string;
+  hostname?: string;
+  exit?: number;
+  /** Exact atuin session id. */
+  session?: string;
+  /** Literal prefix of the working directory. */
+  cwdPrefix?: string;
+  /** Inclusive lower bound, epoch milliseconds. */
+  from?: number;
+  /** Exclusive upper bound, epoch milliseconds. */
+  to?: number;
+  /** Ignored when the database has neither `author_kind` nor `author`. */
+  author?: AuthorFilter;
+}
+
+export interface HistoryQuery extends HistoryFilters {
+  sort?: HistorySort;
+  limit?: number;
+  offset?: number;
+}
+
+/** A history row as the list and context views show it. */
+export interface HistoryListRow {
+  id: string;
+  timestamp: number;
+  duration: number;
+  exit: number;
+  command: string;
+  cwd: string;
+  session: string;
+  hostname: string;
+  /** 1 human, 2 agent; null where the column is absent or unset. */
+  authorKind: number | null;
+}
+
+export interface HistoryListPage {
+  rows: HistoryListRow[];
+  total: number;
+  limit: number;
+  offset: number;
+  /** What this history.db can be filtered by. The UI hides what it lacks. */
+  capabilities: HistoryCapabilities;
+}
+
+export interface HistoryCapabilities {
+  authorKind: boolean;
+  /** The `author` name column, which the human/agent fallback reads. */
+  author: boolean;
+}
+
+/** The commands around one entry, in the same shell session on the same host. */
+export interface SessionContext {
+  anchor: HistoryListRow;
+  /** Oldest first, ending just before the anchor. */
+  before: HistoryListRow[];
+  /** Oldest first, starting just after the anchor. */
+  after: HistoryListRow[];
+}
+
+/**
+ * Which optional columns this history.db has.
+ *
+ * atuin added `author_kind` in a client release that not every synced machine
+ * runs, and the schema is atuin's, not ours. Read per call rather than cached:
+ * atuin migrates the file in place when the client is upgraded, and a cached
+ * "absent" would hide the filter until the dashboard restarts. The PRAGMA
+ * reads the schema page only.
+ */
+export function historyCapabilities(db: HistoryDb): HistoryCapabilities {
+  const columns = db
+    .all<{ name: string }>(sql`PRAGMA table_info(history)`)
+    .map((c) => c.name);
+  return { authorKind: columns.includes("author_kind"), author: columns.includes("author") };
+}
+
+/** The largest value SQLite's INTEGER holds. */
+const INT64_MAX = 2n ** 63n - 1n;
+
+/**
+ * Milliseconds to atuin's nanoseconds, as an exact integer, or null past
+ * SQLite's int64. A double loses precision past 2^53, and 1.7e18 is well
+ * beyond it.
+ *
+ * Null rather than clamped: SQLite wraps a larger bound to a negative number,
+ * so a lower bound in 2300 matched today's history, and clamping instead
+ * makes a row stamped exactly int64-max match a bound beyond it. The caller
+ * knows which way the comparison goes, so it decides.
+ */
+function msToNs(ms: number): bigint | null {
+  const ns = BigInt(Math.trunc(ms)) * 1_000_000n;
+  return ns > INT64_MAX ? null : ns;
+}
+
+/**
+ * The WHERE clause for a set of filters, live rows only.
+ *
+ * `search` and `cwdPrefix` are literal. LIKE treats `_` and `%` as wildcards,
+ * which made a search for `my_var` also match `myXvar` while the UI
+ * highlighted neither, and a path prefix is full of underscores. `instr` and
+ * `substr` compare the text as written.
+ */
+export function historyWhere(filters: HistoryFilters, caps: HistoryCapabilities): SQL | undefined {
+  const conds: SQL[] = [isNull(clientHistory.deletedAt)];
+  if (filters.search) {
+    // lower() is ASCII-only in SQLite, which is what the UI's highlighter
+    // assumes too, so the two agree on what a match is.
+    conds.push(sql`instr(lower(${clientHistory.command}), lower(${filters.search})) > 0`);
+  }
+  if (filters.hostname) conds.push(eq(clientHistory.hostname, filters.hostname));
+  if (filters.exit !== undefined) conds.push(eq(clientHistory.exit, filters.exit));
+  if (filters.session) conds.push(eq(clientHistory.session, filters.session));
+  if (filters.cwdPrefix) {
+    // length() in SQL, not `.length` in JS: substr counts characters, JS
+    // counts UTF-16 units, and the two disagree on anything outside the BMP —
+    // an emoji in a path would compare the prefix with one character too many.
+    conds.push(
+      sql`substr(${clientHistory.cwd}, 1, length(${filters.cwdPrefix})) = ${filters.cwdPrefix}`
+    );
+  }
+  if (filters.from !== undefined) {
+    // Past every storable timestamp: nothing can be at or after it.
+    const from = msToNs(filters.from);
+    conds.push(from === null ? sql`0` : sql`${clientHistory.timestamp} >= ${from}`);
+  }
+  if (filters.to !== undefined) {
+    // Past every storable timestamp: every row is before it, so no bound.
+    const to = msToNs(filters.to);
+    if (to !== null) conds.push(sql`${clientHistory.timestamp} < ${to}`);
+  }
+  // Dropped rather than failing when neither column exists: the UI does not
+  // offer the filter then, and an old link carrying it should still load.
+  if (filters.author && caps.author) {
+    // Insights' classification, not `author_kind = n`: rows with no kind
+    // (older clients) or a kind newer than this code fall back to the author
+    // name there, and an equality test here dropped them from both filters
+    // while Insights counted them. With `author` alone, as the 2026-02-24
+    // schema has, the name is all there is to go on, as in Insights.
+    const agent = agentPredicate(caps.authorKind ? "kind" : "name");
+    conds.push(sql.raw(filters.author === "agent" ? agent : `not ${agent}`));
+  } else if (filters.author && caps.authorKind) {
+    conds.push(sql`author_kind = ${AUTHOR_KIND[filters.author]}`);
+  }
+  return and(...conds);
+}
+
+/**
+ * Explicit columns, never `select()`.
+ *
+ * The drizzle schema lists `author`, `intent` and `shell`, which an older
+ * history.db does not have; selecting every schema column fails there with
+ * "no such column". `author_kind` is read only when present.
+ */
+function listColumns(caps: HistoryCapabilities) {
+  return {
+    id: clientHistory.id,
+    timestamp: clientHistory.timestamp,
+    duration: clientHistory.duration,
+    exit: clientHistory.exit,
+    command: clientHistory.command,
+    cwd: clientHistory.cwd,
+    session: clientHistory.session,
+    hostname: clientHistory.hostname,
+    authorKind: caps.authorKind
+      ? sql<number | null>`author_kind`
+      : sql<number | null>`null`,
+  };
+}
+
+/** Paginated, filtered history listing. */
+export async function searchHistory(db: HistoryDb, query: HistoryQuery): Promise<HistoryListPage> {
+  // Clamped at both ends: a negative limit or offset reaches SQLite as a
+  // negative LIMIT/OFFSET, which silently changes the query's meaning.
+  const limit = Math.min(Math.max(Math.trunc(query.limit ?? 50), 1), 500);
+  const offset = Math.max(Math.trunc(query.offset ?? 0), 0);
+  const capabilities = historyCapabilities(db);
+  const where = historyWhere(query, capabilities);
+
+  // The id tiebreak keeps pages stable: rows sharing a timestamp (or a
+  // duration of 0) otherwise come back in arbitrary order, and paging can
+  // repeat one row and skip another.
+  const order =
+    query.sort === "duration"
+      ? [desc(clientHistory.duration), desc(clientHistory.timestamp), desc(clientHistory.id)]
+      : [desc(clientHistory.timestamp), desc(clientHistory.id)];
+
+  const [rows, totalRes] = await Promise.all([
+    db
+      .select(listColumns(capabilities))
+      .from(clientHistory)
+      .where(where)
+      .orderBy(...order)
+      .limit(limit)
+      .offset(offset),
+    db.select({ count: count() }).from(clientHistory).where(where),
+  ]);
+
+  return { rows, total: totalRes[0]?.count ?? 0, limit, offset, capabilities };
+}
+
+/**
+ * `n` commands either side of entry `id` in its own shell session.
+ *
+ * Host as well as session: a session id is a per-shell UUID and should be
+ * unique, but history synced from a machine with a broken clock or a reused
+ * id would otherwise interleave two terminals into one "session". Null when
+ * the entry does not exist or has been deleted.
+ */
+export async function sessionContext(
+  db: HistoryDb,
+  id: string,
+  n: number
+): Promise<SessionContext | null> {
+  const caps = historyCapabilities(db);
+  const columns = listColumns(caps);
+  const live = isNull(clientHistory.deletedAt);
+
+  const [anchor] = await db
+    .select(columns)
+    .from(clientHistory)
+    .where(and(live, eq(clientHistory.id, id)))
+    .limit(1);
+  if (!anchor) return null;
+
+  const sameShell = and(
+    live,
+    eq(clientHistory.session, anchor.session),
+    eq(clientHistory.hostname, anchor.hostname)
+  );
+  // Compared in SQL against the stored row, not against `anchor.timestamp`:
+  // that came back as a JS double, and a nanosecond epoch is past 2^53, so
+  // neighbours within a few hundred ns compared wrongly and the anchor could
+  // appear on its own side list. (timestamp, id) row values also give two
+  // commands in the same nanosecond a definite side.
+  const anchorKey = sql`(select a.timestamp, a.id from history a where a.id = ${id})`;
+  const earlier = sql`(${clientHistory.timestamp}, ${clientHistory.id}) < ${anchorKey}`;
+  const later = sql`(${clientHistory.timestamp}, ${clientHistory.id}) > ${anchorKey}`;
+
+  const [before, after] = await Promise.all([
+    db
+      .select(columns)
+      .from(clientHistory)
+      .where(and(sameShell, earlier))
+      .orderBy(desc(clientHistory.timestamp), desc(clientHistory.id))
+      .limit(n),
+    db
+      .select(columns)
+      .from(clientHistory)
+      .where(and(sameShell, later))
+      .orderBy(asc(clientHistory.timestamp), asc(clientHistory.id))
+      .limit(n),
+  ]);
+
+  return { anchor, before: before.reverse(), after };
+}

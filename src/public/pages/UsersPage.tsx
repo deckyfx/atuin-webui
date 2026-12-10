@@ -2,6 +2,17 @@ import React, { useEffect, useRef, useState } from "react";
 import { getJson, deleteJson, errorMessage, isArray, hasNumber, HttpError } from "../lib/http";
 import { formatServerLocal } from "../lib/datetime";
 import { TableRegion } from "../components/TableRegion";
+
+/** What deleting an account removes besides the account row. */
+interface DeleteScope {
+  sessions: number;
+  records: number;
+  /** Rows in the legacy v1 history table, deleted with the account. */
+  legacyHistory: number;
+}
+
+const isDeleteScope = hasNumber("sessions", "records", "legacyHistory");
+
 interface User {
   id: number;
   username: string;
@@ -28,11 +39,9 @@ export function UsersPage() {
    * than merely unlikely: confirming reads the id back and refuses if it is
    * not the row being confirmed.
    */
-  const [deletePreview, setDeletePreview] = useState<{
-    userId: number;
-    sessions: number;
-    records: number;
-  } | null>(null);
+  const [deletePreview, setDeletePreview] = useState<({ userId: number } & DeleteScope) | null>(
+    null
+  );
 
   async function load() {
     // try/finally: a rejected fetch previously skipped setLoading(false) and
@@ -60,11 +69,11 @@ export function UsersPage() {
       setDeleteError(null);
       const seq = ++previewSeq.current;
       try {
-        const preview = await getJson<{ sessions: number; records: number }>(
+        const preview = await getJson<DeleteScope>(
           `/api/users/${userId}/delete-preview`,
-          // Both counts: `records` alone let a response without `sessions`
+          // Every count: `records` alone let a response without `sessions`
           // enable "Yes, delete" and render an undefined session count.
-          { expect: hasNumber("records", "sessions") }
+          { expect: isDeleteScope }
         );
         // Bound to this request: a response for user A arriving after the
         // operator moved to user B would otherwise fill B's confirmation with
@@ -95,7 +104,11 @@ export function UsersPage() {
     setDeleteError(null);
     try {
       await deleteJson(`/api/users/${userId}`, {
-        expectedScope: { sessions: confirmedScope.sessions, records: confirmedScope.records },
+        expectedScope: {
+          sessions: confirmedScope.sessions,
+          records: confirmedScope.records,
+          legacyHistory: confirmedScope.legacyHistory,
+        },
       });
       setUsers((prev) => prev.filter((u) => u.id !== userId));
     } catch (err) {
@@ -105,12 +118,7 @@ export function UsersPage() {
         // Validated like any other response body: a malformed 409 payload
         // would otherwise render "undefined session(s)" beside a live confirm.
         const candidate = (err.body as { preview?: unknown })?.preview;
-        const fresh =
-          candidate &&
-          typeof (candidate as { sessions?: unknown }).sessions === "number" &&
-          typeof (candidate as { records?: unknown }).records === "number"
-            ? (candidate as { sessions: number; records: number })
-            : null;
+        const fresh = isDeleteScope(candidate) ? (candidate as DeleteScope) : null;
         // Bound to this attempt: a 409 for one account arriving after the
         // operator moved to another would otherwise replace that row's live
         // preview with counts from a different user.
@@ -185,7 +193,13 @@ export function UsersPage() {
                       <div className="flex items-center gap-2 justify-end">
                         <span className="text-xs text-warn">
                           {deletePreview
-                            ? `Delete user, ${deletePreview.sessions} session(s) and ${deletePreview.records.toLocaleString()} record(s)?`
+                            ? `Delete user, ${deletePreview.sessions} session(s), ${deletePreview.records.toLocaleString()} record(s)${
+                                // Only when present: most servers never had
+                                // v1 sync, and "0 legacy rows" is noise.
+                                deletePreview.legacyHistory > 0
+                                  ? ` and ${deletePreview.legacyHistory.toLocaleString()} legacy v1 history row(s)`
+                                  : ""
+                              }?`
                             : "Reading what this would delete…"}
                         </span>
                         <button

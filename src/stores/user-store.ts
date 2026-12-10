@@ -1,7 +1,17 @@
 import { eq, count, sql } from "drizzle-orm";
 import { getServerDb } from "../db";
-import { users, sessions, store } from "../db/schema";
+import type { ServerDb } from "../db";
+import { users, sessions, store, history } from "../db/schema";
 import type { User } from "../db/schema";
+
+/** Everything deleting an account removes besides the account row. */
+export interface UserDeleteScope {
+  sessions: number;
+  /** Rows in the record store (`store`). */
+  records: number;
+  /** Rows in the legacy v1 `history` table, which current servers no longer write. */
+  legacyHistory: number;
+}
 
 /**
  * A user as the dashboard exposes it.
@@ -59,52 +69,66 @@ export class UserStore {
    * What {@link delete} would remove for a user.
    *
    * The cascade is not visible from the row: deleting an account also drops
-   * its sessions and every synced record, which can be tens of thousands.
+   * its sessions, every synced record and its legacy (v1) history rows, which
+   * together can be tens of thousands.
    */
   static async deletePreview(
-    userId: number
-  ): Promise<{ sessions: number; records: number } | null> {
-    const [user] = await getServerDb()
-      .select({ id: users.id })
-      .from(users)
-      .where(eq(users.id, userId));
+    userId: number,
+    db: ServerDb = getServerDb()
+  ): Promise<UserDeleteScope | null> {
+    const [user] = await db.select({ id: users.id }).from(users).where(eq(users.id, userId));
     if (!user) return null;
 
-    const [sessionRes, storeRes] = await Promise.all([
-      getServerDb().select({ count: count() }).from(sessions).where(eq(sessions.userId, userId)),
-      getServerDb().select({ count: count() }).from(store).where(eq(store.userId, userId)),
+    const [sessionRes, storeRes, historyRes] = await Promise.all([
+      db.select({ count: count() }).from(sessions).where(eq(sessions.userId, userId)),
+      db.select({ count: count() }).from(store).where(eq(store.userId, userId)),
+      db.select({ count: count() }).from(history).where(eq(history.userId, userId)),
     ]);
-    return { sessions: sessionRes[0]?.count ?? 0, records: storeRes[0]?.count ?? 0 };
+    return {
+      sessions: sessionRes[0]?.count ?? 0,
+      records: storeRes[0]?.count ?? 0,
+      legacyHistory: historyRes[0]?.count ?? 0,
+    };
   }
 
   /**
-   * Deletes a user and everything belonging to them.
+   * Deletes a user and everything belonging to them, in one transaction.
    *
-   * Wrapped in a transaction: as three independent statements, a failure
-   * partway through left the account with its sessions or records already
-   * gone — or worse, left orphaned sessions pointing at a deleted user.
-   */
-  /**
-   * Deletes a user and everything belonging to them.
+   * The same four deletes as upstream's `delete_user`
+   * (crates/atuin-server/src/db/mod.rs): sessions, legacy history, store, then
+   * the user. Omitting the legacy `history` rows left them orphaned under a
+   * user id that no longer existed, which upstream has since had to clean up
+   * after for `store` (migration 20260828000000_purge-orphaned-store).
    *
    * `expectedScope` is required: the counts are recomputed inside the same
-   * transaction and the delete is refused if they moved. The preview shows an
-   * operator how much data this destroys; sessions or records created between
-   * that preview and the confirmation would otherwise be deleted without ever
-   * having been displayed. Making it optional made the check skippable by
-   * omission, which is the same as not having it.
+   * transaction and the delete is refused if any moved. The preview shows an
+   * operator how much data this destroys; rows created between that preview
+   * and the confirmation would otherwise be deleted without ever having been
+   * displayed. Making it optional made the check skippable by omission, which
+   * is the same as not having it.
    */
   static async delete(
     userId: number,
-    expectedScope: { sessions: number; records: number }
+    expectedScope: UserDeleteScope,
+    db: ServerDb = getServerDb()
   ): Promise<"deleted" | "not-found" | "scope-changed"> {
-    return getServerDb().transaction((tx) => {
+    return db.transaction((tx) => {
       const [s] = tx.select({ c: count() }).from(sessions).where(eq(sessions.userId, userId)).all();
       const [r] = tx.select({ c: count() }).from(store).where(eq(store.userId, userId)).all();
-      if ((s?.c ?? 0) !== expectedScope.sessions || (r?.c ?? 0) !== expectedScope.records) {
-        tx.rollback();
+      const [h] = tx.select({ c: count() }).from(history).where(eq(history.userId, userId)).all();
+      if (
+        (s?.c ?? 0) !== expectedScope.sessions ||
+        (r?.c ?? 0) !== expectedScope.records ||
+        (h?.c ?? 0) !== expectedScope.legacyHistory
+      ) {
+        // Returned, not tx.rollback(): rollback throws, so the declared
+        // "scope-changed" was never produced and every caller had to know to
+        // catch drizzle's error instead. Nothing has been written yet, so
+        // committing the empty transaction changes nothing.
+        return "scope-changed";
       }
       tx.delete(sessions).where(eq(sessions.userId, userId)).run();
+      tx.delete(history).where(eq(history.userId, userId)).run();
       tx.delete(store).where(eq(store.userId, userId)).run();
       const result = tx.delete(users).where(eq(users.id, userId)).returning().all();
       return result.length > 0 ? "deleted" : "not-found";

@@ -1,19 +1,23 @@
 import { Elysia, t } from "elysia";
-import { TransactionRollbackError } from "drizzle-orm";
 import { UserStore } from "../stores/user-store";
 import { SessionStore } from "../stores/session-store";
 import { StatsStore } from "../stores/stats-store";
 import { HistoryStore } from "../stores/history-store";
 import { CATEGORIES } from "../lib/categories";
 import { AtuinCli } from "../services/atuin-cli";
+import { ExactDelete, MAX_COMMAND_BATCH } from "../services/exact-delete";
 import type { SearchRule } from "../services/atuin-cli";
 import { readClientMeta, historyAvailable, HistoryUnavailableError } from "../db/history";
-import { AuditStore } from "../stores/audit-store";
+import { AuditStore, redactCommand } from "../stores/audit-store";
+import { SecretStore } from "../stores/secret-store";
+import { SyncHealthStore } from "../stores/sync-health-store";
 import { Doctor } from "../services/doctor";
 import { installAtuin } from "../services/atuin-binary";
 import { envConfig } from "../env-config";
 import { isAuthorised } from "../services/auth";
 import { APP_VERSION } from "../version";
+import { InsightsStore } from "../stores/insights-store";
+import { insightsGuard, insightsQuerySchema, topCommandsQuerySchema } from "./insights-params";
 
 /** Body schema for a batch-selection rule. Mirrors {@link SearchRule}. */
 /**
@@ -55,6 +59,15 @@ const ruleSchema = t.Object({
   after: t.Optional(t.String()),
   limit: t.Optional(t.Number()),
 });
+
+/** An atuin history entry id: a UUID, hyphenated or not. */
+const historyIdSchema = t.String({ minLength: 1, maxLength: 64, pattern: "^[A-Za-z0-9-]+$" });
+
+/**
+ * Opaque finding ids from /secrets/scan, which are history entry ids. At most
+ * MAX_COMMAND_BATCH: each id costs full-table scans; see there.
+ */
+const secretIdsSchema = t.Array(historyIdSchema, { minItems: 1, maxItems: MAX_COMMAND_BATCH });
 
 export const apiPlugin = new Elysia({ prefix: "/api" })
   // Every route behind the token. Loopback is not an authorisation boundary:
@@ -155,6 +168,12 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         search: query.search,
         hostname: query.hostname,
         exit: query.exit,
+        session: query.session,
+        cwdPrefix: query.cwd,
+        from: query.from,
+        to: query.to,
+        author: query.author,
+        sort: query.sort,
         limit: query.limit,
         offset: query.offset,
       }),
@@ -165,6 +184,17 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         search: t.Optional(t.String()),
         hostname: t.Optional(t.String()),
         exit: t.Optional(t.Numeric()),
+        session: t.Optional(t.String({ maxLength: 128 })),
+        cwd: t.Optional(t.String({ maxLength: 4096 })),
+        // Whole epoch milliseconds; `to` is exclusive. Integer, not Numeric:
+        // the store converts to nanoseconds by truncating, so `from=1.5`
+        // would silently mean 1 and admit a row at 1.2ms. The maximum is the
+        // last millisecond an int64 of nanoseconds holds (April 2262); past
+        // it there is no timestamp to compare with.
+        from: t.Optional(t.Integer({ minimum: 0, maximum: 9_223_372_036_854 })),
+        to: t.Optional(t.Integer({ minimum: 0, maximum: 9_223_372_036_854 })),
+        author: t.Optional(t.Union([t.Literal("human"), t.Literal("agent")])),
+        sort: t.Optional(t.Union([t.Literal("time"), t.Literal("duration")])),
         limit: t.Optional(t.Numeric({ minimum: 1, maximum: 500 })),
         offset: t.Optional(t.Numeric({ minimum: 0 })),
       }),
@@ -216,7 +246,8 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         succeeded: res.ok,
         // Zero on any failure, not only a refusal: a delete that errored
         // removed nothing, and recording the previewed count would overstate it.
-        matchedCount: res.ok ? matched : 0,
+        // Likewise when atuin found nothing left to delete.
+        matchedCount: res.ok && !res.nothingMatched ? matched : 0,
         output: (res.stdout || res.stderr).trim(),
       });
 
@@ -254,13 +285,26 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
     },
     {
       body: t.Object({
-        commands: t.Array(t.String({ minLength: 1 }), { minItems: 1, maxItems: 500 }),
+        commands: t.Array(t.String({ minLength: 1 }), { minItems: 1, maxItems: MAX_COMMAND_BATCH }),
       }),
     }
   )
   .post(
     "/history/delete-batch",
     async ({ body, set }) => {
+      // Counts, when sent, must cover every command: one left out would be
+      // deleted at whatever size it has grown to, which is the very thing
+      // sending them is meant to prevent.
+      if (body.expected) {
+        const counted = new Set(body.expected.map((e) => e.command));
+        const uncounted = body.commands.filter((c) => !counted.has(c)).length;
+        if (uncounted > 0) {
+          set.status = 422;
+          return {
+            message: `${uncounted} of the commands have no previewed count. Preview again before deleting.`,
+          };
+        }
+      }
       // Sequential rather than parallel: each delete appends to the record
       // store, and concurrent writers would contend on the same sqlite file.
       const auditId = await AuditStore.begin({
@@ -270,95 +314,83 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         sample: body.commands,
       });
 
-      const results: Array<{
-        command: string;
-        ok: boolean;
-        message?: string;
-        overmatches?: string[];
-      }> = [];
+      // Scope check, overmatch refusal and the CLI delete live in ExactDelete,
+      // shared with the secret scanner so both run the same guard.
+      // The counts the user confirmed, when the page sends them (History
+      // does; the Analysis purges, which never show per-command counts, do
+      // not). run() then skips a command whose scope moved since the preview,
+      // so a copy synced in after it was shown is not deleted unseen.
+      const { results, removedRows } = await ExactDelete.run(
+        body.commands,
+        body.expected ? { expected: new Map(body.expected.map((e) => [e.command, e.total])) } : {}
+      );
 
-      // Rows removed, not commands accepted: one command can match many
-      // entries, so counting successful requests understated the damage in the
-      // same way the single-delete path did before it was corrected.
-      let removedRows = 0;
-
-      for (const command of body.commands) {
-        // The guard and the count both come from the database rather than two
-        // more CLI searches. For a long multi-line command the CLI form passes
-        // the whole text as a prefix query and scans every row — roughly 300ms
-        // each, twice — which is what made a 5,000-command purge take half an
-        // hour. SQLite answers the same questions against the same rows.
-        let matched = 0;
-        let overmatches = 0;
-        try {
-          [matched, overmatches] = await Promise.all([
-            HistoryStore.occurrencesOf(command),
-            HistoryStore.overmatchesFor(command),
-          ]);
-        } catch (err) {
-          results.push({
-            command,
-            ok: false,
-            message: `Skipped: could not establish scope. ${
-              err instanceof Error ? err.message : ""
-            }`.trim(),
-          });
-          continue;
-        }
-
-        if (overmatches > 0) {
-          // Same refusal as the single-delete path: a prefix delete would take
-          // longer commands that were never previewed.
-          results.push({
-            command,
-            ok: false,
-            message: `Refusing: ${overmatches} longer command(s) share this prefix.`,
-          });
-          continue;
-        }
-
-        const res = await AtuinCli.deleteMatching({
-          query: command,
-          searchMode: "prefix",
-          filterMode: "global",
-        });
-        if (res.ok) removedRows += matched;
-        results.push({
-          command,
-          ok: res.ok,
-          message: res.ok ? undefined : (res.stderr || "").trim(),
-        });
-      }
-
-      const deleted = results.filter((r) => r.ok).length;
+      // `ok` with nothing removed is a command that was already gone: not a
+      // refusal (deleting it again is a no-op), and not a deletion this
+      // request made either, so it is counted apart from both.
+      const refused = results.filter((r) => !r.ok);
+      const alreadyGone = results.filter((r) => r.ok && r.removed === 0).length;
+      const deleted = results.length - refused.length - alreadyGone;
+      // A partial batch is "failed" on the status line, so the first line
+      // says what did go: the deletions that completed before a failure are
+      // in matchedCount, and the sample alone lists every command requested.
       await AuditStore.complete(auditId, {
-        succeeded: deleted === body.commands.length,
+        succeeded: refused.length === 0,
         matchedCount: removedRows,
-        output: results
-          .filter((r) => !r.ok)
-          .map((r) => `${r.command}: ${r.message}`)
-          .join("\n"),
+        output: [
+          `Deleted ${deleted} of ${body.commands.length} commands (${removedRows} entries)` +
+            (alreadyGone > 0 ? `; ${alreadyGone} already gone.` : "."),
+          ...refused.map((r) => `${r.command}: ${r.message}`),
+        ].join("\n"),
       });
 
+      // As /secrets/delete: atuin failed partway through at least one delete,
+      // so some entries may be gone and the counts the caller confirmed no
+      // longer describe history.db. Set on every answer, partial or not, so a
+      // caller drops its confirmation and previews again rather than
+      // resubmitting. The counts of what did complete are kept beside it.
+      const uncertain = refused.some((r) => r.outcomeUnknown === true);
       const payload = {
         deleted,
+        alreadyGone,
         removedRows,
-        refused: results.filter((r) => !r.ok),
+        // Each with ExactDelete's own reason: an overmatch, a count atuin and
+        // history.db disagree on, a scope that moved, or a failed CLI run.
+        refused,
+        outcomeUnknown: uncertain,
         total: body.commands.length,
       };
       // `results` always has an entry here: the body requires at least one
       // command, so the length test only obscured the real condition.
-      if (deleted === 0) {
-        // Nothing was deleted and every command was refused: a 2xx here reads
-        // as "done" to anything checking the status line, which is how /dedup
-        // already behaves.
+      if (refused.length === results.length) {
+        // Every command was refused: a 2xx here reads as "done" to anything
+        // checking the status line, which is how /dedup already behaves. A
+        // batch that was all already gone is not that: there is nothing left
+        // to do, so it answers 2xx with `deleted` 0. Not "nothing was
+        // deleted" when atuin failed mid-run: that may be untrue.
         set.status = 500;
+        const lead = uncertain
+          ? "No delete completed, but atuin may have removed some entries."
+          : "Nothing was deleted.";
+        // One reason when one stands out; the per-command reasons are in
+        // `refused` either way.
+        const detail =
+          refused.find((r) => r.outcomeUnknown)?.message ??
+          (refused.length === 1
+            ? (refused[0]?.message ?? "")
+            : `None of the ${refused.length} commands could be deleted.`);
+        return { ...payload, message: `${lead} ${detail}`.trim() };
       }
       return payload;
     },
     {
       body: t.Object({
-        commands: t.Array(t.String({ minLength: 1 }), { minItems: 1, maxItems: 500 }),
+        commands: t.Array(t.String({ minLength: 1 }), { minItems: 1, maxItems: MAX_COMMAND_BATCH }),
+        expected: t.Optional(
+          t.Array(t.Object({ command: t.String({ minLength: 1 }), total: t.Integer({ minimum: 0 }) }), {
+            maxItems: MAX_COMMAND_BATCH,
+          })
+        ),
       }),
     }
   )
@@ -397,7 +429,9 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
     "/history/analysis/:id/commands",
     async ({ params, query, set }) => {
       try {
-        return await HistoryStore.commandsIn(params.id, query.limit ?? 500);
+        // Capped at what one delete-batch accepts, so a purge round never
+        // fetches a batch the delete would then refuse.
+        return await HistoryStore.commandsIn(params.id, query.limit ?? MAX_COMMAND_BATCH);
       } catch (err) {
         set.status = 404;
         return { message: err instanceof Error ? err.message : "Unknown category." };
@@ -405,7 +439,7 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
     },
     {
       params: t.Object({ id: t.String({ minLength: 1 }) }),
-      query: t.Object({ limit: t.Optional(t.Numeric({ minimum: 1, maximum: 500 })) }),
+      query: t.Object({ limit: t.Optional(t.Integer({ minimum: 1, maximum: MAX_COMMAND_BATCH })) }),
     }
   )
   .get(
@@ -437,7 +471,7 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .get(
     "/history/near-duplicates/commands",
     async ({ query }) => ({
-      commands: await HistoryStore.nearDuplicateRemovals(query.threshold ?? 0.9, 200),
+      commands: await HistoryStore.nearDuplicateRemovals(query.threshold ?? 0.9, MAX_COMMAND_BATCH),
     }),
     { query: t.Object({ threshold: t.Optional(t.Numeric({ minimum: 0.5, maximum: 1 })) }) }
   )
@@ -665,14 +699,11 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .delete(
     "/users/:id",
     async ({ params, body, set }) => {
-      let outcome: Awaited<ReturnType<typeof UserStore.delete>>;
-      try {
-        outcome = await UserStore.delete(params.id, body.expectedScope);
-      } catch (err) {
-        // Only the deliberate rollback means "the scope moved". Catching every
-        // error here would report a genuine database failure as a stale
-        // preview and invite the operator to simply confirm again.
-        if (!(err instanceof TransactionRollbackError)) throw err;
+      // No catch: "the scope moved" is a returned outcome, so anything thrown
+      // is a genuine database failure, which must not be reported as a stale
+      // preview that invites the operator to simply confirm again.
+      const outcome = await UserStore.delete(params.id, body.expectedScope);
+      if (outcome === "scope-changed") {
         set.status = 409;
         const fresh = await UserStore.deletePreview(params.id);
         return {
@@ -697,6 +728,9 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         expectedScope: t.Object({
           sessions: t.Integer({ minimum: 0 }),
           records: t.Integer({ minimum: 0 }),
+          // Required like the others: the delete removes these rows too, so
+          // a confirmation that never saw their count is not a confirmation.
+          legacyHistory: t.Integer({ minimum: 0 }),
         }),
       }),
     }
@@ -714,4 +748,192 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
     },
     // t.Numeric rejects "12abc" and "" outright; parseInt accepted both.
     { params: t.Object({ id: t.Numeric() }) }
+  )
+
+  // ─── Insights (analytics) ───────────────────────────────────────────────
+  // Read-only analytics over the client history, bucketed in the browser's
+  // IANA zone (lib/zone-clock.ts explains why a zone and not an offset) and
+  // optionally scoped to human- or agent-authored commands.
+  .get("/insights/authors", () => InsightsStore.authorSplit())
+  .get(
+    "/insights/patterns",
+    ({ query, set }) =>
+      insightsGuard(query, set, (tz, author) => InsightsStore.timePatterns(tz, author)),
+    { query: insightsQuerySchema }
+  )
+  .get(
+    "/insights/failures",
+    ({ query, set }) =>
+      insightsGuard(query, set, (tz, author) => InsightsStore.failures(tz, author)),
+    { query: insightsQuerySchema }
+  )
+  .get(
+    "/insights/top-commands",
+    ({ query, set }) =>
+      // No zone in this one; the guard's UTC default is never read.
+      insightsGuard({ author: query.author }, set, (_tz, author) =>
+        InsightsStore.topCommands(author, query.limit ?? 20)
+      ),
+    { query: topCommandsQuerySchema }
+  )
+  // ─── /Insights (analytics) ──────────────────────────────────────────────
+
+  // ─── History & cleanup ───────────────────────────────────────────────────
+  .get(
+    "/history/:id/context",
+    async ({ params, query, set }) => {
+      const context = await HistoryStore.context(params.id, query.n ?? 10);
+      if (!context) {
+        set.status = 404;
+        return { message: "No live history entry with that id." };
+      }
+      return context;
+    },
+    {
+      params: t.Object({ id: historyIdSchema }),
+      // Integer: `n` becomes a LIMIT, and SQLite rejects `LIMIT 2.5` with a
+      // datatype mismatch, which would surface as a 500 rather than a 422.
+      query: t.Object({ n: t.Optional(t.Integer({ minimum: 1, maximum: 50 })) }),
+    }
+  )
+  // The scanner's responses carry masked text and opaque ids only; the raw
+  // command, and so the credential, never leaves the server. See SecretStore.
+  .get("/secrets/scan", async () => await SecretStore.scan())
+  .post(
+    "/secrets/preview",
+    async ({ body }) => (await SecretStore.preview(body.ids)).preview,
+    { body: t.Object({ ids: secretIdsSchema }) }
+  )
+  .post(
+    "/secrets/delete",
+    async ({ body, set }) => {
+      // Recomputed with the same function the preview used, and refused when
+      // it moved: history keeps arriving, and a command that gained entries
+      // (or lost its last one) since the preview would otherwise be deleted
+      // at a scope the user never saw.
+      // The fingerprint binds the confirmation to *which* commands were
+      // deletable at what count; matching totals alone let a swap between a
+      // deletable and a blocked command through. See previewFingerprint.
+      const { preview, deletable } = await SecretStore.preview(body.ids);
+      if (
+        preview.fingerprint !== body.expectedFingerprint ||
+        preview.total !== body.expectedTotal ||
+        preview.deletable !== body.expectedCommands
+      ) {
+        set.status = 409;
+        return {
+          message: "These commands changed since they were previewed. Review and confirm again.",
+          preview,
+        };
+      }
+      if (deletable.length === 0) {
+        set.status = 400;
+        return { message: "Nothing to delete: every selected command was refused or is gone." };
+      }
+
+      // The sample is the masked text the user confirmed against; AuditStore
+      // redacts again on write. The raw commands are only ever handed to the
+      // CLI.
+      const auditId = await AuditStore.begin({
+        action: "delete-secrets",
+        profile: envConfig.PROFILE,
+        rule: { mode: "exact", source: "secret-scan", requested: body.ids.length },
+        matchedCount: preview.total,
+        sample: deletable.map((d) => d.masked),
+      });
+
+      // The per-command counts just re-verified against the confirmed totals
+      // go along as `expected`: run() re-reads each command's scope right
+      // before its own delete and skips any that moved, which catches growth
+      // while earlier commands in the batch were being deleted. What remains
+      // is the window between that last read and the CLI's query; see
+      // ExactDelete.run.
+      const commands = deletable.map((d) => d.command);
+      const { results, removedRows } = await ExactDelete.run(commands, {
+        expected: new Map(deletable.map((d) => [d.command, d.matched])),
+      });
+      // Results name commands by their text; map them back to the masked form
+      // before they reach the log or the response.
+      const maskedOf = new Map(deletable.map((d) => [d.command, d.masked]));
+      const refused = results
+        .filter((r) => !r.ok)
+        .map((r) => ({
+          masked: maskedOf.get(r.command) ?? "",
+          message: redactCommand(r.message ?? ""),
+          // atuin failed mid-delete: some entries may be gone. See
+          // ExactDeleteResult.outcomeUnknown.
+          outcomeUnknown: r.outcomeUnknown === true,
+        }));
+      // As /history/delete-batch: a command already gone is neither refused
+      // nor deleted by this request, and is counted apart from both.
+      const alreadyGone = results.filter((r) => r.ok && r.removed === 0).length;
+      const deleted = results.length - refused.length - alreadyGone;
+      const uncertain = refused.some((r) => r.outcomeUnknown);
+      const noneSucceeded = refused.length === results.length;
+
+      // As /history/delete-batch: the first line says what a partial run did
+      // remove, which a "failed" status alone would hide.
+      await AuditStore.complete(auditId, {
+        succeeded: refused.length === 0,
+        matchedCount: removedRows,
+        output: [
+          `Deleted ${deleted} of ${commands.length} commands (${removedRows} entries)` +
+            (alreadyGone > 0 ? `; ${alreadyGone} already gone.` : "."),
+          ...refused.map((r) => `${r.masked}: ${r.message}`),
+        ].join("\n"),
+      });
+
+      // Every command skipped because its scope moved between the check
+      // above and its own final check: the same situation as the 409 above,
+      // caught later, so it gets the same answer. The browser replaces its
+      // confirmation only from a 409 carrying a fresh preview; a 500 here
+      // left the stale one armed.
+      if (noneSucceeded && results.every((r) => r.scopeChanged)) {
+        set.status = 409;
+        return {
+          message: "These commands changed while being deleted. Nothing was removed; review and confirm again.",
+          preview: (await SecretStore.preview(body.ids)).preview,
+        };
+      }
+      // Consistent with /history/delete-batch: every command refused is a
+      // failure on the status line, not a 2xx that reads as "done". Not
+      // "nothing was deleted" when atuin failed mid-run: that may be untrue.
+      // `outcomeUnknown` tells the browser to drop the confirmation it holds
+      // (keeping the selection), since the scope it shows may no longer be
+      // the one on disk: the next action is then a fresh preview, not a
+      // resubmission of the old one. A known failure leaves it armed.
+      if (noneSucceeded) {
+        set.status = 500;
+        const lead = uncertain
+          ? "No delete completed, but atuin may have removed some entries."
+          : "Nothing was deleted.";
+        const detail = refused.find((r) => r.outcomeUnknown)?.message ?? refused[0]?.message ?? "";
+        return {
+          message: `${lead} ${detail}`.trim(),
+          outcomeUnknown: uncertain,
+          deleted,
+          alreadyGone,
+          removedRows,
+          refused,
+          total: commands.length,
+        };
+      }
+      return { deleted, alreadyGone, removedRows, refused, total: commands.length };
+    },
+    {
+      body: t.Object({
+        ids: secretIdsSchema,
+        expectedTotal: t.Integer({ minimum: 0 }),
+        expectedCommands: t.Integer({ minimum: 0 }),
+        expectedFingerprint: t.String({ minLength: 1, maxLength: 128 }),
+      }),
+    }
+  )
+  .get(
+    "/sync-health",
+    async ({ query }) => await SyncHealthStore.get(query.staleDays ?? 30),
+    // Whole days, as the UI's input allows: a fractional day made a
+    // fractional millisecond cutoff, which BigInt() refuses with a RangeError.
+    { query: t.Object({ staleDays: t.Optional(t.Integer({ minimum: 1, maximum: 3650 })) }) }
   );
+// ─── History & cleanup (end) ───────────────────────────────────────────────

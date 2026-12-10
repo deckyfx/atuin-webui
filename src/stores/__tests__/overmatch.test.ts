@@ -5,13 +5,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 /**
- * The guard in front of every exact-command delete.
+ * The batch candidate filter in front of every exact-command delete.
  *
  * atuin deletes by prefix query, `command LIKE '<query with * as %>%'`, with
  * no ESCAPE: case-insensitive for ASCII, and `_`, `%`, `*` are wildcards. The
- * guard must count every row that predicate reaches besides the exact
- * command, or a delete removes history nobody previewed -- on every synced
- * machine. These are the rows the previous guard missed.
+ * guard (ExactDelete.scope, tested in exact-delete.test.ts) refuses any
+ * command whose delete would reach another row; commandsIn must apply the
+ * same predicate, or its pages fill with commands the guard then refuses.
  */
 let HistoryStore: typeof import("../history-store").HistoryStore;
 const saved = Bun.env.ATUIN_CLIENT_DATA_DIR;
@@ -57,22 +57,6 @@ afterAll(() => {
   if (saved === undefined) delete Bun.env.ATUIN_CLIENT_DATA_DIR;
   else Bun.env.ATUIN_CLIENT_DATA_DIR = saved;
   rmSync(scratch, { recursive: true, force: true });
-});
-
-describe("overmatchesFor counts everything atuin's prefix delete would reach", () => {
-  test.each([
-    ["git", 2], // GIT (case) and git status (prefix)
-    ["a_b", 1], // axb, through `_`
-    ["ls *.txt", 1], // ls foo.txt, through `*`
-    ["50%", 1], // 50 percent, through `%`
-  ])("%s overmatches %d other row(s)", async (command, expected) => {
-    expect(await HistoryStore.overmatchesFor(command)).toBe(expected);
-  });
-
-  test("an exact command with nothing else in reach is safe", async () => {
-    // The deleted extension does not count: atuin skips deleted rows too.
-    expect(await HistoryStore.overmatchesFor("unique-command")).toBe(0);
-  });
 });
 
 describe("commandsIn offers only what the guard will let through", () => {

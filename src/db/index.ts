@@ -13,12 +13,15 @@ export class ServerDbUnavailableError extends Error {
   }
 }
 
+/** A handle on the sync server's database: the live one, or a fixture in tests. */
+export type ServerDb = BunSQLiteDatabase<typeof schema>;
+
 /**
  * The open handle and the path it was opened for. The location is re-resolved
  * on every read (env-config's SERVER_DB_LOCATION), so a handle is only reused
  * while it still names the same file.
  */
-let cached: { path: string; sqlite: Database; db: BunSQLiteDatabase<typeof schema> } | null = null;
+let cached: { path: string; sqlite: Database; db: ServerDb } | null = null;
 
 /**
  * Read handle on the atuin *sync server's* database.

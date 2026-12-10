@@ -1,25 +1,13 @@
-import { and, desc, eq, isNull, like, ne, sql, count } from "drizzle-orm";
+import { and, desc, isNull, sql, count } from "drizzle-orm";
 import { getHistoryDb, readClientMeta } from "../db/history";
 import { clientHistory } from "../db/history-schema";
-import type { ClientHistoryRow } from "../db/history-schema";
+import { searchHistory, sessionContext } from "./history-query";
+import type { HistoryListPage, HistoryQuery, SessionContext } from "./history-query";
 import { envConfig } from "../env-config";
 import { CATEGORIES } from "../lib/categories";
 import { clusterNearDuplicates } from "../lib/similarity";
 
-export interface HistoryQuery {
-  search?: string;
-  hostname?: string;
-  exit?: number;
-  limit?: number;
-  offset?: number;
-}
-
-export interface HistoryPage {
-  rows: ClientHistoryRow[];
-  total: number;
-  limit: number;
-  offset: number;
-}
+export type { HistoryQuery, HistoryListPage as HistoryPage } from "./history-query";
 
 export interface VerbCount {
   verb: string;
@@ -65,32 +53,19 @@ export class HistoryStore {
     from h
   )`;
 
-  /** Paginated, filtered history listing, newest first. */
-  static async search(query: HistoryQuery): Promise<HistoryPage> {
-    // Clamped at both ends: a negative limit or offset reaches SQLite as a
-    // negative LIMIT/OFFSET, which silently changes the query's meaning.
-    const limit = Math.min(Math.max(Math.trunc(query.limit ?? 50), 1), 500);
-    const offset = Math.max(Math.trunc(query.offset ?? 0), 0);
+  /**
+   * Paginated, filtered history listing.
+   *
+   * The query itself lives in history-query.ts, which takes the database as
+   * an argument so the filters can be tested against a fixture database.
+   */
+  static async search(query: HistoryQuery): Promise<HistoryListPage> {
+    return searchHistory(getHistoryDb(), query);
+  }
 
-    const filters = [this.liveOnly()];
-    if (query.search) filters.push(like(clientHistory.command, `%${query.search}%`));
-    if (query.hostname) filters.push(eq(clientHistory.hostname, query.hostname));
-    if (query.exit !== undefined) filters.push(eq(clientHistory.exit, query.exit));
-
-    const where = and(...filters);
-
-    const [rows, totalRes] = await Promise.all([
-      getHistoryDb()
-        .select()
-        .from(clientHistory)
-        .where(where)
-        .orderBy(desc(clientHistory.timestamp))
-        .limit(limit)
-        .offset(offset),
-      getHistoryDb().select({ count: count() }).from(clientHistory).where(where),
-    ]);
-
-    return { rows, total: totalRes[0]?.count ?? 0, limit, offset };
+  /** The commands either side of one entry in its own shell session. */
+  static async context(id: string, n: number): Promise<SessionContext | null> {
+    return sessionContext(getHistoryDb(), id, n);
   }
 
   /** High-level counts plus which client profile is being driven. */
@@ -286,7 +261,7 @@ export class HistoryStore {
       .where(and(this.liveOnly(), sql.raw(category.predicate)));
 
     // Only commands that can actually be removed: the same predicate as the
-    // delete guard (overmatchesFor), i.e. atuin's own prefix LIKE with `*` as
+    // delete guard (ExactDelete.scope), i.e. atuin's own prefix LIKE with `*` as
     // `%`, excluding the byte-exact command. A narrower filter here let pages
     // fill with commands the guard then refuses -- case variants, wildcard
     // matches -- and a caller that stops when a page deletes nothing never
@@ -373,45 +348,6 @@ export class HistoryStore {
     return clusterNearDuplicates(rows.map((r) => r.command), threshold)
       .flatMap((c) => c.remove)
       .slice(0, limit);
-  }
-
-  /** How many live entries are exactly this command. */
-  static async occurrencesOf(command: string): Promise<number> {
-    const [row] = await getHistoryDb()
-      .select({ n: count() })
-      .from(clientHistory)
-      .where(and(this.liveOnly(), eq(clientHistory.command, command)));
-    return row?.n ?? 0;
-  }
-
-  /**
-   * Every live entry a prefix delete of `command` would ALSO remove: anything
-   * matching atuin's own predicate that is not byte-for-byte `command`.
-   *
-   * atuin's prefix search is `command LIKE '<query with * as %>%'` with no
-   * ESCAPE clause (crates/atuin-client/src/database.rs, `and_where_like_left`
-   * with `query.replace('*', "%")`). So it ignores ASCII case and treats `_`,
-   * `%` and `*` as wildcards. Mirroring exactly that predicate here -- rather
-   * than `LIKE command || '_%'`, which missed same-length case variants (git /
-   * GIT) and rows reached only through a wildcard (ls *.txt / ls foo.txt) --
-   * means anything the delete can reach is counted, and any count refuses it.
-   * `!=` is SQLite's binary comparison, so case variants count as overmatches.
-   *
-   * Answered by the database instead of a CLI search: for a multi-line heredoc
-   * the CLI form scans every row, about 300ms each, twice per deletion.
-   */
-  static async overmatchesFor(command: string): Promise<number> {
-    const [row] = await getHistoryDb()
-      .select({ n: count() })
-      .from(clientHistory)
-      .where(
-        and(
-          this.liveOnly(),
-          like(clientHistory.command, `${command.replaceAll("*", "%")}%`),
-          ne(clientHistory.command, command)
-        )
-      );
-    return row?.n ?? 0;
   }
 
   /** Daily command counts for the trailing `days` window. */

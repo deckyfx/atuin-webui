@@ -18,7 +18,45 @@ export function atuinSettingOverrides(): Record<string, string> {
   const sync = envConfig.SYNC_ADDRESS?.trim();
   return sync ? { ATUIN_SYNC_ADDRESS: sync } : {};
 }
+
+/**
+ * Points the CLI at the history.db the dashboard itself reads.
+ *
+ * Every delete is previewed and guarded against {@link envConfig.HISTORY_DB_PATH}
+ * (ExactDelete.scope, the Secrets preview), but atuin opens its `db_path`
+ * setting, which config.toml can move elsewhere (atuin v18.25.1,
+ * crates/atuin/src/command/client.rs: `Sqlite::new(&settings.db_path, ...)`).
+ * With the two apart, the guard would check one database while the CLI
+ * searched, and deleted by id from, another. `ATUIN_DB_PATH` overrides
+ * config.toml the same way ATUIN_SYNC_ADDRESS does. With the default config
+ * it names the path atuin would have used anyway.
+ *
+ * Only for those guarded commands, not every invocation: `atuin sync` applies
+ * what it downloads to `db_path` too (atuin v18.25.1 reads the environment
+ * over config.toml), so pinning it would send synced history into this file
+ * and report success while the database the user's shell reads stayed stale.
+ * Commands that talk to the sync server opt out; see {@link RunOptions}.
+ *
+ * Unrelated to the dashboard's own ATUIN_DB_PATH (the sync server's database,
+ * see envConfig.SERVER_DB_PATH): that is never forwarded, and this value is
+ * set in the child's environment only.
+ */
+export function atuinPathPins(): Record<string, string> {
+  return { ATUIN_DB_PATH: envConfig.HISTORY_DB_PATH };
+}
 import { resolveAtuinBin } from "./atuin-binary";
+
+/** How one invocation of the binary is set up. */
+interface RunOptions {
+  /**
+   * Use the `db_path` config.toml names instead of the dashboard's history.db
+   * (see {@link atuinPathPins}). Opt-out rather than opt-in on purpose: a new
+   * delete that forgot to ask for the pin would check one database and delete
+   * from another, while a non-delete that forgot to opt out only reads or
+   * writes the file the dashboard itself shows.
+   */
+  configuredDb?: boolean;
+}
 
 /** Matching strategy passed to `atuin search --search-mode`. */
 export type SearchMode = "prefix" | "full-text" | "fuzzy" | "skim";
@@ -73,6 +111,12 @@ export interface CommandResult {
   exitCode: number;
   /** False when stdout was cut short by the size cap or a read error. */
   stdoutComplete?: boolean;
+  /**
+   * True when `ok` only means "atuin found nothing to act on": a delete that
+   * matched nothing is reported as success so a retry is safe, but it removed
+   * nothing, and a caller counting rows must not count it.
+   */
+  nothingMatched?: boolean;
 }
 
 /**
@@ -179,13 +223,14 @@ export class AtuinCli {
     return this.sessionId;
   }
 
-  private static async env(): Promise<Record<string, string>> {
+  private static async env(options: RunOptions): Promise<Record<string, string>> {
     return {
       PATH: Bun.env.PATH ?? "/usr/bin:/bin",
       HOME: Bun.env.HOME ?? "",
       ATUIN_SESSION: await this.session(),
       ATUIN_CONFIG_DIR: envConfig.CLIENT_CONFIG_DIR,
       XDG_DATA_HOME: envConfig.XDG_DATA_HOME,
+      ...(options.configuredDb ? {} : atuinPathPins()),
       ...atuinSettingOverrides(),
     };
   }
@@ -197,11 +242,11 @@ export class AtuinCli {
    * dashboard shipped to a machine (or container) without atuin degrades to a
    * clear message instead of an opaque 500.
    */
-  private static async run(args: string[]): Promise<CommandResult> {
+  private static async run(args: string[], options: RunOptions = {}): Promise<CommandResult> {
     let proc;
     try {
       proc = Bun.spawn([await resolveAtuinBin(), ...args], {
-        env: await this.env(),
+        env: await this.env(options),
         stdout: "pipe",
         stderr: "pipe",
         stdin: "ignore",
@@ -290,10 +335,16 @@ export class AtuinCli {
     return this.installed;
   }
 
-  /** Clears the cached probe after an install changes what is on disk. */
+  /**
+   * Clears the cached probes after an install changes what is on disk. The
+   * dedup flag probe too: a different binary may take different flags, and
+   * a test that mocks the CLI's help would otherwise leave its answer cached
+   * for every later dedup in the process.
+   */
   static forgetInstalled(): void {
     this.installed = undefined;
     this.sessionId = undefined;
+    this.dedupNeedsFlags = undefined;
   }
 
   /** Reported version string, or null when the binary is absent. */
@@ -396,6 +447,26 @@ export class AtuinCli {
   }
 
   /**
+   * The history ids {@link deleteMatching} would remove, one per entry.
+   *
+   * The same query as {@link previewDelete}, printing atuin's `{uuid}` (the
+   * `id` column of history.db) instead of the command. A command cannot say
+   * which row it came from: atuin prints it trimmed (`--cmd-only` and
+   * `{command}` alike, atuin v18.25.1 crates/atuin/src/command/client/history.rs,
+   * `FormatKey for FmtHistory`), so `cmd` and `cmd ` print the same. `{uuid}`
+   * exists from atuin v18.11.0; an older binary rejects the format string and
+   * exits non-zero, which is thrown here as a failed search, so a caller
+   * refuses rather than deleting unchecked.
+   */
+  static async previewDeleteIds(rule: SearchRule): Promise<string[]> {
+    const res = await this.run(
+      this.searchArgs(rule, ["--format", "{uuid}", "--print0", "--include-duplicates"])
+    );
+    this.assertSearchOk(res);
+    return res.stdout.split("\0").filter((id) => id.length > 0);
+  }
+
+  /**
    * Appends deletion records for everything matching the rule.
    *
    * Carries `--include-duplicates` so the argument list matches the preview's
@@ -407,8 +478,9 @@ export class AtuinCli {
   static async deleteMatching(rule: SearchRule): Promise<CommandResult> {
     const res = await this.run(this.searchArgs(rule, ["--delete", "--include-duplicates"]));
     // A delete that removed nothing because there was nothing to remove is a
-    // success, not a failure to report to the user.
-    return this.matchedNothing(res) ? { ...res, ok: true } : res;
+    // success, not a failure to report to the user. Flagged, so a caller that
+    // counted rows beforehand knows none of them went through this call.
+    return this.matchedNothing(res) ? { ...res, ok: true, nothingMatched: true } : res;
   }
 
   /**
@@ -452,9 +524,10 @@ export class AtuinCli {
     // Re-checked immediately before the delete rather than trusting an
     // earlier preview: the CLI cannot express "this string and nothing
     // longer", so the guard is a check-then-act. A command that arrives
-    // between this check and the delete would still be swept up; the window
-    // is milliseconds, and the alternative is dropping per-command delete
-    // entirely.
+    // between this check and the CLI exiting would still be swept up (atuin
+    // re-runs its search after each deletion pass; see ExactDelete.run); the
+    // window is well under a second, and the alternative is dropping
+    // per-command delete entirely.
     const preview = await this.previewExact(command);
     if (preview.overmatches.length > 0) {
       return {
@@ -600,13 +673,16 @@ export class AtuinCli {
     return this.run(["history", "prune"]);
   }
 
-  /** Pushes and pulls records with the sync server. */
+  /**
+   * Pushes and pulls records with the sync server, into the history database
+   * config.toml names: that is the one the user's shell reads back.
+   */
   static async sync(): Promise<CommandResult> {
-    return this.run(["sync"]);
+    return this.run(["sync"], { configuredDb: true });
   }
 
   static async status(): Promise<CommandResult> {
-    return this.run(["status"]);
+    return this.run(["status"], { configuredDb: true });
   }
 
   /**
@@ -636,6 +712,6 @@ export class AtuinCli {
       "-u", params.username,
       "-p", params.password,
       "-k", params.key,
-    ]);
+    ], { configuredDb: true });
   }
 }

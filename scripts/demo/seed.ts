@@ -140,6 +140,11 @@ interface Template {
   fail?: [number, number];
   /** Overrides the session's working directory. */
   cwd?: string;
+  /**
+   * Taken as written, without expansion: its braces are part of the command
+   * (a JSON payload), and expanding them as `{a|b}` groups stripped them.
+   */
+  literal?: boolean;
 }
 
 interface HostProfile {
@@ -223,6 +228,13 @@ const WORKSTATION: HostProfile = {
     { cmd: "export API_KEY=demo_XXXXXXXXXXXXXXXXXXXX", weight: 2, ms: FAST },
     { cmd: 'curl -H "Authorization: Bearer demo_not_a_real_token_0000" https://api.example.com/v1/me', weight: 2, ms: MEDIUM },
     { cmd: "export DATABASE_URL=postgres://demo:demo_password_XXXX@db.example.internal:5432/acme", weight: 1, ms: FAST },
+    // These three DO match atuin's own secret patterns (atuin login -p, a
+    // HashiCorp token variable, kubectl patch secret), so the Secrets page
+    // has findings to show. Deliberately formats that GitHub's push
+    // protection does not scan for, and obviously not real values.
+    { cmd: "atuin login -u alex -p demo-not-a-real-password", weight: 1, ms: MEDIUM },
+    { cmd: "export VAULT_TOKEN=demo.not.a.real.vault.token", weight: 1, ms: FAST },
+    { cmd: `kubectl patch secret db-creds -p '{"data":{"password":"ZGVtbw=="}}'`, weight: 1, ms: MEDIUM, literal: true },
     { cmd: "ls /tmp/claude-1000/scratchpad", weight: 2, ms: FAST },
     { cmd: "cat /tmp/claude-1000/scratchpad/{plan.md|notes.txt|diff.patch}", weight: 3, ms: FAST },
     { cmd: "bash -c 'cd /tmp/claude-1000/work && bun test'", weight: 2, ms: [2_000, 9_000], fail: [0.3, 1] },
@@ -363,7 +375,7 @@ function generateHistory(rng: Rng, anchorMs: number): HistoryRow[] {
 
         for (let c = 0; c < count; c++) {
           const tpl = rng.weighted(host.templates.map((value) => ({ value, weight: value.weight })));
-          const command = expand(rng, tpl.cmd, host.home);
+          const command = tpl.literal ? tpl.cmd : expand(rng, tpl.cmd, host.home);
           const [m0, m1] = tpl.ms ?? FAST;
           const durationMs = rng.int(m0, m1);
           const [p, code] = tpl.fail ?? [0.02, 1];

@@ -6,7 +6,17 @@ import { envConfig } from "../env-config";
 export interface OverviewStats {
   totalUsers: number;
   totalSessions: number;
-  totalHistory: number;
+  /**
+   * Rows in the legacy v1 `history` table.
+   *
+   * Not a history count: current atuin servers never write this table (sync
+   * moved to the record store, `totalStore`), so the figure is frozen at
+   * whatever a pre-record-store server left behind and only ever shrinks, when
+   * an account is deleted. Kept, renamed from `totalHistory`, because those
+   * rows still occupy the database and go with their user on delete; under the
+   * old name it read as "commands synced", which it no longer is.
+   */
+  legacyHistory: number;
   totalStore: number;
   dbSizeBytes: number;
 }
@@ -52,7 +62,7 @@ export class StatsStore {
     return {
       totalUsers: usersRes[0]?.count ?? 0,
       totalSessions: sessionsRes[0]?.count ?? 0,
-      totalHistory: historyRes[0]?.count ?? 0,
+      legacyHistory: historyRes[0]?.count ?? 0,
       totalStore: storeRes[0]?.count ?? 0,
       dbSizeBytes,
     };
