@@ -85,6 +85,12 @@ describe("maskSecrets", () => {
     expect(maskSecrets(`kubectl patch secret kubectl -p '{"data":{"k":"djE="}}'`)).toBe(
       "kubectl patch secret kubectl -p ****"
     );
+    // An escaped subcommand is the same subcommand to the shell.
+    expect(maskSecrets(String.raw`kubectl \patch secret s -p x`)).toBe(String.raw`kubectl \patch secret s -p ****`);
+    // An escaped `kubectl` value is not the start of another command.
+    expect(maskSecrets(String.raw`kubectl --context \kubectl patch secret s -p x`)).toBe(
+      String.raw`kubectl --context \kubectl patch secret s -p ****`
+    );
     // Neither does an escaped one, nor a quoted argument of any length.
     expect(maskSecrets(String.raw`kubectl --kubeconfig /tmp/a\;b patch secret s -p x`)).toBe(
       String.raw`kubectl --kubeconfig /tmp/a\;b patch secret s -p ****`

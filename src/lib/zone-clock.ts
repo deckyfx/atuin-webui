@@ -13,6 +13,12 @@
  * today is a multiple of it (India +05:30, Nepal +05:45, Chatham +12:45) and
  * transitions fall on those boundaries, so a slot never straddles two local
  * hours. Hour-wide slots would smear half of every Indian hour into the next.
+ *
+ * Historical offsets that were not (Africa/Monrovia at -00:44:30 until 1972,
+ * other local mean times before about 1970) can file a command in the
+ * neighbouring hour. Deliberately not handled: atuin did not exist then, so
+ * no history it recorded can be that old, and exact bucketing would give up
+ * the grouped SQL for every query to cover data that cannot occur.
  */
 
 /** Width of one SQL bucket, in nanoseconds (atuin's timestamp unit). */
