@@ -261,7 +261,7 @@ export class HistoryStore {
       .where(and(this.liveOnly(), sql.raw(category.predicate)));
 
     // Only commands that can actually be removed: the same predicate as the
-    // delete guard (overmatchesFor), i.e. atuin's own prefix LIKE with `*` as
+    // delete guard (ExactDelete.scope), i.e. atuin's own prefix LIKE with `*` as
     // `%`, excluding the byte-exact command. A narrower filter here let pages
     // fill with commands the guard then refuses -- case variants, wildcard
     // matches -- and a caller that stops when a page deletes nothing never
