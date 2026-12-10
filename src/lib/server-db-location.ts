@@ -136,7 +136,17 @@ export function readDbUriFromToml(text: string): string | null {
   }
   if (typeof parsed !== "object" || parsed === null) return null;
   const value = (parsed as Record<string, unknown>).db_uri;
-  return typeof value === "string" && value.trim() ? value : null;
+  if (value === undefined) return null;
+  // Present but not a string (an array, a table, a number) is a broken
+  // setting, not an absent one: atuin requires a string, so the server's
+  // database is unknown and falling back to atuin.db would guess.
+  if (typeof value !== "string") throw new Error(`db_uri must be a string, got ${typeof value}`);
+  return value.trim() ? value : null;
+}
+
+/** Whether two db URIs name the same database (`?mode=rwc` and the like aside). */
+function sameDatabase(a: string, b: string): boolean {
+  return JSON.stringify(parseDbUri(a)) === JSON.stringify(parseDbUri(b));
 }
 
 /**
@@ -155,21 +165,12 @@ export function locateServerDb(env: ServerDbEnv, fs: LocatorFs): ServerDbLocatio
 
   const configDir = env.ATUIN_SERVER_CONFIG_DIR?.trim() || undefined;
 
-  // Set means decided: a value that is not a recognisable URI stops the
-  // search like any other set source, rather than letting a lower-precedence
-  // atuin.db stand in for a database the server is not using.
-  if (env.ATUIN_DB_URI?.trim()) {
-    const fromEnv = parseDbUri(env.ATUIN_DB_URI);
-    return fromEnv
-      ? { ...fromEnv, source: "ATUIN_DB_URI" }
-      : { kind: "unsupported", scheme: "an unrecognised URI", source: "ATUIN_DB_URI" };
-  }
-
+  // server.toml is read even when ATUIN_DB_URI is set, to detect a conflict.
+  // A file that cannot be read or parsed leaves the server's own setting
+  // unknown, so it stops the search either way.
+  let uri: string | null = null;
   if (configDir) {
     const tomlPath = join(configDir, "server.toml");
-    // A file that cannot be read and one that cannot be parsed both leave the
-    // server's own setting unknown, so both stop the search.
-    let uri: string | null;
     try {
       const toml = fs.readText(tomlPath);
       uri = toml === null ? null : readDbUriFromToml(toml);
@@ -180,6 +181,34 @@ export function locateServerDb(env: ServerDbEnv, fs: LocatorFs): ServerDbLocatio
         reason: err instanceof Error ? err.message : String(err),
       };
     }
+  }
+
+  // Set means decided: a value that is not a recognisable URI stops the
+  // search like any other set source, rather than letting a lower-precedence
+  // atuin.db stand in for a database the server is not using.
+  const envUri = env.ATUIN_DB_URI?.trim();
+  if (envUri) {
+    // Which of the two the server obeys depends on its version: before
+    // v18.24.2 server.toml overrode the environment, since then the
+    // environment wins. When they name different databases, no order chosen
+    // here is right for every server, so refuse rather than risk deleting
+    // users in a database the server is not using.
+    if (uri && !sameDatabase(envUri, uri)) {
+      return {
+        kind: "unsupported",
+        scheme:
+          "conflicting ATUIN_DB_URI and server.toml db_uri (which one the server " +
+          "uses depends on its version; make them agree, or set ATUIN_SERVER_DB_PATH)",
+        source: "ATUIN_DB_URI",
+      };
+    }
+    const fromEnv = parseDbUri(envUri);
+    return fromEnv
+      ? { ...fromEnv, source: "ATUIN_DB_URI" }
+      : { kind: "unsupported", scheme: "an unrecognised URI", source: "ATUIN_DB_URI" };
+  }
+
+  if (configDir) {
     if (uri) {
       const fromToml = parseDbUri(uri);
       return fromToml

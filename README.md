@@ -82,7 +82,10 @@ volumes:
 The dashboard finds the server's database from **atuin's own `ATUIN_DB_URI`**,
 so the path is configured once, for both services. If the variable isn't
 shared, it reads `db_uri` from `/config/server.toml`, then falls back to
-`/config/atuin.db`. Both containers run as uid 1000, so keep the server's data
+`/config/atuin.db`. If `ATUIN_DB_URI` and `server.toml` name different
+databases, the dashboard refuses to pick one: which wins depends on the server
+version (`server.toml` before atuin v18.24.2, the environment since). Both
+containers run as uid 1000, so keep the server's data
 directory owned by 1000. A Postgres-backed server is detected and reported, but
 the admin pages read SQLite only.
 

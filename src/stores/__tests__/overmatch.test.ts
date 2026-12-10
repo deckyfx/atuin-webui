@@ -41,6 +41,9 @@ beforeAll(async () => {
     ["50 percent", null], // reached from "50%" through `%`
     ["unique-command", null],
     ["unique-command-but-deleted", 123], // deleted rows never count
+    ["cd /tmp", null],
+    ["CD /tmp", null], // blocks "cd /tmp" (and vice versa) under atuin's LIKE
+    ["cd /safe", null],
   ];
   rows.forEach(([command, deletedAt], i) => insert.run(String(i), command, deletedAt));
   db.close();
@@ -69,5 +72,15 @@ describe("overmatchesFor counts everything atuin's prefix delete would reach", (
   test("an exact command with nothing else in reach is safe", async () => {
     // The deleted extension does not count: atuin skips deleted rows too.
     expect(await HistoryStore.overmatchesFor("unique-command")).toBe(0);
+  });
+});
+
+describe("commandsIn offers only what the guard will let through", () => {
+  test("case variants that block each other are left out, the safe command is kept", async () => {
+    // With the old, narrower filter both cd /tmp spellings headed the page
+    // and were then refused, so a purge stopping on "nothing deleted" never
+    // reached cd /safe.
+    const { commands } = await HistoryStore.commandsIn("cd");
+    expect(commands).toEqual(["cd /safe"]);
   });
 });

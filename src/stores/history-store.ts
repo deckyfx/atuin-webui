@@ -285,14 +285,17 @@ export class HistoryStore {
       .from(clientHistory)
       .where(and(this.liveOnly(), sql.raw(category.predicate)));
 
-    // Only commands that can actually be removed. A command that another
-    // command strictly extends is refused by the prefix delete, and without
-    // this filter those stay at the head of every page — a quarter of each
-    // batch spent re-fetching commands that will never go.
+    // Only commands that can actually be removed: the same predicate as the
+    // delete guard (overmatchesFor), i.e. atuin's own prefix LIKE with `*` as
+    // `%`, excluding the byte-exact command. A narrower filter here let pages
+    // fill with commands the guard then refuses -- case variants, wildcard
+    // matches -- and a caller that stops when a page deletes nothing never
+    // reached the safe commands behind them.
     const deletable = sql`not exists (
       select 1 from ${clientHistory} ext
       where ext.deleted_at is null
-        and ext.command like ${clientHistory.command} || '_%'
+        and ext.command like replace(${clientHistory.command}, '*', '%') || '%'
+        and ext.command != ${clientHistory.command}
     )`;
 
     const rows = await db

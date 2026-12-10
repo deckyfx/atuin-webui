@@ -176,4 +176,30 @@ describe("locateServerDb precedence", () => {
     const toml = fakeFs({ "/config/server.toml": 'db_uri = "atuin.db"', "/config/atuin.db": "" });
     expect(locateServerDb({ ATUIN_SERVER_CONFIG_DIR: "/config" }, toml).kind).toBe("unsupported");
   });
+
+  test("a db_uri of the wrong type is a broken setting, not an absent one", () => {
+    const fs = fakeFs({
+      "/config/server.toml": 'db_uri = ["sqlite:///config/real.db"]',
+      "/config/atuin.db": "",
+    });
+    expect(locateServerDb({ ATUIN_SERVER_CONFIG_DIR: "/config" }, fs).kind).toBe("unreadable");
+  });
+
+  test("ATUIN_DB_URI and server.toml naming different databases is refused", () => {
+    // Older servers obey the file, newer ones the environment: no single
+    // order is right, so neither database is opened.
+    const fs = fakeFs({ "/config/server.toml": 'db_uri = "sqlite:///config/other.db"' });
+    const env = { ATUIN_DB_URI: "sqlite:///config/atuin.db", ATUIN_SERVER_CONFIG_DIR: "/config" };
+    expect(locateServerDb(env, fs).kind).toBe("unsupported");
+  });
+
+  test("the same database spelled two ways is not a conflict", () => {
+    const fs = fakeFs({ "/config/server.toml": 'db_uri = "sqlite:///config/atuin.db?mode=rwc"' });
+    const env = { ATUIN_DB_URI: "sqlite:///config/atuin.db", ATUIN_SERVER_CONFIG_DIR: "/config" };
+    expect(locateServerDb(env, fs)).toEqual({
+      kind: "sqlite",
+      path: "/config/atuin.db",
+      source: "ATUIN_DB_URI",
+    });
+  });
 });
