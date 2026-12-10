@@ -1,5 +1,37 @@
-import { test, expect, describe } from "bun:test";
+import { test, expect, describe, beforeAll, afterAll } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { AtuinCli } from "../atuin-cli";
+
+/**
+ * Some tests below run the real atuin binary. Give it a throwaway client of
+ * its own: the default sandbox client lives in a gitignored directory that
+ * exists only on a developer's machine, so on a clean checkout (CI) atuin
+ * could not even create its config file there. The data dir must end in
+ * "atuin" -- see env-config's XDG_DATA_HOME.
+ */
+const CLIENT_VARS = ["ATUIN_CLIENT_DATA_DIR", "ATUIN_CLIENT_CONFIG_DIR"] as const;
+const savedEnv = Object.fromEntries(CLIENT_VARS.map((k) => [k, Bun.env[k]]));
+let scratch = "";
+
+beforeAll(() => {
+  scratch = mkdtempSync(join(tmpdir(), "atuin-cli-test-"));
+  const dataDir = join(scratch, "data", "atuin");
+  const configDir = join(scratch, "config", "atuin");
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(configDir, { recursive: true });
+  Bun.env.ATUIN_CLIENT_DATA_DIR = dataDir;
+  Bun.env.ATUIN_CLIENT_CONFIG_DIR = configDir;
+});
+
+afterAll(() => {
+  for (const [key, value] of Object.entries(savedEnv)) {
+    if (value === undefined) delete Bun.env[key];
+    else Bun.env[key] = value;
+  }
+  rmSync(scratch, { recursive: true, force: true });
+});
 
 /**
  * `atuin search` with no positional argument matches the entire history, so an
