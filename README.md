@@ -85,9 +85,10 @@ shared, it reads `db_uri` from `/config/server.toml`, then falls back to
 `/config/atuin.db`. If `ATUIN_DB_URI` and `server.toml` name different
 databases, the dashboard refuses to pick one: which wins depends on the server
 version (`server.toml` before atuin v18.24.2, the environment since). The two
-paths are compared exactly as written, so `/config/./atuin.db` and
-`/config/atuin.db` also count as a conflict: spell the path the same way in
-both. `ATUIN_SERVER_DB_PATH` (or the legacy `ATUIN_DB_PATH`) overrides all of
+paths are compared after URI decoding (so `%61tuin.db` matches `atuin.db`, and
+query options such as `?mode=rwc` are ignored) but without any path
+normalisation, so `/config/./atuin.db` and `/config/atuin.db` still count as a
+conflict: spell the path the same way in both. `ATUIN_SERVER_DB_PATH` (or the legacy `ATUIN_DB_PATH`) overrides all of
 this, conflict check included, so set it only when you are sure which file the
 server uses. Both
 containers run as uid 1000, so keep the server's data
