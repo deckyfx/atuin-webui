@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { getJson, errorMessage, isArray } from "../lib/http";
 import { TableRegion } from "../components/TableRegion";
+import { SyncHealth } from "../components/SyncHealth";
 
 interface ActivityDay {
   date: string;
@@ -107,6 +108,8 @@ export function ActivityPage() {
           </TableRegion>
         </div>
       )}
+
+      <SyncHealth />
     </div>
   );
 }

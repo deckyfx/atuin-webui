@@ -1,0 +1,115 @@
+import { describe, expect, test } from "bun:test";
+import { findSecrets, maskSecrets, REDACTED, SECRET_PATTERNS, secretPatternsIn } from "../secrets";
+
+/**
+ * Credential-shaped test values are assembled from parts, as upstream's own
+ * tests do: a contiguous token of the right shape in this file is exactly what
+ * GitHub push protection and other scanners would (rightly) reject.
+ */
+const j = (...parts: string[]) => parts.join("");
+
+describe("the ported pattern table", () => {
+  test("has upstream's 23 core and 68 vendor patterns, all compiled", () => {
+    expect(SECRET_PATTERNS.length).toBe(91);
+    for (const p of SECRET_PATTERNS) {
+      expect(p.regex.flags).toContain("g");
+      expect(p.regex.flags).toContain("d");
+      // Every pattern must name the span to mask.
+      expect(p.regex.source).toContain("(?<secret>");
+      expect(p.literals.length).toBeGreaterThan(0);
+    }
+  });
+});
+
+describe("true positives", () => {
+  const cases: Array<[string, string, string]> = [
+    ["AWS Access Key ID", j("aws configure set aws_access_key_id ", "AKIA", "IOSFODNN7EXAMPLE"), "AWS Access Key ID"],
+    ["GitHub PAT (old)", j("git clone https://", "ghp_", "R2kkVxN31PiqsJYXFmTIBmOu5a9gM0042muH", "@github.com/o/r"), "GitHub PAT (old)"],
+    ["GitLab PAT", j("export GL=", "glpat-", "RkE_BG5p_bbjML21WSfy"), "GitLab PAT"],
+    ["Stripe live key", j("curl -u ", "sk_", "live_", "1234567890abcdefghijklmn", ": https://api.stripe.com"), "Stripe live key"],
+    ["Slack webhook", j("curl -X POST https://hooks.slack.com/services/", "T00000000/B00000000/", "XXXXXXXXXXXXXXXXXXXXXXXX"), "Slack webhook"],
+    ["npm token", j("npm config set //registry.npmjs.org/:_authToken ", "npm_", "pNNwXXu7s1RPi3w5b9kyJPmuiWGrQx3LqWQN"), "npm token"],
+    [
+      "Anthropic API key",
+      j("ANTHROPIC_API_KEY=", "sk-ant-", "api03-", "3B51gfhrUARY3nyFt9x7rVcfHh9Twq8FEHlqILUEE2C8mhHWGW7N6_yW8wbV7XpfvqFCWf2Fpeqb61yImVhwzL0z02vZmAA", " claude"),
+      "Anthropic API key",
+    ],
+    ["Google API key", j("curl 'https://maps.googleapis.com/x?key=", "AIza", "SyA1234567890abcdefghijklmnopqrstuv", "'"), "Google API key"],
+    ["Hugging Face token", j("huggingface-cli login --token ", "hf_", "abcdefghijklmnopqrstuvwxyzABCDEFGH"), "Hugging Face token"],
+    ["HashiCorp token variable", "export NOMAD_TOKEN=3f9b2c7e-81d4-4a6f-b0e5-9c2d7a1e4b68", "HashiCorp token variable"],
+    ["HashiCorp header, any case", 'curl -H "X-Vault-Token: s.Kq3vX9ZbT2mLwR8yNc4pHd7J" :8200', "HashiCorp token header"],
+    ["AWS secret assignment", "export AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMIK7MDENGbPxRfiCY", "AWS Secret Access Key env var"],
+    ["atuin login password", "atuin login -u me -p mycoolpassword", "Atuin login password"],
+  ];
+
+  for (const [label, command, pattern] of cases) {
+    test(label, () => {
+      expect(secretPatternsIn(command)).toContain(pattern);
+      expect(maskSecrets(command)).toContain(REDACTED);
+    });
+  }
+});
+
+describe("false-positive guards", () => {
+  const benign = [
+    "ls -la",
+    "git commit -m 'fix the sk- prefix parser'",
+    "docker run -p 8080:80 nginx",
+    "npm install --save-dev typescript",
+    // A mention of the variable, with no value, is not a leaked secret, though
+    // atuin would still keep it out of history.
+    "echo $AWS_SECRET_ACCESS_KEY",
+    "atuin login",
+    // Too short to be the token its prefix suggests.
+    "grep ghp_ notes.txt",
+    "kubectl -n hub create secret generic hub-secret",
+    "cd ~/projects/sk-learn-experiments",
+    "curl https://example.com/api/v1.2/items",
+  ];
+  for (const command of benign) {
+    test(JSON.stringify(command), () => {
+      expect(findSecrets(command)).toEqual([]);
+      expect(maskSecrets(command)).toBe(command);
+    });
+  }
+});
+
+describe("maskSecrets", () => {
+  test("keeps the name or flag around a value and masks only the value", () => {
+    expect(maskSecrets("export AWS_SESSION_TOKEN=KEYDATA && aws s3 ls")).toBe(
+      "export AWS_SESSION_TOKEN=**** && aws s3 ls"
+    );
+    expect(maskSecrets("atuin login -u mycoolusername -p mycoolpassword")).toBe(
+      "atuin login -u mycoolusername -p ****"
+    );
+  });
+
+  test("masks a quoted value with spaces whole", () => {
+    expect(maskSecrets('atuin login -k "lots of random words"')).toBe("atuin login -k ****");
+  });
+
+  test("masks every credential on a line, not just the first", () => {
+    const a = j("ghp_", "R2kkVxN31PiqsJYXFmTIBmOu5a9gM0042muH");
+    const b = j("npm_", "pNNwXXu7s1RPi3w5b9kyJPmuiWGrQx3LqWQN");
+    const out = maskSecrets(`use ${a} then ${b} done`);
+    expect(out).toBe("use **** then **** done");
+  });
+
+  test("merges overlapping matches so no fragment of the token survives", () => {
+    // An OpenAI project key also matches the generic `sk-` rule; two separate
+    // replacements would leave the overlap's remainder in the text.
+    const key = j("sk-", "proj-", "A".repeat(30), "T3BlbkFJ", "B".repeat(30));
+    expect(secretPatternsIn(key).length).toBeGreaterThan(1);
+    expect(maskSecrets(`OPENAI=${key} run`)).toBe("OPENAI=**** run");
+  });
+
+  test("masks the Slack webhook path and keeps the host", () => {
+    const url = j("https://hooks.slack.com/services/", "T00000000/B00000000/", "XXXXXXXXXXXXXXXXXXXXXXXX");
+    expect(maskSecrets(url)).toBe("https://hooks.slack.com/services/****");
+  });
+
+  test("is stable: masking masked text changes nothing", () => {
+    const once = maskSecrets("export AWS_SECRET_ACCESS_KEY=abc123");
+    expect(maskSecrets(once)).toBe(once);
+  });
+});

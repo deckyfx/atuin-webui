@@ -1,25 +1,13 @@
 import { and, desc, eq, isNull, like, ne, sql, count } from "drizzle-orm";
 import { getHistoryDb, readClientMeta } from "../db/history";
 import { clientHistory } from "../db/history-schema";
-import type { ClientHistoryRow } from "../db/history-schema";
+import { searchHistory, sessionContext } from "./history-query";
+import type { HistoryListPage, HistoryQuery, SessionContext } from "./history-query";
 import { envConfig } from "../env-config";
 import { CATEGORIES } from "../lib/categories";
 import { clusterNearDuplicates } from "../lib/similarity";
 
-export interface HistoryQuery {
-  search?: string;
-  hostname?: string;
-  exit?: number;
-  limit?: number;
-  offset?: number;
-}
-
-export interface HistoryPage {
-  rows: ClientHistoryRow[];
-  total: number;
-  limit: number;
-  offset: number;
-}
+export type { HistoryQuery, HistoryListPage as HistoryPage } from "./history-query";
 
 export interface VerbCount {
   verb: string;
@@ -65,32 +53,19 @@ export class HistoryStore {
     from h
   )`;
 
-  /** Paginated, filtered history listing, newest first. */
-  static async search(query: HistoryQuery): Promise<HistoryPage> {
-    // Clamped at both ends: a negative limit or offset reaches SQLite as a
-    // negative LIMIT/OFFSET, which silently changes the query's meaning.
-    const limit = Math.min(Math.max(Math.trunc(query.limit ?? 50), 1), 500);
-    const offset = Math.max(Math.trunc(query.offset ?? 0), 0);
+  /**
+   * Paginated, filtered history listing.
+   *
+   * The query itself lives in history-query.ts, which takes the database as
+   * an argument so the filters can be tested against a fixture database.
+   */
+  static async search(query: HistoryQuery): Promise<HistoryListPage> {
+    return searchHistory(getHistoryDb(), query);
+  }
 
-    const filters = [this.liveOnly()];
-    if (query.search) filters.push(like(clientHistory.command, `%${query.search}%`));
-    if (query.hostname) filters.push(eq(clientHistory.hostname, query.hostname));
-    if (query.exit !== undefined) filters.push(eq(clientHistory.exit, query.exit));
-
-    const where = and(...filters);
-
-    const [rows, totalRes] = await Promise.all([
-      getHistoryDb()
-        .select()
-        .from(clientHistory)
-        .where(where)
-        .orderBy(desc(clientHistory.timestamp))
-        .limit(limit)
-        .offset(offset),
-      getHistoryDb().select({ count: count() }).from(clientHistory).where(where),
-    ]);
-
-    return { rows, total: totalRes[0]?.count ?? 0, limit, offset };
+  /** The commands either side of one entry in its own shell session. */
+  static async context(id: string, n: number): Promise<SessionContext | null> {
+    return sessionContext(getHistoryDb(), id, n);
   }
 
   /** High-level counts plus which client profile is being driven. */

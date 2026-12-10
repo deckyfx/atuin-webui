@@ -6,9 +6,12 @@ import { StatsStore } from "../stores/stats-store";
 import { HistoryStore } from "../stores/history-store";
 import { CATEGORIES } from "../lib/categories";
 import { AtuinCli } from "../services/atuin-cli";
+import { ExactDelete } from "../services/exact-delete";
 import type { SearchRule } from "../services/atuin-cli";
 import { readClientMeta, historyAvailable, HistoryUnavailableError } from "../db/history";
-import { AuditStore } from "../stores/audit-store";
+import { AuditStore, redactCommand } from "../stores/audit-store";
+import { SecretStore } from "../stores/secret-store";
+import { SyncHealthStore } from "../stores/sync-health-store";
 import { Doctor } from "../services/doctor";
 import { installAtuin } from "../services/atuin-binary";
 import { envConfig } from "../env-config";
@@ -57,6 +60,12 @@ const ruleSchema = t.Object({
   after: t.Optional(t.String()),
   limit: t.Optional(t.Number()),
 });
+
+/** An atuin history entry id: a UUID, hyphenated or not. */
+const historyIdSchema = t.String({ minLength: 1, maxLength: 64, pattern: "^[A-Za-z0-9-]+$" });
+
+/** Opaque finding ids from /secrets/scan, which are history entry ids. */
+const secretIdsSchema = t.Array(historyIdSchema, { minItems: 1, maxItems: 500 });
 
 export const apiPlugin = new Elysia({ prefix: "/api" })
   // Every route behind the token. Loopback is not an authorisation boundary:
@@ -157,6 +166,12 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         search: query.search,
         hostname: query.hostname,
         exit: query.exit,
+        session: query.session,
+        cwdPrefix: query.cwd,
+        from: query.from,
+        to: query.to,
+        author: query.author,
+        sort: query.sort,
         limit: query.limit,
         offset: query.offset,
       }),
@@ -167,6 +182,13 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         search: t.Optional(t.String()),
         hostname: t.Optional(t.String()),
         exit: t.Optional(t.Numeric()),
+        session: t.Optional(t.String({ maxLength: 128 })),
+        cwd: t.Optional(t.String({ maxLength: 4096 })),
+        // Epoch milliseconds; `to` is exclusive.
+        from: t.Optional(t.Numeric({ minimum: 0 })),
+        to: t.Optional(t.Numeric({ minimum: 0 })),
+        author: t.Optional(t.Union([t.Literal("human"), t.Literal("agent")])),
+        sort: t.Optional(t.Union([t.Literal("time"), t.Literal("duration")])),
         limit: t.Optional(t.Numeric({ minimum: 1, maximum: 500 })),
         offset: t.Optional(t.Numeric({ minimum: 0 })),
       }),
@@ -272,65 +294,9 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         sample: body.commands,
       });
 
-      const results: Array<{
-        command: string;
-        ok: boolean;
-        message?: string;
-        overmatches?: string[];
-      }> = [];
-
-      // Rows removed, not commands accepted: one command can match many
-      // entries, so counting successful requests understated the damage in the
-      // same way the single-delete path did before it was corrected.
-      let removedRows = 0;
-
-      for (const command of body.commands) {
-        // The guard and the count both come from the database rather than two
-        // more CLI searches. For a long multi-line command the CLI form passes
-        // the whole text as a prefix query and scans every row — roughly 300ms
-        // each, twice — which is what made a 5,000-command purge take half an
-        // hour. SQLite answers the same questions against the same rows.
-        let matched = 0;
-        let overmatches = 0;
-        try {
-          [matched, overmatches] = await Promise.all([
-            HistoryStore.occurrencesOf(command),
-            HistoryStore.overmatchesFor(command),
-          ]);
-        } catch (err) {
-          results.push({
-            command,
-            ok: false,
-            message: `Skipped: could not establish scope. ${
-              err instanceof Error ? err.message : ""
-            }`.trim(),
-          });
-          continue;
-        }
-
-        if (overmatches > 0) {
-          // Same refusal as the single-delete path: a prefix delete would take
-          // longer commands that were never previewed.
-          results.push({
-            command,
-            ok: false,
-            message: `Refusing: ${overmatches} longer command(s) share this prefix.`,
-          });
-          continue;
-        }
-
-        const res = await AtuinCli.deleteMatching({
-          query: command,
-          searchMode: "prefix",
-          filterMode: "global",
-        });
-        if (res.ok) removedRows += matched;
-        results.push({
-          command,
-          ok: res.ok,
-          message: res.ok ? undefined : (res.stderr || "").trim(),
-        });
-      }
+      // Scope check, overmatch refusal and the CLI delete live in ExactDelete,
+      // shared with the secret scanner so both run the same guard.
+      const { results, removedRows } = await ExactDelete.run(body.commands);
 
       const deleted = results.filter((r) => r.ok).length;
       await AuditStore.complete(auditId, {
@@ -699,6 +665,9 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         expectedScope: t.Object({
           sessions: t.Integer({ minimum: 0 }),
           records: t.Integer({ minimum: 0 }),
+          // Required like the others: the delete removes these rows too, so
+          // a confirmation that never saw their count is not a confirmation.
+          legacyHistory: t.Integer({ minimum: 0 }),
         }),
       }),
     }
@@ -743,5 +712,112 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         InsightsStore.topCommands(author, query.limit ?? 20)
       ),
     { query: topCommandsQuerySchema }
-  );
+  )
   // ─── /Insights (analytics) ──────────────────────────────────────────────
+
+  // ─── History & cleanup ───────────────────────────────────────────────────
+  .get(
+    "/history/:id/context",
+    async ({ params, query, set }) => {
+      const context = await HistoryStore.context(params.id, query.n ?? 10);
+      if (!context) {
+        set.status = 404;
+        return { message: "No live history entry with that id." };
+      }
+      return context;
+    },
+    {
+      params: t.Object({ id: historyIdSchema }),
+      query: t.Object({ n: t.Optional(t.Numeric({ minimum: 1, maximum: 50 })) }),
+    }
+  )
+  // The scanner's responses carry masked text and opaque ids only; the raw
+  // command, and so the credential, never leaves the server. See SecretStore.
+  .get("/secrets/scan", async () => await SecretStore.scan())
+  .post(
+    "/secrets/preview",
+    async ({ body }) => (await SecretStore.preview(body.ids)).preview,
+    { body: t.Object({ ids: secretIdsSchema }) }
+  )
+  .post(
+    "/secrets/delete",
+    async ({ body, set }) => {
+      // Recomputed with the same function the preview used, and refused when
+      // it moved: history keeps arriving, and a command that gained entries
+      // (or lost its last one) since the preview would otherwise be deleted
+      // at a scope the user never saw.
+      const { preview, commands } = await SecretStore.preview(body.ids);
+      if (
+        preview.total !== body.expectedTotal ||
+        preview.deletable !== body.expectedCommands
+      ) {
+        set.status = 409;
+        return {
+          message: "These commands changed since they were previewed. Review and confirm again.",
+          preview,
+        };
+      }
+      if (commands.length === 0) {
+        set.status = 400;
+        return { message: "Nothing to delete: every selected command was refused or is gone." };
+      }
+
+      // The sample is the masked text the user confirmed against; AuditStore
+      // redacts again on write. The raw commands are only ever handed to the
+      // CLI.
+      const deletable = preview.items.filter((i) => i.overmatches === 0);
+      const auditId = await AuditStore.begin({
+        action: "delete-secrets",
+        profile: envConfig.PROFILE,
+        rule: { mode: "exact", source: "secret-scan", requested: body.ids.length },
+        matchedCount: preview.total,
+        sample: deletable.map((i) => i.masked),
+      });
+
+      const { results, removedRows } = await ExactDelete.run(commands);
+      // Results name commands by their text; map them back to the masked form
+      // before they reach the log or the response. `commands` and `deletable`
+      // are built in the same order by SecretStore.preview.
+      const maskedOf = new Map(commands.map((c, i) => [c, deletable[i]?.masked ?? ""]));
+      const refused = results
+        .filter((r) => !r.ok)
+        .map((r) => ({
+          masked: maskedOf.get(r.command) ?? "",
+          message: redactCommand(r.message ?? ""),
+        }));
+      const deleted = results.length - refused.length;
+
+      await AuditStore.complete(auditId, {
+        succeeded: refused.length === 0,
+        matchedCount: removedRows,
+        output: refused.map((r) => `${r.masked}: ${r.message}`).join("\n"),
+      });
+
+      // Consistent with /history/delete-batch: nothing removed is a failure
+      // on the status line, not a 2xx that reads as "done".
+      if (deleted === 0) {
+        set.status = 500;
+        return {
+          message: `Nothing was deleted. ${refused[0]?.message ?? ""}`.trim(),
+          deleted,
+          removedRows,
+          refused,
+          total: commands.length,
+        };
+      }
+      return { deleted, removedRows, refused, total: commands.length };
+    },
+    {
+      body: t.Object({
+        ids: secretIdsSchema,
+        expectedTotal: t.Integer({ minimum: 0 }),
+        expectedCommands: t.Integer({ minimum: 0 }),
+      }),
+    }
+  )
+  .get(
+    "/sync-health",
+    async ({ query }) => await SyncHealthStore.get(query.staleDays ?? 30),
+    { query: t.Object({ staleDays: t.Optional(t.Numeric({ minimum: 1, maximum: 3650 })) }) }
+  );
+// ─── History & cleanup (end) ───────────────────────────────────────────────

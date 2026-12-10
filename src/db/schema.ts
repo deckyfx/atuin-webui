@@ -40,13 +40,9 @@ export const store = sqliteTable("store", {
   createdAt: text("created_at").notNull().default(sql`current_timestamp`),
 });
 
-export const storeIdxCache = sqliteTable("store_idx_cache", {
-  id: integer("id").primaryKey({ autoIncrement: true }),
-  userId: integer("user_id"),
-  host: text("host"),
-  tag: text("tag"),
-  idx: integer("idx"),
-});
+// No `store_idx_cache`: upstream dropped it (atuin-server sqlite migration
+// 20260827000000_drop-store-idx-cache), so a current server has no such
+// table, and nothing here ever read it.
 
 /**
  * A user row *without* its password hash.

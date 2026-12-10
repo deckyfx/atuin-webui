@@ -2,6 +2,7 @@ import { desc, eq } from "drizzle-orm";
 import { getAppDb } from "../db/app";
 import { pruneAudit } from "../db/app-schema";
 import type { PruneAuditRow, NewPruneAudit } from "../db/app-schema";
+import { maskSecrets } from "../lib/secrets";
 
 /**
  * Patterns that commonly carry a secret inline in a shell command.
@@ -76,12 +77,18 @@ const REDACTIONS: Array<[RegExp, Replacement]> = [
   [/\b[0-9a-f]{40,}\b/gi, "«redacted-hex»"],
 ];
 
-/** Masks likely secrets in a command before it is persisted. */
+/**
+ * Masks likely secrets in a command before it is persisted.
+ *
+ * atuin's own credential formats run first. The heuristics below key on names
+ * and flags, so a bare vendor token (`ghp_…`, `sk-ant-…`) passed positionally
+ * went into the log whole; the upstream patterns recognise it by its shape.
+ */
 export function redactCommand(command: string): string {
   return REDACTIONS.reduce(
     (acc, [re, to]) =>
       typeof to === "string" ? acc.replace(re, to) : acc.replace(re, to),
-    command
+    maskSecrets(command)
   );
 }
 

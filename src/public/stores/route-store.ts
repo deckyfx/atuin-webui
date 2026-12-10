@@ -8,6 +8,7 @@ const SECTIONS = [
   "insights",
   "history",
   "prune",
+  "secrets",
   "audit",
   "doctor",
   "users",

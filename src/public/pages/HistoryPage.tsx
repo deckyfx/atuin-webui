@@ -1,8 +1,19 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Search, ChevronLeft, ChevronRight, Terminal, Trash2, X, AlertTriangle } from "lucide-react";
+import {
+  Search,
+  ChevronLeft,
+  ChevronRight,
+  Terminal,
+  Trash2,
+  X,
+  AlertTriangle,
+  ListTree,
+} from "lucide-react";
 import { useToastStore } from "../stores/toast-store";
 import { getJson, postJson, errorMessage, isAbort, isArray, hasNumber } from "../lib/http";
+import { highlightSegments } from "../lib/highlight";
 import { TableRegion } from "../components/TableRegion";
+import { SessionContext } from "../components/SessionContext";
 
 interface HistoryRow {
   id: string;
@@ -11,7 +22,10 @@ interface HistoryRow {
   exit: number;
   command: string;
   cwd: string;
+  session: string;
   hostname: string;
+  /** 1 human, 2 agent; null on a history.db without the column. */
+  authorKind: number | null;
 }
 
 interface HistoryPageData {
@@ -19,7 +33,11 @@ interface HistoryPageData {
   total: number;
   limit: number;
   offset: number;
+  capabilities?: { authorKind: boolean };
 }
+
+type SortKey = "time" | "duration";
+type AuthorKey = "" | "human" | "agent";
 
 /** atuin stores timestamps in nanoseconds. */
 function formatTime(ns: number): string {
@@ -31,13 +49,74 @@ function formatDuration(ns: number): string {
   return ms < 1000 ? `${ms.toFixed(0)}ms` : `${(ms / 1000).toFixed(1)}s`;
 }
 
+/**
+ * Local midnight of a `yyyy-mm-dd` date input, plus `days`, as epoch ms.
+ *
+ * Built from parts rather than `new Date("yyyy-mm-dd")`, which parses as UTC
+ * midnight and shifts the range by the user's offset — a "from today" filter
+ * west of Greenwich would include yesterday evening.
+ */
+function localDayStart(value: string, days = 0): number | undefined {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!m) return undefined;
+  return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + days).getTime();
+}
+
+/**
+ * True while the user is entering text, when single-key shortcuts must stay
+ * out of the way. A checkbox or button is not text entry: `j` on a focused
+ * row checkbox should still move.
+ */
+function isTyping(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  if (target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) return true;
+  if (target instanceof HTMLInputElement) {
+    return !["checkbox", "radio", "button", "submit", "reset"].includes(target.type);
+  }
+  return false;
+}
+
+/** The command with each occurrence of the search marked. Text nodes only:
+ *  a command is never parsed as markup. */
+function Highlighted({ text, query }: { text: string; query: string }) {
+  return (
+    <>
+      {highlightSegments(text, query).map((seg, i) =>
+        seg.match ? (
+          <mark key={i} className="rounded-sm bg-brand-soft text-brand">
+            {seg.text}
+          </mark>
+        ) : (
+          <React.Fragment key={i}>{seg.text}</React.Fragment>
+        )
+      )}
+    </>
+  );
+}
+
+const fieldClass =
+  "bg-raised border border-line rounded-lg px-3 py-2 text-sm text-ink placeholder-ink-subtle focus:outline-none focus:border-brand/60";
+
 export function HistoryPage() {
   const [data, setData] = useState<HistoryPageData | null>(null);
   const [search, setSearch] = useState("");
   const [host, setHost] = useState("");
   const [hosts, setHosts] = useState<Array<{ hostname: string; count: number }>>([]);
+  const [session, setSession] = useState("");
+  const [cwd, setCwd] = useState("");
+  const [fromDate, setFromDate] = useState("");
+  const [toDate, setToDate] = useState("");
+  const [sort, setSort] = useState<SortKey>("time");
+  const [author, setAuthor] = useState<AuthorKey>("");
   const [offset, setOffset] = useState(0);
   const [loading, setLoading] = useState(true);
+  /** The entry whose session context is open, or null. */
+  const [contextId, setContextId] = useState<string | null>(null);
+  /** Row holding the roving tab stop: the last one focused. */
+  const [activeRow, setActiveRow] = useState(0);
+  const rowRefs = useRef<Array<HTMLTableRowElement | null>>([]);
+  const searchRef = useRef<HTMLInputElement>(null);
   const [reloadKey, setReloadKey] = useState(0);
 
   // Selection is by command *string*, not row id: atuin deletes by query, so
@@ -72,6 +151,15 @@ export function HistoryPage() {
     const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
     if (search) params.set("search", search);
     if (host) params.set("hostname", host);
+    if (session.trim()) params.set("session", session.trim());
+    if (cwd) params.set("cwd", cwd);
+    const from = localDayStart(fromDate);
+    // Through the end of the chosen day: the server's bound is exclusive.
+    const to = localDayStart(toDate, 1);
+    if (from !== undefined) params.set("from", String(from));
+    if (to !== undefined) params.set("to", String(to));
+    if (sort !== "time") params.set("sort", sort);
+    if (author) params.set("author", author);
 
     // Debounce so typing does not fire a query per keystroke, and abort in
     // flight on the next change: without it a slow earlier request can resolve
@@ -89,6 +177,8 @@ export function HistoryPage() {
         .then((d) => {
           setData(d);
           setLoadError(null);
+          // New rows: a remembered index would point at a different command.
+          setActiveRow(0);
         })
         .catch((err) => {
           if (isAbort(err)) return;
@@ -108,7 +198,57 @@ export function HistoryPage() {
       clearTimeout(t);
       controller.abort();
     };
-  }, [search, host, offset, reloadKey]);
+  }, [search, host, session, cwd, fromDate, toDate, sort, author, offset, reloadKey]);
+
+  /** Wraps a filter setter so every change returns to the first page: the
+   *  old offset can lie past the end of the new result set. */
+  function filtering<T>(set: (v: T) => void): (v: T) => void {
+    return (v) => {
+      set(v);
+      setOffset(0);
+    };
+  }
+
+  const anyFilter = Boolean(session || cwd || fromDate || toDate || author || sort !== "time");
+  function clearFilters() {
+    setSession("");
+    setCwd("");
+    setFromDate("");
+    setToDate("");
+    setAuthor("");
+    setSort("time");
+    setOffset(0);
+  }
+
+  /** Moves row focus by `delta` from the focused row, clamped to the page. */
+  const moveRow = useCallback((delta: number) => {
+    const rows = rowRefs.current.filter((r): r is HTMLTableRowElement => r !== null);
+    if (rows.length === 0) return;
+    const current = rows.findIndex((r) => r.contains(document.activeElement));
+    // From nowhere, `j` lands on the first row and `k` stays there.
+    const next = current < 0 ? 0 : Math.min(Math.max(current + delta, 0), rows.length - 1);
+    rows[next]?.focus();
+  }, []);
+
+  // Page-level shortcuts. On document rather than the table so `/` works from
+  // anywhere on the page; ignored while typing, and while any modal dialog
+  // (the context view, the nav drawer) owns the keyboard.
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (isTyping(e.target)) return;
+      if (document.querySelector("dialog[open]")) return;
+      if (e.key === "/") {
+        e.preventDefault();
+        searchRef.current?.focus();
+      } else if (e.key === "j" || e.key === "k") {
+        e.preventDefault();
+        moveRow(e.key === "j" ? 1 : -1);
+      }
+    }
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [moveRow]);
 
   /**
    * Every selection change goes through here.
@@ -236,19 +376,23 @@ export function HistoryPage() {
         Plaintext, read directly from the client's history.db — no key required.
       </p>
 
-      <div className="flex gap-3 mb-5">
+      <div className="flex gap-3 mb-3">
         <div className="relative flex-1">
           <Search
             size={15}
             className="absolute left-3 top-1/2 -translate-y-1/2 text-ink-subtle pointer-events-none"
           />
           <input
+            ref={searchRef}
+            type="search"
             value={search}
             onChange={(e) => {
               setSearch(e.target.value);
               setOffset(0);
             }}
             placeholder="Search commands…"
+            aria-label="Search commands"
+            aria-keyshortcuts="/"
             className="w-full bg-raised border border-line rounded-lg pl-9 pr-4 py-2 text-sm text-ink placeholder-ink-subtle focus:outline-none focus:border-brand/60"
           />
         </div>
@@ -258,6 +402,7 @@ export function HistoryPage() {
             setHost(e.target.value);
             setOffset(0);
           }}
+          aria-label="Host"
           className="bg-raised border border-line rounded-lg px-3 py-2 text-sm text-ink"
         >
           <option value="">All hosts</option>
@@ -268,6 +413,97 @@ export function HistoryPage() {
           ))}
         </select>
       </div>
+
+      {/* Secondary filters. Labelled visibly, not by placeholder alone: a
+          placeholder disappears as soon as the field has a value. */}
+      <fieldset className="mb-3 flex flex-wrap items-end gap-3 text-xs text-ink-subtle">
+        <legend className="sr-only">More filters</legend>
+        <label className="flex flex-col gap-1">
+          Session id
+          <input
+            value={session}
+            onChange={(e) => filtering(setSession)(e.target.value)}
+            placeholder="any"
+            spellCheck={false}
+            className={`${fieldClass} w-48 font-mono text-xs`}
+          />
+        </label>
+        <label className="flex flex-col gap-1">
+          Directory starts with
+          <input
+            value={cwd}
+            onChange={(e) => filtering(setCwd)(e.target.value)}
+            placeholder="/home/…"
+            spellCheck={false}
+            className={`${fieldClass} w-56 font-mono text-xs`}
+          />
+        </label>
+        <label className="flex flex-col gap-1">
+          From
+          <input
+            type="date"
+            value={fromDate}
+            max={toDate || undefined}
+            onChange={(e) => filtering(setFromDate)(e.target.value)}
+            className={fieldClass}
+          />
+        </label>
+        <label className="flex flex-col gap-1">
+          To
+          <input
+            type="date"
+            value={toDate}
+            min={fromDate || undefined}
+            onChange={(e) => filtering(setToDate)(e.target.value)}
+            className={fieldClass}
+          />
+        </label>
+        {data?.capabilities?.authorKind && (
+          <label className="flex flex-col gap-1">
+            Author
+            <select
+              value={author}
+              onChange={(e) => filtering(setAuthor)(e.target.value as AuthorKey)}
+              className={fieldClass}
+            >
+              <option value="">Anyone</option>
+              <option value="human">Human</option>
+              <option value="agent">Agent</option>
+            </select>
+          </label>
+        )}
+        <label className="flex flex-col gap-1">
+          Sort
+          <select
+            value={sort}
+            onChange={(e) => filtering(setSort)(e.target.value as SortKey)}
+            className={fieldClass}
+          >
+            <option value="time">Newest first</option>
+            <option value="duration">Longest running first</option>
+          </select>
+        </label>
+        {anyFilter && (
+          <button
+            type="button"
+            onClick={clearFilters}
+            className="rounded-lg px-2 py-2 text-xs text-ink-muted hover:bg-hover hover:text-ink"
+          >
+            Clear filters
+          </button>
+        )}
+      </fieldset>
+
+      {/* Discoverable without a help page, and in the DOM rather than a
+          tooltip so it is read in order with the controls it describes. */}
+      <p className="mb-5 text-xs text-ink-subtle">
+        <span className="sr-only">Keyboard shortcuts: </span>
+        <kbd className="rounded border border-line bg-raised px-1 font-mono">/</kbd> search ·{" "}
+        <kbd className="rounded border border-line bg-raised px-1 font-mono">j</kbd>{" "}
+        <kbd className="rounded border border-line bg-raised px-1 font-mono">k</kbd> move between rows ·{" "}
+        <kbd className="rounded border border-line bg-raised px-1 font-mono">Enter</kbd> show the
+        row's session context
+      </p>
 
       {/* Selection toolbar. Sticky so the action stays reachable while
           scrolling a long page of results. */}
@@ -357,7 +593,7 @@ export function HistoryPage() {
               <th className="text-left px-4 py-3 font-medium w-44">When</th>
               <th className="text-right px-4 py-3 font-medium w-24">Took</th>
               <th className="text-right px-4 py-3 font-medium w-16">Exit</th>
-              <th className="w-12"><span className="sr-only">Actions</span></th>
+              <th className="w-20"><span className="sr-only">Actions</span></th>
             </tr>
           </thead>
           <tbody className="divide-y divide-line">
@@ -383,12 +619,30 @@ export function HistoryPage() {
               </tr>
             )}
             {!loading &&
-              data?.rows.map((row) => {
+              data?.rows.map((row, i) => {
                 const isSelected = selected.has(row.command);
                 return (
                   <tr
                     key={row.id}
-                    className={isSelected ? "bg-warn-soft/40" : "hover:bg-hover"}
+                    ref={(el) => {
+                      rowRefs.current[i] = el;
+                    }}
+                    // Roving tab stop: one row is in the tab order, so Tab
+                    // reaches the table once and j/k move within it.
+                    tabIndex={i === activeRow ? 0 : -1}
+                    onFocus={() => setActiveRow(i)}
+                    onKeyDown={(e) => {
+                      // Only on the row itself: Enter on the checkbox or a
+                      // button inside it keeps its own meaning.
+                      if (e.key === "Enter" && e.target === e.currentTarget) {
+                        e.preventDefault();
+                        setContextId(row.id);
+                      }
+                    }}
+                    aria-label={`${row.command.slice(0, 80)}, ${formatTime(row.timestamp)}`}
+                    className={`focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-brand ${
+                      isSelected ? "bg-warn-soft/40" : "hover:bg-hover"
+                    }`}
                   >
                     <td className="px-3 py-2.5 align-top">
                       <input
@@ -404,7 +658,7 @@ export function HistoryPage() {
                         className="block text-ink font-mono text-xs break-all line-clamp-2"
                         title={row.command}
                       >
-                        {row.command}
+                        <Highlighted text={row.command} query={search} />
                       </code>
                       <p className="text-ink-subtle text-xs mt-0.5 truncate">{row.cwd}</p>
                     </td>
@@ -424,7 +678,15 @@ export function HistoryPage() {
                         {row.exit}
                       </span>
                     </td>
-                    <td className="px-2 py-2.5 text-right">
+                    <td className="px-2 py-2.5 text-right whitespace-nowrap">
+                      <button
+                        onClick={() => setContextId(row.id)}
+                        aria-label="Show session context"
+                        title="Commands before and after this one in the same session"
+                        className="rounded-md p-1.5 text-ink-subtle hover:text-ink hover:bg-hover"
+                      >
+                        <ListTree size={14} />
+                      </button>
                       <button
                         onClick={() => {
                           changeSelection(() => new Set([row.command]));
@@ -469,6 +731,18 @@ export function HistoryPage() {
           </button>
         </div>
       )}
+
+      <SessionContext
+        entryId={contextId}
+        onClose={() => setContextId(null)}
+        onFilterSession={(id) => {
+          // The search is cleared too: left in place it would show only the
+          // session's matching commands, not the session.
+          setSearch("");
+          setSession(id);
+          setOffset(0);
+        }}
+      />
     </div>
   );
 }

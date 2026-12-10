@@ -1,0 +1,135 @@
+import { describe, expect, test } from "bun:test";
+import { sql } from "drizzle-orm";
+import { historyCapabilities, searchHistory, sessionContext } from "../history-query";
+import { historyFixture } from "./history-fixture";
+import type { FixtureRow } from "./history-fixture";
+
+const DAY = 86_400_000;
+const T0 = Date.UTC(2026, 5, 1, 12); // 2026-06-01 12:00 UTC
+
+const ROWS: FixtureRow[] = [
+  { id: "a1", at: T0, command: "git status", session: "s1", cwd: "/home/u/proj", authorKind: 1 },
+  { id: "a2", at: T0 + 1000, command: "make build", session: "s1", cwd: "/home/u/proj", duration: 9e9, authorKind: 1 },
+  { id: "a3", at: T0 + 2000, command: "my_var=1 ./run.sh", session: "s1", cwd: "/home/u/proj_x", authorKind: 2 },
+  { id: "a4", at: T0 + 3000, command: "myXvar --help", session: "s1", cwd: "/home/u/projXy", authorKind: 2 },
+  { id: "a5", at: T0 + 4000, command: "GIT push", session: "s1", cwd: "/home/u/proj", authorKind: 1 },
+  { id: "b1", at: T0 + DAY, command: "ls", session: "s2", hostname: "other:u", authorKind: 1 },
+  { id: "b2", at: T0 + 2 * DAY, command: "git log", session: "s2", hostname: "other:u", authorKind: 2 },
+  { id: "x1", at: T0 + 2500, command: "rm secret.txt", session: "s1", deleted: true, authorKind: 1 },
+];
+
+/** Both schema generations run the same assertions: the filters must not
+ *  depend on columns an older client lacks. */
+for (const modern of [true, false]) {
+  const label = modern ? "with author_kind" : "without author_kind (older client)";
+
+  describe(`searchHistory ${label}`, () => {
+    const db = historyFixture(ROWS, modern);
+    const ids = async (q: Parameters<typeof searchHistory>[1]) =>
+      (await searchHistory(db, q)).rows.map((r) => r.id);
+
+    test("reports which optional columns exist", () => {
+      expect(historyCapabilities(db).authorKind).toBe(modern);
+    });
+
+    test("lists live rows newest first and never selects absent columns", async () => {
+      const page = await searchHistory(db, {});
+      expect(page.total).toBe(7);
+      expect(page.rows.map((r) => r.id)).toEqual(["b2", "b1", "a5", "a4", "a3", "a2", "a1"]);
+      expect(page.capabilities.authorKind).toBe(modern);
+      expect(page.rows[0]?.authorKind).toBe(modern ? 2 : null);
+    });
+
+    test("search is a literal, ASCII case-insensitive substring", async () => {
+      expect(await ids({ search: "git" })).toEqual(["b2", "a5", "a1"]);
+      // `_` is a LIKE wildcard; here it must only match itself.
+      expect(await ids({ search: "my_var" })).toEqual(["a3"]);
+    });
+
+    test("filters by session", async () => {
+      expect(await ids({ session: "s2" })).toEqual(["b2", "b1"]);
+    });
+
+    test("cwd prefix is literal, not a LIKE pattern", async () => {
+      expect(await ids({ cwdPrefix: "/home/u/proj_" })).toEqual(["a3"]);
+      expect(await ids({ cwdPrefix: "/home/u/proj" })).toEqual(["a5", "a4", "a3", "a2", "a1"]);
+    });
+
+    test("date range: from inclusive, to exclusive", async () => {
+      expect(await ids({ from: T0 + DAY })).toEqual(["b2", "b1"]);
+      expect(await ids({ from: T0 + DAY, to: T0 + 2 * DAY })).toEqual(["b1"]);
+      expect(await ids({ to: T0 + 1000 })).toEqual(["a1"]);
+    });
+
+    test("sorts by duration, longest first", async () => {
+      expect((await ids({ sort: "duration" }))[0]).toBe("a2");
+    });
+
+    test("author filter applies only where the column exists", async () => {
+      const agent = await ids({ author: "agent" });
+      if (modern) expect(agent).toEqual(["b2", "a4", "a3"]);
+      // Ignored, not an error: an old link carrying it must still load.
+      else expect(agent).toHaveLength(7);
+    });
+
+    test("filters combine", async () => {
+      expect(await ids({ search: "git", session: "s1", cwdPrefix: "/home/u/proj" })).toEqual([
+        "a5",
+        "a1",
+      ]);
+    });
+
+    test("pagination is stable and clamped", async () => {
+      const page = await searchHistory(db, { limit: 2, offset: 2 });
+      expect(page.rows.map((r) => r.id)).toEqual(["a5", "a4"]);
+      expect((await searchHistory(db, { limit: -5, offset: -1 })).limit).toBe(1);
+    });
+  });
+
+  describe(`sessionContext ${label}`, () => {
+    const db = historyFixture(ROWS, modern);
+
+    test("returns neighbours in the same session and host, oldest first", async () => {
+      const ctx = await sessionContext(db, "a3", 10);
+      expect(ctx?.anchor.id).toBe("a3");
+      // The deleted x1 sits between a3 and a4 in time and must not appear.
+      expect(ctx?.before.map((r) => r.id)).toEqual(["a1", "a2"]);
+      expect(ctx?.after.map((r) => r.id)).toEqual(["a4", "a5"]);
+    });
+
+    test("is bounded by n on each side", async () => {
+      const ctx = await sessionContext(db, "a3", 1);
+      expect(ctx?.before.map((r) => r.id)).toEqual(["a2"]);
+      expect(ctx?.after.map((r) => r.id)).toEqual(["a4"]);
+    });
+
+    test("never crosses into another session or host", async () => {
+      const ctx = await sessionContext(db, "b1", 10);
+      expect(ctx?.before).toEqual([]);
+      expect(ctx?.after.map((r) => r.id)).toEqual(["b2"]);
+    });
+
+    test("null for a missing or deleted entry", async () => {
+      expect(await sessionContext(db, "nope", 5)).toBeNull();
+      expect(await sessionContext(db, "x1", 5)).toBeNull();
+    });
+  });
+}
+
+describe("sessionContext with nanosecond-adjacent timestamps", () => {
+  test("neighbours a few ns apart land on the right side", async () => {
+    // Beyond 2^53 a double cannot tell these apart; compared in JS the
+    // anchor would appear in its own neighbour list.
+    const db = historyFixture([], true);
+    const base = 1_780_000_000_000_000_123n;
+    db.run(
+      sql.raw(`insert into history (id, timestamp, duration, exit, command, cwd, session, hostname)
+       values ('n1', ${base}, 0, 0, 'one', '/', 's', 'h'),
+              ('n2', ${base + 1n}, 0, 0, 'two', '/', 's', 'h'),
+              ('n3', ${base + 2n}, 0, 0, 'three', '/', 's', 'h')`)
+    );
+    const ctx = await sessionContext(db, "n2", 5);
+    expect(ctx?.before.map((r) => r.id)).toEqual(["n1"]);
+    expect(ctx?.after.map((r) => r.id)).toEqual(["n3"]);
+  });
+});
