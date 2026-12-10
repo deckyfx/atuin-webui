@@ -144,7 +144,16 @@ export function readDbUriFromToml(text: string): string | null {
   return value.trim() ? value : null;
 }
 
-/** Whether two db URIs name the same database (`?mode=rwc` and the like aside). */
+/**
+ * Whether two db URIs name the same database, compared literally after
+ * parseDbUri (which drops query options such as `?mode=rwc`).
+ *
+ * Deliberately no path normalisation. Every "harmless" rewrite turned out to
+ * have a case where it is not: `..` after a symlink, a `//` UNC root, a
+ * trailing `/` that demands a directory. A literal comparison has no such
+ * case; its only cost is that two spellings of one file are refused as a
+ * conflict, which the operator fixes by writing them the same way.
+ */
 function sameDatabase(a: string, b: string): boolean {
   return JSON.stringify(parseDbUri(a)) === JSON.stringify(parseDbUri(b));
 }

@@ -202,4 +202,26 @@ describe("locateServerDb precedence", () => {
       source: "ATUIN_DB_URI",
     });
   });
+
+  test("paths are compared literally: any other spelling is a conflict", () => {
+    // No normalisation, on purpose -- see sameDatabase. The operator resolves
+    // this by writing both settings the same way.
+    const env = { ATUIN_DB_URI: "sqlite:///config/atuin.db", ATUIN_SERVER_CONFIG_DIR: "/config" };
+    for (const spelling of ["/config/./atuin.db", "/config//atuin.db", "/config/atuin.db/"]) {
+      const fs = fakeFs({ "/config/server.toml": `db_uri = "sqlite://${spelling}"` });
+      expect(locateServerDb(env, fs).kind).toBe("unsupported");
+    }
+  });
+
+  test("a different root stays a conflict: //nas is a network path, not /nas", () => {
+    const fs = fakeFs({ "/config/server.toml": 'db_uri = "sqlite:///nas/share/atuin.db"' });
+    const env = { ATUIN_DB_URI: "sqlite:////nas/share/atuin.db", ATUIN_SERVER_CONFIG_DIR: "/config" };
+    expect(locateServerDb(env, fs).kind).toBe("unsupported");
+  });
+
+  test("a `..` spelling stays a conflict: after a symlink it is another file", () => {
+    const fs = fakeFs({ "/config/server.toml": 'db_uri = "sqlite:///config/link/../atuin.db"' });
+    const env = { ATUIN_DB_URI: "sqlite:///config/atuin.db", ATUIN_SERVER_CONFIG_DIR: "/config" };
+    expect(locateServerDb(env, fs).kind).toBe("unsupported");
+  });
 });
