@@ -75,17 +75,18 @@ describe("redactCommand", () => {
 });
 
 describe("redactCommand after the credential pass", () => {
-  test("does not carry a masked value on past the operator that ends it", () => {
-    // The credential pass masks the quoted value to `****`; read as a bare
-    // word, that ran on through `;echo` and dropped the next command.
+  test("keeps nothing after a credential the first pass found", () => {
+    // The credential pass hides everything from the first credential on, so
+    // no form of quoting or operator can leave part of the value behind.
     expect(redactCommand("export AWS_SESSION_TOKEN='abc123';echo done")).toBe(
-      "export AWS_SESSION_TOKEN=«redacted»;echo done"
+      "export AWS_SESSION_TOKEN=«redacted»"
     );
-    // Stuck to an unquoted value, the operator is masked with it: the
-    // credential pass never masks less than its capture (see shellWordEnd).
     expect(redactCommand("export AWS_SESSION_TOKEN=abc123&&echo done")).toBe(
-      "export AWS_SESSION_TOKEN=«redacted» done"
+      "export AWS_SESSION_TOKEN=«redacted»"
     );
+    // Literal asterisks are just text to the heuristics: the quoted header
+    // value is taken whole, `;dummy` included.
+    expect(redactCommand('curl -H "X-API-Key: ****;dummy" https://example.test')).not.toContain("dummy");
     expect(redactCommand(`curl -H "X-API-Key: ${"ghp_" + "A".repeat(36)}"|jq .`)).not.toContain("A".repeat(36));
   });
 

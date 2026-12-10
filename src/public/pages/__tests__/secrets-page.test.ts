@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { describeDelete, dropsConfirmation, groupClickAdds, MAX_SELECTION, selectGroup } from "../SecretsPage";
+import { describeDelete, groupClickAdds, MAX_SELECTION, selectGroup } from "../SecretsPage";
+import { dropsConfirmation } from "../../lib/batch-delete";
 import { HttpError } from "../../lib/http";
 
 describe("group selection", () => {

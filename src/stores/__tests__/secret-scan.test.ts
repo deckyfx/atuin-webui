@@ -1,4 +1,5 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import { ExactDelete } from "../../services/exact-delete";
 import { SecretStore } from "../secret-store";
 import { historyFixture } from "./history-fixture";
 
@@ -40,7 +41,7 @@ describe("SecretStore.scan", () => {
     // Not even a recognisable fragment of either token.
     expect(payload).not.toContain("R2kkVxN31Pi");
     expect(payload).not.toContain("pNNwXXu7s1");
-    expect(payload).toContain("git clone https://****@github.com/o/r");
+    expect(payload).toContain('"masked":"git clone https://****"');
   });
 
   test("ids are history entry ids, resolvable only while they hold a secret", async () => {
@@ -76,7 +77,8 @@ describe("SecretStore.scan", () => {
     for (const payload of [scanJson, previewJson]) {
       expect(payload).not.toContain(gh);
       expect(payload).not.toContain(aws);
-      expect(payload).toContain("git push https://****@x && aws --key ****");
+      // Masked from the first credential on, which hides the second as well.
+      expect(payload).toContain('"masked":"git push https://****"');
     }
   });
 
@@ -148,9 +150,7 @@ describe("SecretStore.preview, a command that cannot be counted", () => {
     const payload = JSON.stringify(preview);
     expect(payload).not.toContain(token);
     expect(payload).not.toContain("ZZZZZZZZZZ");
-    expect(preview.items.find((i) => i.id === "l1")?.masked).toStartWith(
-      'curl -H "Authorization: token ****"'
-    );
+    expect(preview.items.find((i) => i.id === "l1")?.masked).toBe('curl -H "Authorization: token ****');
   });
 
   test("counts as blocked in the fingerprint, not as deletable", async () => {
@@ -159,5 +159,25 @@ describe("SecretStore.preview, a command that cannot be counted", () => {
     // Same deletable scope, but the confirmation still binds the refused id.
     expect([withLong.total, withLong.deletable]).toEqual([without.total, without.deletable]);
     expect(withLong.fingerprint).not.toBe(without.fingerprint);
+  });
+});
+
+describe("SecretStore.preview, a command gone between resolving and counting it", () => {
+  test("is reported missing, not offered for deletion", async () => {
+    // A sync removes the last copy after resolve() found it live and before
+    // its scope is counted: nothing is left to delete.
+    const scope = spyOn(ExactDelete, "scope").mockImplementation(async () => ({
+      matched: 0,
+      overmatches: 0,
+    }));
+    try {
+      const { preview, deletable } = await SecretStore.preview(["n1"], db());
+      expect(deletable).toEqual([]);
+      expect(preview.deletable).toBe(0);
+      expect(preview.items).toEqual([]);
+      expect(preview.missing).toEqual(["n1"]);
+    } finally {
+      scope.mockRestore();
+    }
   });
 });

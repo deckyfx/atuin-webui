@@ -292,6 +292,19 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .post(
     "/history/delete-batch",
     async ({ body, set }) => {
+      // Counts, when sent, must cover every command: one left out would be
+      // deleted at whatever size it has grown to, which is the very thing
+      // sending them is meant to prevent.
+      if (body.expected) {
+        const counted = new Set(body.expected.map((e) => e.command));
+        const uncounted = body.commands.filter((c) => !counted.has(c)).length;
+        if (uncounted > 0) {
+          set.status = 422;
+          return {
+            message: `${uncounted} of the commands have no previewed count. Preview again before deleting.`,
+          };
+        }
+      }
       // Sequential rather than parallel: each delete appends to the record
       // store, and concurrent writers would contend on the same sqlite file.
       const auditId = await AuditStore.begin({
@@ -303,7 +316,14 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
 
       // Scope check, overmatch refusal and the CLI delete live in ExactDelete,
       // shared with the secret scanner so both run the same guard.
-      const { results, removedRows } = await ExactDelete.run(body.commands);
+      // The counts the user confirmed, when the page sends them (History
+      // does; the Analysis purges, which never show per-command counts, do
+      // not). run() then skips a command whose scope moved since the preview,
+      // so a copy synced in after it was shown is not deleted unseen.
+      const { results, removedRows } = await ExactDelete.run(
+        body.commands,
+        body.expected ? { expected: new Map(body.expected.map((e) => [e.command, e.total])) } : {}
+      );
 
       // `ok` with nothing removed is a command that was already gone: not a
       // refusal (deleting it again is a no-op), and not a deletion this
@@ -324,11 +344,20 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         ].join("\n"),
       });
 
+      // As /secrets/delete: atuin failed partway through at least one delete,
+      // so some entries may be gone and the counts the caller confirmed no
+      // longer describe history.db. Set on every answer, partial or not, so a
+      // caller drops its confirmation and previews again rather than
+      // resubmitting. The counts of what did complete are kept beside it.
+      const uncertain = refused.some((r) => r.outcomeUnknown === true);
       const payload = {
         deleted,
         alreadyGone,
         removedRows,
+        // Each with ExactDelete's own reason: an overmatch, a count atuin and
+        // history.db disagree on, a scope that moved, or a failed CLI run.
         refused,
+        outcomeUnknown: uncertain,
         total: body.commands.length,
       };
       // `results` always has an entry here: the body requires at least one
@@ -337,14 +366,31 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         // Every command was refused: a 2xx here reads as "done" to anything
         // checking the status line, which is how /dedup already behaves. A
         // batch that was all already gone is not that: there is nothing left
-        // to do, so it answers 2xx with `deleted` 0.
+        // to do, so it answers 2xx with `deleted` 0. Not "nothing was
+        // deleted" when atuin failed mid-run: that may be untrue.
         set.status = 500;
+        const lead = uncertain
+          ? "No delete completed, but atuin may have removed some entries."
+          : "Nothing was deleted.";
+        // One reason when one stands out; the per-command reasons are in
+        // `refused` either way.
+        const detail =
+          refused.find((r) => r.outcomeUnknown)?.message ??
+          (refused.length === 1
+            ? (refused[0]?.message ?? "")
+            : `None of the ${refused.length} commands could be deleted.`);
+        return { ...payload, message: `${lead} ${detail}`.trim() };
       }
       return payload;
     },
     {
       body: t.Object({
         commands: t.Array(t.String({ minLength: 1 }), { minItems: 1, maxItems: MAX_COMMAND_BATCH }),
+        expected: t.Optional(
+          t.Array(t.Object({ command: t.String({ minLength: 1 }), total: t.Integer({ minimum: 0 }) }), {
+            maxItems: MAX_COMMAND_BATCH,
+          })
+        ),
       }),
     }
   )

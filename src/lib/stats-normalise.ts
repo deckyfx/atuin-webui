@@ -5,12 +5,18 @@
  * `split_common_prefix`, `split_at_pipe`, `strip_leading_env_vars`, `is_ignored`,
  * `compute`) and the `[stats]` defaults in `crates/atuin-client/src/settings.rs`.
  *
- * Ported from atuin v18.25.0, unchanged through v18.27.0. Clients before
- * 18.25 count differently in two places: `make |& tee log` counts `&` rather
- * than `tee`, and of two equally long `common_subcommands` the first listed
- * wins rather than the last. That includes 18.23.0, the dashboard's default
- * ATUIN_VERSION — but that binary only runs the dashboard's own CLI work, not
- * these counts, so it is not what a user's `atuin stats` is compared with.
+ * Ported from atuin v18.27.0. Older clients count differently in places:
+ *
+ * - before v18.25.0, `make |& tee log` counts `&` rather than `tee`;
+ * - before v18.27.0, commands with equal counts are in no defined order
+ *   (`sort_unstable_by_key` on the count alone), so which of them survive the
+ *   limit can differ from the name order used here. (v18.27.0 also rewrote the
+ *   `common_subcommands` match; two equally long matches are the same string,
+ *   so which of them wins changes nothing.)
+ *
+ * That includes 18.23.0, the dashboard's default ATUIN_VERSION — but that
+ * binary only runs the dashboard's own CLI work, not these counts, so it is
+ * not what a user's `atuin stats` is compared with.
  *
  * The point of porting rather than approximating is that the dashboard's "most
  * run" list and the user's own `atuin stats` output should agree. Two quirks
@@ -467,9 +473,10 @@ export function computeTopCommands(
   }
 
   // Ties by name, so the order is stable between loads (upstream does the
-  // same). By code point, as Rust orders strings (UTF-8 bytes): `<` compares
-  // UTF-16 units, which put an emoji before `ｇit` and changed which of two
-  // tied commands survived the limit.
+  // same from v18.27.0; earlier releases leave ties unordered). By code
+  // point, as Rust orders strings (UTF-8 bytes): `<` compares UTF-16 units,
+  // which put an emoji before `ｇit` and changed which of two tied commands
+  // survived the limit.
   const top = [...counts]
     .map(([command, count]) => ({ command, count }))
     .sort((a, b) => b.count - a.count || compareCodePoints(a.command, b.command))

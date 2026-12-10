@@ -1,8 +1,31 @@
-import { and, isNull, sql } from "drizzle-orm";
-import { AtuinCli, type PreviewResult, type SearchRule } from "./atuin-cli";
+import { and, eq, isNull, sql } from "drizzle-orm";
+import { AtuinCli, type SearchRule } from "./atuin-cli";
+import { maskSecrets } from "../lib/secrets";
 import { getHistoryDb } from "../db/history";
 import { clientHistory } from "../db/history-schema";
 import type { HistoryDb } from "../stores/history-query";
+
+/**
+ * Text bound for a response or the audit log about `command`, with the
+ * command's own text replaced and the rest masked: the command is often the
+ * very credential being cleaned up, and atuin's or a library's messages can
+ * repeat it.
+ */
+function safeText(text: string, command: string): string {
+  return maskSecrets(command ? text.split(command).join("<command>") : text);
+}
+
+/**
+ * An error's text, safe as {@link safeText} is. A SQLite error's message
+ * includes the statement's bound values, so only its code is kept.
+ */
+function reasonOf(err: unknown, command: string): string {
+  if (err instanceof Error && err.name === "SQLiteError") {
+    const code = (err as Error & { code?: unknown }).code;
+    return `Database error${typeof code === "string" ? ` ${code}` : ""}.`;
+  }
+  return safeText(err instanceof Error ? err.message : String(err), command);
+}
 
 /**
  * Most commands one preview or delete may name, on the Secrets page and the
@@ -117,6 +140,18 @@ export class ExactDelete {
   }
 
   /**
+   * The ids of the live entries whose command is exactly `command`, byte for
+   * byte: the rows {@link scope} counts as `matched`.
+   */
+  private static async exactIds(command: string, db: HistoryDb = getHistoryDb()): Promise<Set<string>> {
+    const found = await db
+      .select({ id: clientHistory.id })
+      .from(clientHistory)
+      .where(and(isNull(clientHistory.deletedAt), eq(clientHistory.command, command)));
+    return new Set(found.map((r) => r.id));
+  }
+
+  /**
    * Deletes each command, sequentially, re-checking its scope immediately
    * before.
    *
@@ -164,9 +199,7 @@ export class ExactDelete {
           command,
           ok: false,
           removed: 0,
-          message: `Skipped: could not establish scope. ${
-            err instanceof Error ? err.message : ""
-          }`.trim(),
+          message: `Skipped: could not establish scope. ${reasonOf(err, command)}`,
         });
         continue;
       }
@@ -219,39 +252,59 @@ export class ExactDelete {
       // separator), so atuin's own count for the same query is compared
       // instead. It catches anything else that narrows or redirects the CLI's
       // search too, such as a different database.
-      let cli: PreviewResult;
+      let cliIds: string[];
       try {
-        cli = await AtuinCli.previewDelete(rule);
+        cliIds = await AtuinCli.previewDeleteIds(rule);
       } catch (err) {
         results.push({
           command,
           ok: false,
           removed: 0,
-          message: `Skipped: could not confirm atuin's scope. ${
-            err instanceof Error ? err.message : ""
-          }`.trim(),
+          message: `Skipped: could not confirm atuin's scope. ${reasonOf(err, command)}`,
         });
         continue;
       }
-      const cliMatched = cli.total;
-      // The commands too, not only how many: between the scope read and this
-      // preview a sync can swap the counted row for a longer one (`cmd` gone,
-      // `cmd --help` in), leaving the count equal and the target different.
-      // `unique` is over every match, so 1 plus the sample is the whole set.
-      // Compared trimmed: `--cmd-only` prints the command trimmed, so a stored
-      // `printf foo\ ` comes back as `printf foo\` and would never match.
-      // Trimming cannot hide a different target: any longer command the
-      // prefix reaches is already an overmatch in the scope above.
-      if (cliMatched > 0 && (cli.unique !== 1 || cli.sample[0]?.trim() !== command.trim())) {
+      // Which rows, not only how many: between the scope read and that preview
+      // a sync can swap a counted row for another the prefix reaches (`cmd`
+      // gone, `cmd ` in), leaving the count equal and the target different.
+      // Row ids rather than commands, because atuin prints commands trimmed
+      // and `cmd ` would come back as `cmd`. Re-read after the preview so the
+      // ids are compared against what history.db holds now.
+      let exactNow: Set<string>;
+      try {
+        exactNow = await this.exactIds(command, options.db);
+      } catch (err) {
+        results.push({
+          command,
+          ok: false,
+          removed: 0,
+          message: `Skipped: could not re-read history.db. ${reasonOf(err, command)}`,
+        });
+        continue;
+      }
+      if (cliIds.some((id) => !exactNow.has(id))) {
         results.push({
           command,
           ok: false,
           removed: 0,
           scopeChanged: true,
-          message: "Skipped: atuin's search now matches other commands too. Preview again.",
+          message: "Skipped: atuin's search now matches entries other than this command. Preview again.",
         });
         continue;
       }
+      if (exactNow.size !== scope.matched) {
+        // Drift, not configuration: the count check below would otherwise
+        // blame config.toml for a copy that arrived (or left) meanwhile.
+        results.push({
+          command,
+          ok: false,
+          removed: 0,
+          scopeChanged: true,
+          message: `Skipped: ${exactNow.size} entries now, ${scope.matched} moments ago. Preview again.`,
+        });
+        continue;
+      }
+      const cliMatched = cliIds.length;
       if (cliMatched !== scope.matched) {
         results.push({
           command,
@@ -312,7 +365,7 @@ export class ExactDelete {
             await this.unknownOutcome(
               command,
               scope.matched,
-              (res.stderr || "").trim() || `atuin exited ${res.exitCode}.`,
+              safeText((res.stderr || "").trim(), command) || `atuin exited ${res.exitCode}.`,
               options.db
             )
           );
@@ -325,7 +378,7 @@ export class ExactDelete {
           await this.unknownOutcome(
             command,
             scope.matched,
-            `The delete raised ${err instanceof Error ? err.message : String(err)}`,
+            `The delete raised ${reasonOf(err, command)}`,
             options.db
           )
         );

@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { ACCENT, GRID } from "./viz";
+import { ACCENT, GRID, gridTicks, shownColumn } from "./viz";
 
 interface Point {
   day: string;
@@ -19,7 +19,10 @@ interface Props {
  * is recessive; hover carries the exact values.
  */
 export function ActivityChart({ data, height = 160 }: Props) {
+  // Tracked apart so the pointer leaving the plot falls back to the column
+  // that still has keyboard focus; see shownColumn.
   const [hover, setHover] = useState<number | null>(null);
+  const [focus, setFocus] = useState<number | null>(null);
 
   if (data.length === 0) {
     return (
@@ -39,18 +42,14 @@ export function ActivityChart({ data, height = 160 }: Props) {
   const GAP = 0.5;
   const slot = 100 / data.length;
   const barW = Math.max(slot - GAP, 0.5);
-  const active = hover === null ? null : data[hover];
+  const shown = shownColumn(hover, focus);
+  const active = shown === null ? null : data[shown];
 
   // Gridlines sit at these fractions of the plot area; label them so the
   // magnitude is readable without hovering. An unlabelled gridline is chart
   // junk: it implies a scale it never states.
   const PLOT = 0.86;
-  // Keyed by position, not value: with max = 1 both ticks round to the same
-  // number and React sees duplicate keys.
-  const ticks = [
-    { id: "top", value: max, top: (1 - PLOT) * height },
-    { id: "mid", value: Math.round(max / 2), top: (1 - PLOT / 2) * height },
-  ];
+  const ticks = gridTicks(max, height, PLOT);
 
   return (
     <div className="relative pl-10">
@@ -60,7 +59,7 @@ export function ActivityChart({ data, height = 160 }: Props) {
           className="absolute left-0 -translate-y-1/2 text-[10px] tabular-nums text-ink-subtle"
           style={{ top: t.top }}
         >
-          {t.value.toLocaleString()}
+          {t.label}
         </span>
       ))}
       {/* Baseline + two recessive gridlines; no chart junk beyond that. */}
@@ -89,7 +88,7 @@ export function ActivityChart({ data, height = 160 }: Props) {
         {data.map((d, i) => {
           const h = Math.max((d.count / max) * height * PLOT, d.count > 0 ? 2 : 0);
           const x = i * slot;
-          const isHover = hover === i;
+          const isShown = shown === i;
           return (
             <g key={d.day}>
               {/* Hit target spans the full slot height, larger than the mark. */}
@@ -106,8 +105,8 @@ export function ActivityChart({ data, height = 160 }: Props) {
                 aria-label={`${d.day}: ${d.count.toLocaleString()} commands`}
                 onMouseEnter={() => setHover(i)}
                 onMouseLeave={() => setHover(null)}
-                onFocus={() => setHover(i)}
-                onBlur={() => setHover(null)}
+                onFocus={() => setFocus(i)}
+                onBlur={() => setFocus(null)}
               />
               <rect
                 x={x}
@@ -116,7 +115,7 @@ export function ActivityChart({ data, height = 160 }: Props) {
                 height={h}
                 rx={1.5}
                 style={{ fill: ACCENT }}
-                opacity={hover === null || isHover ? 1 : 0.45}
+                opacity={shown === null || isShown ? 1 : 0.45}
                 pointerEvents="none"
               />
             </g>

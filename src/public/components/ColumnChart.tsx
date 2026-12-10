@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { ACCENT, GRID } from "./viz";
+import { ACCENT, GRID, gridTicks, shownColumn } from "./viz";
 
 /** One column. */
 export interface Column {
@@ -30,7 +30,10 @@ interface Props {
  * buckets here are not always days.
  */
 export function ColumnChart({ columns, label, height = 160, emptyText = "Nothing recorded." }: Props) {
+  // Tracked apart so the pointer leaving the plot falls back to the column
+  // that still has keyboard focus; see shownColumn.
   const [hover, setHover] = useState<number | null>(null);
+  const [focus, setFocus] = useState<number | null>(null);
 
   if (columns.every((c) => c.value === 0)) {
     return (
@@ -45,11 +48,9 @@ export function ColumnChart({ columns, label, height = 160, emptyText = "Nothing
   const slot = 100 / columns.length;
   const barW = Math.max(slot - GAP, 0.5);
   const PLOT = 0.86;
-  const ticks = [
-    { id: "top", value: max, top: (1 - PLOT) * height },
-    { id: "mid", value: Math.round(max / 2), top: (1 - PLOT / 2) * height },
-  ];
-  const active = hover === null ? null : columns[hover];
+  const ticks = gridTicks(max, height, PLOT);
+  const shown = shownColumn(hover, focus);
+  const active = shown === null ? null : columns[shown];
 
   return (
     <div className="relative pl-10">
@@ -59,7 +60,7 @@ export function ColumnChart({ columns, label, height = 160, emptyText = "Nothing
           className="absolute left-0 -translate-y-1/2 text-[10px] tabular-nums text-ink-subtle"
           style={{ top: t.top }}
         >
-          {t.value.toLocaleString()}
+          {t.label}
         </span>
       ))}
       <svg
@@ -101,8 +102,8 @@ export function ColumnChart({ columns, label, height = 160, emptyText = "Nothing
                 aria-label={c.description}
                 onMouseEnter={() => setHover(i)}
                 onMouseLeave={() => setHover(null)}
-                onFocus={() => setHover(i)}
-                onBlur={() => setHover(null)}
+                onFocus={() => setFocus(i)}
+                onBlur={() => setFocus(null)}
               />
               <rect
                 x={x}
@@ -111,7 +112,7 @@ export function ColumnChart({ columns, label, height = 160, emptyText = "Nothing
                 height={h}
                 rx={1.5}
                 style={{ fill: ACCENT }}
-                opacity={hover === null || hover === i ? 1 : 0.45}
+                opacity={shown === null || shown === i ? 1 : 0.45}
                 pointerEvents="none"
               />
             </g>

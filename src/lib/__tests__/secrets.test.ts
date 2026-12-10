@@ -23,25 +23,25 @@ describe("the ported pattern table", () => {
 });
 
 describe("true positives", () => {
-  // The whole masked command, not just "contains REDACTED": that would pass a
-  // mask that left the token's tail behind, or one that ate the text around it.
+  // The whole masked command, not just "contains REDACTED": the text before
+  // the credential is kept exactly, and nothing after its start survives.
   const cases: Array<[string, string, string, string]> = [
     ["AWS Access Key ID", j("aws configure set aws_access_key_id ", "AKIA", "IOSFODNN7EXAMPLE"), "AWS Access Key ID", "aws configure set aws_access_key_id ****"],
-    ["GitHub PAT (old)", j("git clone https://", "ghp_", "R2kkVxN31PiqsJYXFmTIBmOu5a9gM0042muH", "@github.com/o/r"), "GitHub PAT (old)", "git clone https://****@github.com/o/r"],
+    ["GitHub PAT (old)", j("git clone https://", "ghp_", "R2kkVxN31PiqsJYXFmTIBmOu5a9gM0042muH", "@github.com/o/r"), "GitHub PAT (old)", "git clone https://****"],
     ["GitLab PAT", j("export GL=", "glpat-", "RkE_BG5p_bbjML21WSfy"), "GitLab PAT", "export GL=****"],
-    ["Stripe live key", j("curl -u ", "sk_", "live_", "1234567890abcdefghijklmn", ": https://api.stripe.com"), "Stripe live key", "curl -u ****: https://api.stripe.com"],
+    ["Stripe live key", j("curl -u ", "sk_", "live_", "1234567890abcdefghijklmn", ": https://api.stripe.com"), "Stripe live key", "curl -u ****"],
     ["Slack webhook", j("curl -X POST https://hooks.slack.com/services/", "T00000000/B00000000/", "XXXXXXXXXXXXXXXXXXXXXXXX"), "Slack webhook", "curl -X POST https://hooks.slack.com/services/****"],
     ["npm token", j("npm config set //registry.npmjs.org/:_authToken ", "npm_", "pNNwXXu7s1RPi3w5b9kyJPmuiWGrQx3LqWQN"), "npm token", "npm config set //registry.npmjs.org/:_authToken ****"],
     [
       "Anthropic API key",
       j("ANTHROPIC_API_KEY=", "sk-ant-", "api03-", "3B51gfhrUARY3nyFt9x7rVcfHh9Twq8FEHlqILUEE2C8mhHWGW7N6_yW8wbV7XpfvqFCWf2Fpeqb61yImVhwzL0z02vZmAA", " claude"),
       "Anthropic API key",
-      "ANTHROPIC_API_KEY=**** claude",
+      "ANTHROPIC_API_KEY=****",
     ],
-    ["Google API key", j("curl 'https://maps.googleapis.com/x?key=", "AIza", "SyA1234567890abcdefghijklmnopqrstuv", "'"), "Google API key", "curl 'https://maps.googleapis.com/x?key=****'"],
+    ["Google API key", j("curl 'https://maps.googleapis.com/x?key=", "AIza", "SyA1234567890abcdefghijklmnopqrstuv", "'"), "Google API key", "curl 'https://maps.googleapis.com/x?key=****"],
     ["Hugging Face token", j("huggingface-cli login --token ", "hf_", "abcdefghijklmnopqrstuvwxyzABCDEFGH"), "Hugging Face token", "huggingface-cli login --token ****"],
     ["HashiCorp token variable", "export NOMAD_TOKEN=3f9b2c7e-81d4-4a6f-b0e5-9c2d7a1e4b68", "HashiCorp token variable", "export NOMAD_TOKEN=****"],
-    ["HashiCorp header, any case", 'curl -H "X-Vault-Token: s.Kq3vX9ZbT2mLwR8yNc4pHd7J" :8200', "HashiCorp token header", 'curl -H "X-Vault-Token: ****" :8200'],
+    ["HashiCorp header, any case", 'curl -H "X-Vault-Token: s.Kq3vX9ZbT2mLwR8yNc4pHd7J" :8200', "HashiCorp token header", 'curl -H "X-Vault-Token: ****'],
     ["AWS secret assignment", "export AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMIK7MDENGbPxRfiCY", "AWS Secret Access Key env var", "export AWS_SECRET_ACCESS_KEY=****"],
     ["atuin login password", "atuin login -u me -p mycoolpassword", "Atuin login password", "atuin login -u me -p ****"],
   ];
@@ -79,146 +79,38 @@ describe("false-positive guards", () => {
 });
 
 describe("maskSecrets", () => {
-  test("keeps the name or flag around a value and masks only the value", () => {
-    expect(maskSecrets("export AWS_SESSION_TOKEN=KEYDATA && aws s3 ls")).toBe(
-      "export AWS_SESSION_TOKEN=**** && aws s3 ls"
-    );
-    expect(maskSecrets("atuin login -u mycoolusername -p mycoolpassword")).toBe(
-      "atuin login -u mycoolusername -p ****"
-    );
+  test("keeps the command up to its first credential and hides the rest", () => {
+    expect(maskSecrets("export AWS_SESSION_TOKEN=demo && echo done")).toBe("export AWS_SESSION_TOKEN=****");
+    expect(maskSecrets("atuin login -u me -p hunter22 --verbose")).toBe("atuin login -u me -p ****");
+    expect(maskSecrets("ls -la")).toBe("ls -la");
   });
 
-  test("masks an unquoted value through its escaped spaces, keeping what follows", () => {
-    const command = String.raw`export AWS_SESSION_TOKEN=demo\ phrase && echo done`;
-    expect(maskSecrets(command)).toBe("export AWS_SESSION_TOKEN=**** && echo done");
-    // The audit log and the Secrets list show redactCommand, which starts here.
-    expect(redactCommand(command)).not.toContain("phrase");
-    expect(redactCommand(command)).toContain("&& echo done");
-    // An escaped backslash ends the value as it always did.
-    expect(maskSecrets(String.raw`export AWS_SESSION_TOKEN=demo\\ next`)).toBe(
-      "export AWS_SESSION_TOKEN=**** next"
-    );
+  test("hides every shell form of a value, whatever its quoting", () => {
+    // The cases the earlier word-boundary masking leaked, one rule each.
+    const leaks = [
+      ["escaped spaces", String.raw`export AWS_SESSION_TOKEN=demo\ phrase && echo done`, "phrase"],
+      ["line continuation", "export AWS_SESSION_TOKEN=demo\\\nphrase && echo done", "phrase"],
+      ["mixed quoting", 'export AWS_SESSION_TOKEN=demo" phrase" && echo done', "phrase"],
+      ["inside another's quotes", 'docker run -e "AWS_SESSION_TOKEN=demo phrase;tail" image', "tail"],
+      ["multi-line quoted", 'docker run -e "AWS_SESSION_TOKEN=abc\ndef" image', "def"],
+      ["operator as data", "echo 'export AWS_SESSION_TOKEN=abc&def'", "def"],
+      ["here-document", "cat <<EOF\nAWS_SESSION_TOKEN=demo&tail\nEOF", "tail"],
+    ] as const;
+    for (const [, command, tail] of leaks) {
+      const masked = maskSecrets(command);
+      expect(masked.endsWith("****")).toBe(true);
+      expect(masked).not.toContain(tail);
+    }
   });
 
-  test("masks a value continued onto the next line with a backslash", () => {
-    // The shell joins `demo\<newline>phrase` into one word: `demophrase`.
-    expect(maskSecrets("export AWS_SESSION_TOKEN=demo\\\nphrase && echo done")).toBe(
-      "export AWS_SESSION_TOKEN=**** && echo done"
-    );
-    expect(maskSecrets("export AWS_SESSION_TOKEN=demo\\ more\\\nphrase && echo done")).toBe(
-      "export AWS_SESSION_TOKEN=**** && echo done"
-    );
-    // An unescaped newline still ends the command: the next one is not masked.
-    expect(maskSecrets("export AWS_SESSION_TOKEN=demo\\ phrase\necho done")).toBe(
-      "export AWS_SESSION_TOKEN=****\necho done"
-    );
+  test("hides a later repeat of the same credential", () => {
+    const token = "ghp_" + "R2kkVxN31PiqsJYXFmTIBmOu5a9gM0042muH";
+    expect(maskSecrets(`export GH=${token}; curl -u x:${token} https://api.github.com`)).toBe("export GH=****");
   });
 
-  test("stops an escaped value at an unescaped shell operator, even with no space before it", () => {
-    expect(maskSecrets(String.raw`export AWS_SESSION_TOKEN=demo\ phrase&& echo done`)).toBe(
-      "export AWS_SESSION_TOKEN=****&& echo done"
-    );
-    expect(maskSecrets(String.raw`export AWS_SESSION_TOKEN=demo\ phrase|cat`)).toBe(
-      "export AWS_SESSION_TOKEN=****|cat"
-    );
-    expect(maskSecrets(String.raw`export AWS_SESSION_TOKEN=demo\ phrase;echo done`)).toBe(
-      "export AWS_SESSION_TOKEN=****;echo done"
-    );
-    // Escaped operators belong to the value.
-    expect(maskSecrets(String.raw`export AWS_SESSION_TOKEN=demo\ a\&\&b\;c && echo done`)).toBe(
-      "export AWS_SESSION_TOKEN=**** && echo done"
-    );
-  });
-
-  test("never masks less than the capture, even past an operator", () => {
-    // Shortening the mask at a stuck-on operator exposed the rest wherever the
-    // operator is data; masking the operator too is the safer mistake.
-    expect(maskSecrets("export AWS_SESSION_TOKEN=demo|cat")).not.toContain("cat");
-    expect(maskSecrets("echo 'export AWS_SESSION_TOKEN=abc&def'")).toBe("echo 'export AWS_SESSION_TOKEN=****'");
-    expect(maskSecrets("cat <<EOF\nAWS_SESSION_TOKEN=demo&tail\nEOF")).toBe("cat <<EOF\nAWS_SESSION_TOKEN=****\nEOF");
-    // Escaped or quoted operators are part of the value.
-    expect(maskSecrets(String.raw`export AWS_SESSION_TOKEN=de\&\&mo && echo done`)).toBe(
-      "export AWS_SESSION_TOKEN=**** && echo done"
-    );
-  });
-
-  test("masks a quoted argument that runs onto the next line to its closing quote", () => {
-    // The newline is inside the quotes, so Docker receives `abc<newline>def`.
-    expect(maskSecrets('docker run -e "AWS_SESSION_TOKEN=abc\ndef" image')).toBe(
-      'docker run -e "AWS_SESSION_TOKEN=****" image'
-    );
-    expect(maskSecrets("docker run -e 'AWS_SESSION_TOKEN=abc\ndef\nghi' image")).toBe(
-      "docker run -e 'AWS_SESSION_TOKEN=****' image"
-    );
-    // A quote that never closes stops at the line's end, as before.
-    expect(maskSecrets('docker run -e "AWS_SESSION_TOKEN=abc\necho done')).toBe(
-      'docker run -e "AWS_SESSION_TOKEN=****\necho done'
-    );
-  });
-
-  test("masks the quoted part of a value that mixes quoting", () => {
-    // `demo" phrase"` is one shell word; so is `demo' phrase'x`.
-    expect(maskSecrets('export AWS_SESSION_TOKEN=demo" phrase" && echo done')).toBe(
-      "export AWS_SESSION_TOKEN=**** && echo done"
-    );
-    expect(maskSecrets("export AWS_SESSION_TOKEN=demo' phrase'x && echo done")).toBe(
-      "export AWS_SESSION_TOKEN=**** && echo done"
-    );
-    expect(maskSecrets('atuin login -p demo" phrase" -u me')).toBe("atuin login -p **** -u me");
-    // A value inside someone else's quotes ends where those quotes close.
-    expect(maskSecrets('docker run -e "AWS_SESSION_TOKEN=demo" image')).toBe(
-      'docker run -e "AWS_SESSION_TOKEN=****" image'
-    );
-    // A value that starts the quoted string is one argument: blanks and
-    // operators inside it are literal, so it runs to the closing quote.
-    expect(maskSecrets('docker run -e "AWS_SESSION_TOKEN=demo phrase" image')).toBe(
-      'docker run -e "AWS_SESSION_TOKEN=****" image'
-    );
-    expect(maskSecrets('docker run -e "AWS_SESSION_TOKEN=demo phrase;tail" image')).toBe(
-      'docker run -e "AWS_SESSION_TOKEN=****" image'
-    );
-    // A complete quoted capture inside other quotes (JSON) is not widened.
-    expect(maskSecrets(`curl -d '{"AWS_SESSION_TOKEN":"abcd1234","enabled":true}' url`)).toBe(
-      `curl -d '{"AWS_SESSION_TOKEN":****,"enabled":true}' url`
-    );
-    // With words before it inside the quotes it is in a script: word rules.
-    expect(maskSecrets('bash -c "export AWS_SESSION_TOKEN=demo && echo done"')).toBe(
-      'bash -c "export AWS_SESSION_TOKEN=**** && echo done"'
-    );
-    expect(maskSecrets("export AWS_SESSION_TOKEN=demo phrase")).toBe(
-      "export AWS_SESSION_TOKEN=**** phrase"
-    );
-    expect(maskSecrets(`bash -c 'export AWS_SESSION_TOKEN=demo" phrase"' && echo done`)).toBe(
-      "bash -c 'export AWS_SESSION_TOKEN=****' && echo done"
-    );
-    // An unterminated quote does not carry the mask onto the next line.
-    expect(maskSecrets('export AWS_SESSION_TOKEN=demo" phrase\necho done')).toBe(
-      "export AWS_SESSION_TOKEN=****\necho done"
-    );
-  });
-
-  test("masks a quoted value with spaces whole", () => {
-    expect(maskSecrets('atuin login -k "lots of random words"')).toBe("atuin login -k ****");
-  });
-
-  test("masks every credential on a line, not just the first", () => {
-    const a = j("ghp_", "R2kkVxN31PiqsJYXFmTIBmOu5a9gM0042muH");
-    const b = j("npm_", "pNNwXXu7s1RPi3w5b9kyJPmuiWGrQx3LqWQN");
-    const out = maskSecrets(`use ${a} then ${b} done`);
-    expect(out).toBe("use **** then **** done");
-  });
-
-  test("merges overlapping matches so no fragment of the token survives", () => {
-    // An OpenAI project key also matches the generic `sk-` rule; two separate
-    // replacements would leave the overlap's remainder in the text.
-    const key = j("sk-", "proj-", "A".repeat(30), "T3BlbkFJ", "B".repeat(30));
-    expect(secretPatternsIn(key).length).toBeGreaterThan(1);
-    expect(maskSecrets(`OPENAI=${key} run`)).toBe("OPENAI=**** run");
-  });
-
-  test("masks the Slack webhook path and keeps the host", () => {
-    const url = j("https://hooks.slack.com/services/", "T00000000/B00000000/", "XXXXXXXXXXXXXXXXXXXXXXXX");
-    expect(maskSecrets(url)).toBe("https://hooks.slack.com/services/****");
+  test("starts at the earliest credential when several are found", () => {
+    const masked = maskSecrets("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMIK7MDENGbPxRfiCY atuin login -p hunter22");
+    expect(masked).toBe("AWS_SECRET_ACCESS_KEY=****");
   });
 
   test("redactCommand, which the scanner displays, hides every span findSecrets reports", () => {

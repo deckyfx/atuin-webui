@@ -262,6 +262,13 @@ export class SecretStore {
         });
         continue;
       }
+      if (scope.matched === 0 && scope.overmatches === 0) {
+        // Live when resolved, gone by the count (a sync removed the last
+        // copy in between): reported like any other vanished id, so the page
+        // does not offer to confirm a delete of zero entries.
+        missing.push(id);
+        continue;
+      }
       items.push({ id, masked, matched: scope.matched, overmatches: scope.overmatches });
       if (scope.overmatches === 0) {
         total += scope.matched;

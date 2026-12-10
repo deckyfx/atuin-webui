@@ -145,10 +145,25 @@ describe("Rust-compatible details", () => {
   test("rustTrim stays linear on a long inner run of spaces", () => {
     // A trailing-whitespace regex retries from every space of the run, so
     // 32k spaces took over a second; a scan from each end does not care.
-    const s = "\u0085x" + " ".repeat(32_000) + "z";
-    const t0 = performance.now();
-    expect(rustTrim(s)).toBe(s.slice(1));
-    expect(performance.now() - t0).toBeLessThan(50);
+    const input = (n: number) => "\u0085x" + " ".repeat(n) + "z";
+    const big = input(32_000);
+    expect(rustTrim(big)).toBe(big.slice(1));
+
+    // Scaling, not a wall-clock budget: 8x the run may cost at most 16x the
+    // time (a quadratic scan costs 64x). The fastest of several runs, so a
+    // runner pause, which only ever adds time, cannot fail it, and a 1 ms
+    // floor keeps timer resolution from deciding it.
+    const fastest = (s: string) => {
+      let best = Infinity;
+      for (let i = 0; i < 5; i++) {
+        const t0 = performance.now();
+        rustTrim(s);
+        best = Math.min(best, performance.now() - t0);
+      }
+      return best;
+    };
+    const small = fastest(input(4_000));
+    expect(fastest(big)).toBeLessThan(16 * Math.max(small, 1));
   });
 
   test("ties order by code point, as Rust orders strings", () => {

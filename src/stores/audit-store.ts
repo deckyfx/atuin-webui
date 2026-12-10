@@ -2,7 +2,7 @@ import { desc, eq } from "drizzle-orm";
 import { getAppDb } from "../db/app";
 import { pruneAudit } from "../db/app-schema";
 import type { PruneAuditRow, NewPruneAudit } from "../db/app-schema";
-import { maskSecrets, REDACTED } from "../lib/secrets";
+import { maskSecrets } from "../lib/secrets";
 
 /**
  * Patterns that commonly carry a secret inline in a shell command.
@@ -12,17 +12,6 @@ import { maskSecrets, REDACTED } from "../lib/secrets";
  * what was deleted, so without redaction it becomes a durable copy of exactly
  * the material the deletion was often meant to remove.
  */
-/**
- * A value the credential pass already masked, ended where that pass ended it.
- *
- * {@link maskSecrets} runs first and stops a mask at the shell word's end, so
- * `TOKEN='x';echo done` becomes `TOKEN=****;echo done`. Read as a bare word,
- * the mask runs on through `;echo` and the next command is lost. Tried before
- * the other forms, and only when an operator or blank follows, so a mask
- * that is part of a longer word is still taken whole with that word.
- */
-const MASKED = String.raw`${REDACTED.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=[\s;&|<>()]|$)`;
-
 /**
  * A secret value: a single-quoted string, a double-quoted string, or an
  * unquoted run of non-space characters.
@@ -35,7 +24,7 @@ const MASKED = String.raw`${REDACTED.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=[
  * `--password correct\ horse` would persist `horse` — which defeats the point
  * of redacting at all.
  */
-const VALUE = String.raw`(?:${MASKED}|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|(?:\\.|\S)+)`;
+const VALUE = String.raw`(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|(?:\\.|\S)+)`;
 
 /**
  * A header value.
@@ -45,7 +34,7 @@ const VALUE = String.raw`(?:${MASKED}|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|(?:\\.
  * value ends at the closing quote, and swallowing it takes the rest of the
  * command with it.
  */
-const HEADER_VALUE = String.raw`(?:${MASKED}|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|[^\s"']+)`;
+const HEADER_VALUE = String.raw`(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|[^\s"']+)`;
 
 type Replacement = string | ((substring: string, ...args: string[]) => string);
 
@@ -91,9 +80,11 @@ const REDACTIONS: Array<[RegExp, Replacement]> = [
 /**
  * Masks likely secrets in a command before it is persisted.
  *
- * atuin's own credential formats run first. The heuristics below key on names
- * and flags, so a bare vendor token (`ghp_…`, `sk-ant-…`) passed positionally
- * went into the log whole; the upstream patterns recognise it by its shape.
+ * atuin's own credential formats run first, hiding everything from the first
+ * one on (see maskSecrets). The heuristics below key on names and flags, so a
+ * bare vendor token (`ghp_…`, `sk-ant-…`) passed positionally went into the
+ * log whole; the upstream patterns recognise it by its shape. They then work
+ * on what is left, where no inserted mask can be followed by anything.
  */
 export function redactCommand(command: string): string {
   return REDACTIONS.reduce(

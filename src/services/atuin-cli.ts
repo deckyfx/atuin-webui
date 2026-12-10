@@ -447,6 +447,26 @@ export class AtuinCli {
   }
 
   /**
+   * The history ids {@link deleteMatching} would remove, one per entry.
+   *
+   * The same query as {@link previewDelete}, printing atuin's `{uuid}` (the
+   * `id` column of history.db) instead of the command. A command cannot say
+   * which row it came from: atuin prints it trimmed (`--cmd-only` and
+   * `{command}` alike, atuin v18.25.1 crates/atuin/src/command/client/history.rs,
+   * `FormatKey for FmtHistory`), so `cmd` and `cmd ` print the same. `{uuid}`
+   * exists from atuin v18.11.0; an older binary rejects the format string and
+   * exits non-zero, which is thrown here as a failed search, so a caller
+   * refuses rather than deleting unchecked.
+   */
+  static async previewDeleteIds(rule: SearchRule): Promise<string[]> {
+    const res = await this.run(
+      this.searchArgs(rule, ["--format", "{uuid}", "--print0", "--include-duplicates"])
+    );
+    this.assertSearchOk(res);
+    return res.stdout.split("\0").filter((id) => id.length > 0);
+  }
+
+  /**
    * Appends deletion records for everything matching the rule.
    *
    * Carries `--include-duplicates` so the argument list matches the preview's

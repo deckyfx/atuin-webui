@@ -10,7 +10,13 @@ import {
   ListTree,
 } from "lucide-react";
 import { useToastStore } from "../stores/toast-store";
-import { getJson, postJson, errorMessage, isAbort, isArray, hasNumber } from "../lib/http";
+import { getJson, postJson, errorMessage, isAbort, isArray, hasNumber, HttpError } from "../lib/http";
+import {
+  describeBatchDelete,
+  describeRefused,
+  dropsConfirmation,
+  type RefusedLine,
+} from "../lib/batch-delete";
 import { highlightSegments } from "../lib/highlight";
 import { TableRegion } from "../components/TableRegion";
 import { SessionContext } from "../components/SessionContext";
@@ -57,10 +63,44 @@ function formatDuration(ns: number): string {
  * midnight and shifts the range by the user's offset — a "from today" filter
  * west of Greenwich would include yesterday evening.
  */
-function localDayStart(value: string, days = 0): number | undefined {
+export function localDayStart(value: string, days = 0): number | undefined {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
   if (!m) return undefined;
-  return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + days).getTime();
+  // setFullYear, not the Date constructor: the constructor reads years 0-99
+  // as 1900-1999, so "0099-01-01" became a valid-looking 1999 bound.
+  const d = new Date(2000, 0, 1);
+  d.setFullYear(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + days);
+  return d.getTime();
+}
+
+/**
+ * Latest epoch millisecond the history API accepts as a bound: the last one an
+ * int64 of nanoseconds holds (routeApi.ts, GET /history).
+ */
+const MAX_BOUND_MS = 9_223_372_036_854;
+
+/**
+ * The `from` and `to` query bounds for the From and To date fields, or which
+ * field cannot be sent.
+ *
+ * Checked here because the API refuses a bound outside 0..MAX_BOUND_MS, and a
+ * refused load clears the rows and the selection: a From of 1969-12-31 (a
+ * negative bound) wiped a selection the user had built across pages. Local
+ * midnight east of Greenwich is before the epoch on 1 January 1970 too, so the
+ * message names the limit in UTC.
+ */
+export function dateBounds(
+  fromDate: string,
+  toDate: string
+): { ok: true; from?: number; to?: number } | { ok: false; field: "from" | "to"; message: string } {
+  const from = localDayStart(fromDate);
+  // Through the end of the chosen day: the server's bound is exclusive.
+  const to = localDayStart(toDate, 1);
+  const outside = (v: number | undefined) => v !== undefined && (v < 0 || v > MAX_BOUND_MS);
+  const limits = "History can be filtered between 1 January 1970 and 11 April 2262 (UTC).";
+  if (outside(from)) return { ok: false, field: "from", message: `From is out of range. ${limits}` };
+  if (outside(to)) return { ok: false, field: "to", message: `To is out of range. ${limits}` };
+  return { ok: true, from, to };
 }
 
 /**
@@ -121,6 +161,76 @@ export function hostOptions(
 }
 
 /**
+ * A command /api/history/delete-batch did not delete. Read loosely: the
+ * endpoint passes ExactDelete's results through, and every field but the
+ * command text is optional there.
+ */
+interface RefusedCommand {
+  command?: string;
+  masked?: string;
+  message?: string;
+  outcomeUnknown?: boolean;
+  scopeChanged?: boolean;
+}
+
+/** What /api/history/delete-batch answers; counts beyond these two are optional. */
+interface BatchDeleteBody {
+  deleted: number;
+  total: number;
+  alreadyGone?: number;
+  removedRows?: number;
+  refused?: RefusedCommand[];
+  outcomeUnknown?: boolean;
+  message?: string;
+}
+
+/** Refused commands as the toast lines name them, each with the server's reason. */
+function refusedLines(refused: readonly RefusedCommand[]): RefusedLine[] {
+  return refused.map((r) => ({ text: r.command ?? r.masked ?? "", message: r.message ?? "not deleted." }));
+}
+
+/**
+ * The toast for a batch delete the server answered with 2xx.
+ *
+ * Each refused command is named with the reason the server gave. The toast
+ * used to say every refusal was a prefix overmatch, but a command is also
+ * refused when atuin and history.db count it differently, when its scope
+ * could not be read, or when atuin failed partway.
+ */
+export function describeHistoryDelete(body: BatchDeleteBody): string {
+  return describeBatchDelete({
+    deleted: body.deleted,
+    total: body.total,
+    alreadyGone: body.alreadyGone ?? 0,
+    removedRows: body.removedRows ?? 0,
+    refused: refusedLines(body.refused ?? []),
+  });
+}
+
+/**
+ * The toast for a batch delete the server refused outright (every command
+ * refused, a non-2xx): its own message, followed by each refused command with
+ * its reason when there are several (the message carries a single one's
+ * reason already, but only summarises many); else the refused list alone,
+ * else the HTTP error.
+ */
+export function describeHistoryDeleteFailure(err: unknown): string {
+  if (err instanceof HttpError && typeof err.body === "object" && err.body !== null) {
+    const body = err.body as Partial<BatchDeleteBody>;
+    const refused = Array.isArray(body.refused) ? body.refused : [];
+    if (typeof body.message === "string" && body.message) {
+      return refused.length > 1
+        ? `${body.message}\n${describeRefused(refusedLines(refused))}`
+        : body.message;
+    }
+    if (refused.length > 0) {
+      return `Nothing was deleted:\n${describeRefused(refusedLines(refused))}`;
+    }
+  }
+  return errorMessage(err, "Delete failed.");
+}
+
+/**
  * Most commands one batch delete may name: the API's `maxItems`
  * (MAX_COMMAND_BATCH in services/exact-delete.ts, where the cost behind the
  * number is measured). The selection carries across pages, so it can pass
@@ -159,11 +269,15 @@ export function HistoryPage() {
   // The commands the preview covered. Deleting `selected` instead would remove
   // rows ticked after the count was shown.
   const [previewedCommands, setPreviewedCommands] = useState<string[]>([]);
+  /** Each previewed command's count, sent back so the delete skips any that grew. */
+  const [previewedCounts, setPreviewedCounts] = useState<Array<{ command: string; total: number }>>([]);
   /** Invalidates in-flight previews when the selection changes. */
   const previewSeq = useRef(0);
   /** True while a delete request is in flight; see changeSelection. */
   const deletingRef = useRef(false);
   const [loadError, setLoadError] = useState<string | null>(null);
+  /** A date field the API cannot take; see dateBounds. */
+  const [rangeError, setRangeError] = useState<{ field: "from" | "to"; message: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const push = useToastStore((s) => s.push);
   const limit = 50;
@@ -177,17 +291,23 @@ export function HistoryPage() {
   }, []);
 
   useEffect(() => {
+    // Not sent: the API would refuse it, and a failed load clears the rows
+    // and the selection. The last valid results stay, under a message saying
+    // these dates were not applied.
+    const bounds = dateBounds(fromDate, toDate);
+    setRangeError(bounds.ok ? null : bounds);
+    if (!bounds.ok) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
     if (search) params.set("search", search);
     if (host) params.set("hostname", host);
     if (session.trim()) params.set("session", session.trim());
     if (cwd) params.set("cwd", cwd);
-    const from = localDayStart(fromDate);
-    // Through the end of the chosen day: the server's bound is exclusive.
-    const to = localDayStart(toDate, 1);
-    if (from !== undefined) params.set("from", String(from));
-    if (to !== undefined) params.set("to", String(to));
+    if (bounds.from !== undefined) params.set("from", String(bounds.from));
+    if (bounds.to !== undefined) params.set("to", String(bounds.to));
     if (sort !== "time") params.set("sort", sort);
     if (author) params.set("author", author);
 
@@ -298,6 +418,7 @@ export function HistoryPage() {
       setConfirming(false);
       setBatchPreview(null);
       setPreviewedCommands([]);
+      setPreviewedCounts([]);
       // Only a pending *preview* is released here. Clearing it unconditionally
       // re-enabled the controls in the middle of a delete, because a selection
       // change during the request looked the same as one before it.
@@ -336,7 +457,7 @@ export function HistoryPage() {
     const seq = ++previewSeq.current;
     try {
       const taken = [...selected];
-      const body = await postJson<{ total: number }>(
+      const body = await postJson<{ total: number; perCommand?: Array<{ command: string; total: number }> }>(
         "/api/history/preview-batch",
         { commands: taken },
         { expect: hasNumber("total") }
@@ -345,7 +466,16 @@ export function HistoryPage() {
       // to a selection the user has already changed, and confirming would
       // delete a scope that was never shown.
       if (seq !== previewSeq.current) return;
+      // Every selected command needs its own count, or the delete could not
+      // hold it to what was shown: an incomplete preview does not arm.
+      const counts = (body.perCommand ?? []).map(({ command, total }) => ({ command, total }));
+      const counted = new Set(counts.map((c) => c.command));
+      if (taken.some((c) => !counted.has(c))) {
+        push("error", "The preview did not count every selected command. Preview again.");
+        return;
+      }
       setPreviewedCommands(taken);
+      setPreviewedCounts(counts);
       setBatchPreview({ total: body.total });
       setConfirming(true);
     } catch (err) {
@@ -360,39 +490,37 @@ export function HistoryPage() {
     deletingRef.current = true;
     setBusy(true);
     try {
-      const body = await postJson<{
-        deleted: number;
-        removedRows?: number;
-        total: number;
-        refused?: unknown[];
-      }>(
+      const body = await postJson<BatchDeleteBody>(
         "/api/history/delete-batch",
-        { commands: previewedCommands },
+        { commands: previewedCommands, expected: previewedCounts },
         // Both counts: the toast reports them, and "Deleted undefined of
         // undefined" is worse than an error.
         { expect: hasNumber("deleted", "total") }
       );
 
-      if (body.refused?.length) {
-        push(
-          "error",
-          `Deleted ${body.deleted} of ${body.total}. ${body.refused.length} refused: ` +
-            `a prefix delete would also remove longer commands.`
-        );
-      } else {
-        push("success", `Deleted ${body.deleted} command${body.deleted === 1 ? "" : "s"}.`);
-      }
+      push(body.refused?.length ? "error" : "success", describeHistoryDelete(body));
 
+      // Clearing the selection also drops the confirmation, which is what an
+      // uncertain batch (scopeStale) needs: what is left gets a fresh preview.
       changeSelection(() => new Set());
       // Back to the first page: deleting can shrink the result set past the
       // current offset, which would otherwise render an empty table that looks
       // like "no matching commands".
       setOffset(0);
       setReloadKey((k) => k + 1);
+      // The rows on screen list what was just deleted. Dropped every time,
+      // not only when the dates are invalid: this callback's view of them is
+      // from before the request, and invalid dates hold the reload back.
+      setData(null);
     } catch (err) {
       // Covers transport failure and non-2xx alike: a deletion that did not
-      // happen must never clear the selection as though it had.
-      push("error", errorMessage(err, "Delete failed."));
+      // happen must never clear the selection as though it had. One that may
+      // have half happened drops the confirmation, though, keeping the
+      // selection: the count it shows may be stale, and the next click must
+      // fetch a fresh preview rather than resubmit it. A known refusal
+      // removed nothing, so its confirmation still holds.
+      if (dropsConfirmation(err)) changeSelection((prev) => prev);
+      push("error", describeHistoryDeleteFailure(err));
     } finally {
       deletingRef.current = false;
       setBusy(false);
@@ -478,6 +606,8 @@ export function HistoryPage() {
             value={fromDate}
             max={toDate || undefined}
             onChange={(e) => filtering(setFromDate)(e.target.value)}
+            aria-invalid={rangeError?.field === "from" || undefined}
+            aria-describedby={rangeError?.field === "from" ? "history-range-error" : undefined}
             className={fieldClass}
           />
         </label>
@@ -488,6 +618,8 @@ export function HistoryPage() {
             value={toDate}
             min={fromDate || undefined}
             onChange={(e) => filtering(setToDate)(e.target.value)}
+            aria-invalid={rangeError?.field === "to" || undefined}
+            aria-describedby={rangeError?.field === "to" ? "history-range-error" : undefined}
             className={fieldClass}
           />
         </label>
@@ -528,6 +660,11 @@ export function HistoryPage() {
           </button>
         )}
       </fieldset>
+      {rangeError && (
+        <p id="history-range-error" role="alert" className="mb-3 text-xs text-danger">
+          {rangeError.message} The list below still shows the previous dates.
+        </p>
+      )}
 
       {/* Discoverable without a help page, and in the DOM rather than a
           tooltip so it is read in order with the controls it describes. */}
@@ -745,23 +882,26 @@ export function HistoryPage() {
         </table>
       </TableRegion>
 
+      {/* The pager follows the rows on screen (`data.offset`), not the
+          requested offset: dates that were not applied keep the last valid
+          rows while the request offset has already reset to 0. */}
       {data && data.total > limit && (
         <div className="flex items-center justify-between mt-4">
           <button
-            disabled={offset === 0}
-            onClick={() => setOffset(Math.max(0, offset - limit))}
+            disabled={data.offset === 0}
+            onClick={() => setOffset(Math.max(0, data.offset - limit))}
             className="inline-flex items-center gap-1 px-3 py-1.5 text-sm rounded-lg bg-raised border border-line text-ink-muted hover:text-ink hover:bg-hover disabled:opacity-40"
           >
             <ChevronLeft size={14} />
             Previous
           </button>
           <span className="text-ink-subtle text-xs">
-            {offset + 1}–{Math.min(offset + limit, data.total)} of{" "}
+            {data.offset + 1}–{Math.min(data.offset + limit, data.total)} of{" "}
             {data.total.toLocaleString()}
           </span>
           <button
-            disabled={offset + limit >= data.total}
-            onClick={() => setOffset(offset + limit)}
+            disabled={data.offset + limit >= data.total}
+            onClick={() => setOffset(data.offset + limit)}
             className="inline-flex items-center gap-1 px-3 py-1.5 text-sm rounded-lg bg-raised border border-line text-ink-muted hover:text-ink hover:bg-hover disabled:opacity-40"
           >
             Next

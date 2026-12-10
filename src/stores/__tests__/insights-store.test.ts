@@ -246,6 +246,25 @@ describe("InsightsStore edge rows", () => {
     expect(p.kpis.busiestDay?.date).toBe("1969-12-31");
   });
 
+  test("a row near the oldest nanosecond timestamp keeps an integer slot", () => {
+    // -9,223,372,036,854,000,000 ns: shifting it down before dividing would
+    // pass SQLite's integer range and turn the slot into a REAL.
+    const db = fixture("legacy", [{ at: new Date(-9_223_372_036_854).toISOString() }]);
+    const p = InsightsStore.timePatterns("UTC", "all", db, NOW);
+    expect(p.hourly[0]).toBe(1);
+    expect(p.hourly[23]).toBe(0);
+    expect(p.kpis.busiestDay?.date).toBe("1677-09-21");
+  });
+
+  test("a pre-1970 row exactly on a slot boundary stays in that slot", () => {
+    // An hour boundary too, so a slot one too low would show as hour 22.
+    const db = fixture("legacy", [{ at: "1969-12-31T23:00:00.000Z" }]);
+    const p = InsightsStore.timePatterns("UTC", "all", db, NOW);
+    expect(p.hourly[23]).toBe(1);
+    expect(p.hourly[22]).toBe(0);
+    expect(p.kpis.busiestDay?.date).toBe("1969-12-31");
+  });
+
   test("failing programs split on tabs and newlines as well as spaces", () => {
     const db = fixture("legacy", [
       { at: "2026-07-19T10:00:00Z", exit: 1, command: "git status" },
@@ -283,6 +302,30 @@ describe("InsightsStore edge rows", () => {
       { label: "(cd", failed: 1, known: 1 },
       { label: "a\\;b", failed: 1, known: 1 },
     ]);
+  });
+
+  test("a `)` in a comment inside a substitution does not close it", () => {
+    const db = fixture("legacy", [
+      // bash reads both as one substitution ending at the second `)`.
+      { at: "2026-07-19T10:00:00Z", exit: 1, command: "$(printf x # )\n) arg" },
+      { at: "2026-07-19T10:01:00Z", exit: 1, command: "$(printf y # )\n) arg" },
+      // Inside a word, after `$` or quoted, `#` is literal and starts nothing.
+      { at: "2026-07-19T10:02:00Z", exit: 1, command: "$(echo a#)b x" },
+      { at: "2026-07-19T10:03:00Z", exit: 1, command: "$(echo $#)c x" },
+      { at: "2026-07-19T10:04:00Z", exit: 1, command: "$(echo '#')d x" },
+      { at: "2026-07-19T10:05:00Z", exit: 1, command: "$(echo a\\ #)e x" },
+    ]);
+    const f = InsightsStore.failures("UTC", "all", db, NOW);
+    expect(f.byFirstWord.map((w) => w.label).sort()).toEqual(
+      [
+        "$(printf x # )\n)",
+        "$(printf y # )\n)",
+        "$(echo a#)b",
+        "$(echo $#)c",
+        "$(echo '#')d",
+        "$(echo a\\ #)e",
+      ].sort()
+    );
   });
 
   test("failing programs keep a quoted or escaped first word whole", () => {

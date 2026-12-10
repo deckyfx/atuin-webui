@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ShieldAlert, RefreshCw, Trash2, AlertTriangle, X } from "lucide-react";
 import { useToastStore } from "../stores/toast-store";
 import { getJson, postJson, errorMessage, isArray, hasNumber, HttpError } from "../lib/http";
+import { describeBatchDelete, dropsConfirmation } from "../lib/batch-delete";
 import { TableRegion } from "../components/TableRegion";
 import { StatCard } from "../components/StatCard";
 
@@ -114,43 +115,15 @@ export function groupClickAdds(
 }
 
 /**
- * True when a failed delete leaves the confirmation describing a scope that
- * may no longer exist: atuin may have removed entries before failing. The
- * server says so with `outcomeUnknown`; a known failure removed nothing, so
- * the confirmation still holds.
+ * The toast for a delete the server answered with 2xx. The wording is shared
+ * with History's batch delete (lib/batch-delete.ts); only the command text
+ * differs, masked here.
  */
-export function dropsConfirmation(err: unknown): boolean {
-  if (!(err instanceof HttpError)) return false;
-  const body = err.body;
-  return typeof body === "object" && body !== null && "outcomeUnknown" in body && body.outcomeUnknown === true;
-}
-
-/** The toast for a delete the server answered with 2xx. */
 export function describeDelete(body: DeleteResult): string {
-  return (
-    `Deleted ${body.deleted} of ${body.total} command${body.total === 1 ? "" : "s"} ` +
-    `(${body.removedRows.toLocaleString()} entries)` +
-    (body.alreadyGone > 0 ? `; ${body.alreadyGone} already gone` : "") +
-    (body.refused.length > 0 ? `; ${body.refused.length} not deleted:\n${describeRefused(body.refused)}` : ".")
-  );
-}
-
-/** Most refusals a toast names; the rest are counted. */
-const REFUSED_SHOWN = 3;
-
-/**
- * One line per command that was not deleted, so a partial run says which
- * ones and why rather than only how many.
- */
-function describeRefused(refused: DeleteResult["refused"]): string {
-  // First line of the command, shortened: a toast is no place for a script.
-  const short = (masked: string) => {
-    const first = masked.split("\n", 1)[0] ?? "";
-    return first.length > 60 || first.length < masked.length ? `${first.slice(0, 60)}…` : first;
-  };
-  const lines = refused.slice(0, REFUSED_SHOWN).map((r) => `${short(r.masked)}: ${r.message}`);
-  if (refused.length > REFUSED_SHOWN) lines.push(`and ${refused.length - REFUSED_SHOWN} more.`);
-  return lines.join("\n");
+  return describeBatchDelete({
+    ...body,
+    refused: body.refused.map((r) => ({ text: r.masked, message: r.message })),
+  });
 }
 
 const isScan = (v: unknown): boolean =>
@@ -328,8 +301,9 @@ export function SecretsPage() {
         </h1>
         <p className="text-ink-subtle text-sm max-w-3xl">
           Commands in history that contain a credential, found with atuin's own secret patterns —
-          what a current atuin client would have refused to record. Values are masked here and
-          never sent to the browser. Deleting removes every occurrence of a command, on every synced
+          what a current atuin client would have refused to record. Each is shown up to its first
+          credential; everything from there on is masked on the server and never sent to the
+          browser. Deleting removes every occurrence of a command, on every synced
           machine. One delete takes up to {MAX_SELECTION} commands, since each is checked against the
           whole history; a group's checkbox selects its most repeated ones first.
         </p>

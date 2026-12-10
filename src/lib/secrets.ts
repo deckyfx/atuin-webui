@@ -80,11 +80,6 @@ interface PatternDef {
   literals: readonly string[];
   /** Upstream `Literals::AsciiCaseInsensitive`; also compiles with `i`. */
   caseInsensitive?: boolean;
-  /**
-   * The capture is an argument's value (`NAME=value`, `-p value`), which the
-   * shell reads as one word; see {@link maskSecrets}. Not upstream's.
-   */
-  shellWord?: boolean;
   /** Must define a `secret` capture group naming the span to mask. */
   source: string;
 }
@@ -99,37 +94,31 @@ const PATTERN_DEFS: readonly PatternDef[] = [
   {
     name: "AWS Secret Access Key env var",
     literals: ["AWS_SECRET_ACCESS_KEY"],
-    shellWord: true,
     source: assigned(String.raw`AWS_SECRET_ACCESS_KEY`),
   },
   {
     name: "AWS Session Token env var",
     literals: ["AWS_SESSION_TOKEN"],
-    shellWord: true,
     source: assigned(String.raw`AWS_SESSION_TOKEN`),
   },
   {
     name: "Microsoft Azure secret access key env var",
     literals: ["AZURE_"],
-    shellWord: true,
     source: assigned(String.raw`AZURE_.*?_KEY`),
   },
   {
     name: "Google cloud platform key env var",
     literals: ["GOOGLE_SERVICE_ACCOUNT_KEY"],
-    shellWord: true,
     source: assigned(String.raw`GOOGLE_SERVICE_ACCOUNT_KEY`),
   },
   {
     name: "Atuin login password",
     literals: ["atuin"],
-    shellWord: true,
     source: loginFlag(String.raw`p|-password`),
   },
   {
     name: "Atuin login key",
     literals: ["atuin"],
-    shellWord: true,
     source: loginFlag(String.raw`k|-key`),
   },
   {
@@ -360,7 +349,11 @@ const PATTERN_DEFS: readonly PatternDef[] = [
   {
     name: "Nomad or Consul token flag",
     literals: ["nomad","consul"],
-    source: String.raw`\b(?:nomad|consul)\b(?:[^\n;&|]|\\\r?\n)*?\s--?token(?:=|[ \t]+)["']?(?<secret>[A-Za-z0-9][A-Za-z0-9._-]{5,})`,
+    // Not upstream's exactly: the run before the flag stops at the next
+    // nomad/consul, which the scan from that mention covers. Upstream's run
+    // crossed them, rescanning a long line from every mention (quadratic in
+    // JS's backtracking engine, linear in Rust's).
+    source: String.raw`\b(?:nomad|consul)\b(?:(?!\b(?:nomad|consul)\b)(?:[^\n;&|]|\\\r?\n))*?\s--?token(?:=|[ \t]+)["']?(?<secret>[A-Za-z0-9][A-Za-z0-9._-]{5,})`,
   },
   {
     name: "HashiCorp token header",
@@ -551,8 +544,9 @@ const PATTERN_DEFS: readonly PatternDef[] = [
   {
     name: "Kubernetes secret create/patch",
     literals: ["kubectl"],
-    shellWord: true,
-    source: String.raw`\bkubectl\s[^\n]*?\b(?:create|patch|replace|edit)\s+secrets?\b(?:[^\n]*?\s(?:-p|--patch)(?:=|[ \t]+)(?<secret>'[^'\n]*'|"(?:[^"\\\n]|\\.)*"|[^\s"']+))?`,
+    // The run before the subcommand stops at the next kubectl, as the
+    // Nomad/Consul pattern's does, and for the same reason.
+    source: String.raw`\bkubectl\s(?:(?!\bkubectl\s)[^\n])*?\b(?:create|patch|replace|edit)\s+secrets?\b(?:[^\n]*?\s(?:-p|--patch)(?:=|[ \t]+)(?<secret>'[^'\n]*'|"(?:[^"\\\n]|\\.)*"|[^\s"']+))?`,
   },
 ];
 
@@ -561,8 +555,6 @@ export interface SecretPattern {
   readonly name: string;
   readonly literals: readonly string[];
   readonly caseInsensitive: boolean;
-  /** The capture is a shell word, so its mask runs to the word's end. */
-  readonly shellWord: boolean;
   /** Global with indices (`d`), so the `secret` group's position is known. */
   readonly regex: RegExp;
 }
@@ -572,7 +564,6 @@ export const SECRET_PATTERNS: readonly SecretPattern[] = PATTERN_DEFS.map((def) 
   name: def.name,
   literals: def.caseInsensitive ? def.literals.map((l) => l.toLowerCase()) : def.literals,
   caseInsensitive: def.caseInsensitive ?? false,
-  shellWord: def.shellWord ?? false,
   regex: new RegExp(def.source, def.caseInsensitive ? "gdi" : "gd"),
 }));
 
@@ -620,153 +611,24 @@ export function secretPatternsIn(text: string): string[] {
   return [...new Set(findSecrets(text).map((m) => m.pattern))];
 }
 
-/** A shell quote that is open, or `""` outside quotes. */
-type Quote = "" | "'" | '"';
-
-/** Ends an unquoted shell word: a blank or newline, or a control or redirection operator. */
-const WORD_BREAK = /[\s;&|<>()]/;
-
 /**
- * The shell quote open at `at`, reading `text` from its start, and the index
- * of the character that opened it (-1 outside quotes).
- */
-function quoteAt(text: string, at: number): { quote: Quote; open: number } {
-  let quote: Quote = "";
-  let open = -1;
-  for (let i = 0; i < at; i++) {
-    const c = text.charAt(i);
-    if (quote === "'") {
-      if (c === "'") quote = "";
-    } else if (c === "\\") {
-      i += 1;
-    } else if (quote === '"') {
-      if (c === '"') quote = "";
-    } else if (c === "'" || c === '"') {
-      quote = c;
-      open = i;
-    }
-  }
-  return { quote, open: quote === "" ? -1 : open };
-}
-
-/**
- * Where the `quote` string holding `from` closes: the index of its closing
- * quote, on whatever line, since a newline inside quotes is part of the
- * string. If it never closes, the end of `from`'s line, so an unterminated
- * quote does not carry the mask onto the next command.
- */
-function closingQuote(text: string, from: number, quote: Quote): number {
-  let newline = -1;
-  for (let i = from; i < text.length; i++) {
-    const c = text.charAt(i);
-    if (c === "\\" && quote === '"') i += 1;
-    else if (c === quote) return i;
-    else if (c === "\n" && newline < 0) newline = i;
-  }
-  return newline >= 0 ? newline : text.length;
-}
-
-/**
- * Where the shell word holding a value that starts at `start` ends; before
- * `end`, the span `findSecrets` reported, only at an operator.
+ * `text` up to its first located credential, then {@link REDACTED} for all
+ * the rest.
  *
- * Upstream's value stops at the first whitespace or quote, so `TOKEN=demo\ phrase`
- * yields `demo\`, and `TOKEN=demo" phrase"` yields `demo`, though the shell
- * reads each as one word. That is harmless for detection, which is all upstream
- * uses the span for, but here the span is what gets masked: the rest would be
- * shown in the Secrets list and written to the audit log. Detection is left
- * exactly as upstream has it; only the mask is widened, over escapes
- * (backslash-newline included), adjacent quoted segments and plain characters,
- * up to an unescaped blank, newline or operator.
- *
- * A value inside quotes it did not open is read by what those quotes hold.
- * A complete quoted capture (`'{"TOKEN":"x","on":true}'`) is already
- * delimited and is not widened. A value that starts the quoted string
- * (`docker run -e "TOKEN=x;y z" img`) is one argument, every character of it
- * literal, so the mask runs to the closing quote. A value with words before
- * it inside the quotes (`bash -c "export TOKEN=x && echo done"`) sits in a
- * script, so the shell's word rules apply there, ending at the closing quote
- * at the latest.
- *
- * A quote left open on the value's line stops the mask at that line's end
- * rather than carrying it onto the next command.
- *
- * The mask is never shorter than the capture. Upstream's unquoted value runs
- * on through `&`, `|`, `<` and `>`, so `TOKEN=demo&& echo done` masks `demo&&`
- * though the shell ends the word at the operator. Cutting it there was tried
- * and exposed credentials wherever the operator is data: inside quotes
- * (`echo 'T=abc&def'`), in a here-document. Which one a given `&` is cannot be
- * told from the text alone, and masking too much is the safer mistake.
- */
-function shellWordEnd(text: string, start: number, end: number): number {
-  const { quote: outer, open } = quoteAt(text, start);
-  if (outer !== "") {
-    const captured = text.slice(start, end);
-    const q = captured.charAt(0);
-    if (captured.length >= 2 && (q === "'" || q === '"') && captured.endsWith(q)) return end;
-    if (!/\s/.test(text.slice(open + 1, start))) {
-      return Math.max(end, closingQuote(text, start, outer));
-    }
-  }
-  let quote: Quote = "";
-  // The first newline passed inside a quote, where an unclosed one gives up.
-  let quotedNewline = -1;
-  let i = start;
-  for (; i < text.length; i++) {
-    const c = text.charAt(i);
-    // A backslash escapes, except inside single quotes; and a single-quoted
-    // string the value sits in closes at its next `'` whatever precedes it.
-    if (c === "\\" && (quote !== "'" || outer === '"') && !(outer === "'" && text[i + 1] === "'")) {
-      i += 1;
-      continue;
-    }
-    if (c === outer) break;
-    if (quote !== "") {
-      if (c === quote) quote = "";
-      else if (c === "\n" && quotedNewline < 0) quotedNewline = i;
-      continue;
-    }
-    if (c === "'" || c === '"') quote = c;
-    else if (WORD_BREAK.test(c)) break;
-  }
-  if (quote !== "" && quotedNewline >= 0) i = quotedNewline;
-  return Math.max(end, Math.min(i, text.length));
-}
-
-/** Names of the patterns whose capture is a shell word. */
-const SHELL_WORD_PATTERNS: ReadonlySet<string> = new Set(
-  SECRET_PATTERNS.filter((p) => p.shellWord).map((p) => p.name)
-);
-
-/**
- * `text` with every located credential replaced by {@link REDACTED}.
- *
- * Spans are merged first: several patterns can claim overlapping parts of one
- * token (an OpenAI key also matches the generic `sk-` rule), and replacing
- * them one by one would leave a fragment of the credential between the masks.
+ * Not just the credential's span: the patterns locate a credential, they do
+ * not say where the shell word holding it ends, and every attempt to work
+ * that out (escapes, line continuations, mixed and nested quoting, operators
+ * that are data inside quotes or a here-document) still left part of some
+ * credential visible. Everything after the first one is hidden instead, which
+ * also covers a later repeat of the same value. The command stays
+ * recognisable by what precedes its first credential.
  */
 export function maskSecrets(text: string): string {
-  const spans = findSecrets(text)
-    .map((m) =>
-      SHELL_WORD_PATTERNS.has(m.pattern)
-        ? ([m.start, shellWordEnd(text, m.start, m.end)] as const)
-        : ([m.start, m.end] as const)
-    )
-    .sort((a, b) => a[0] - b[0]);
-  if (spans.length === 0) return text;
-
-  const merged: Array<[number, number]> = [];
-  for (const [start, end] of spans) {
-    const last = merged[merged.length - 1];
-    if (last && start <= last[1]) last[1] = Math.max(last[1], end);
-    else merged.push([start, end]);
-  }
-
-  let out = "";
-  let cursor = 0;
-  for (const [start, end] of merged) {
-    out += text.slice(cursor, start) + REDACTED;
-    cursor = end;
-  }
-  return out + text.slice(cursor);
+  const found = findSecrets(text);
+  if (found.length === 0) return text;
+  // A loop, not Math.min(...spread): a long command can hold more matches
+  // than a call takes arguments.
+  let first = found[0]!.start;
+  for (const m of found) if (m.start < first) first = m.start;
+  return text.slice(0, first) + REDACTED;
 }

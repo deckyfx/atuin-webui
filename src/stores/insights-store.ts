@@ -114,13 +114,23 @@ function skipBackticks(s: string, i: number): number {
 
 /**
  * The index just past the `$( ... )` opening at `i`, quote-aware and nested.
- * Unterminated: the end of `s`.
+ * A comment inside it is skipped to its newline, so the `)` in
+ * `$(printf x # )` + newline + `)` closes nothing. Unterminated: the end of `s`.
  */
 function skipSubstitution(s: string, i: number): number {
   let depth = 1;
   let j = i + 2;
+  // `#` opens a comment only where a word could start: after whitespace or an
+  // operator. Within a word (`a#`, `$#`, `a\ #`) and in quotes it is literal.
+  let wordStart = true;
   while (j < s.length) {
-    const c = s[j];
+    const c = s[j]!;
+    if (c === "#" && wordStart) {
+      const end = s.indexOf("\n", j);
+      j = end === -1 ? s.length : end;
+      continue;
+    }
+    wordStart = c === " " || c === "\t" || c === "\r" || c === "\n" || SHELL_OPERATOR.has(c);
     if (c === "\\") j += 2;
     else if (c === "'") {
       const end = s.indexOf("'", j + 1);
@@ -326,12 +336,13 @@ export class InsightsStore {
     // division does not truncate — every row would get its own "slot".
     // Integer division truncates toward zero, which is floor only for
     // timestamps >= 0; an imported pre-1970 row would land in the slot after
-    // its own, so negatives are shifted down first.
+    // its own. So a negative remainder takes one off the quotient. Not by
+    // shifting the timestamp down first: near the oldest representable
+    // nanosecond that subtraction leaves SQLite's integer range, and the slot
+    // comes back as a REAL that maps to the wrong day and hour.
     const slotNs = sql.raw(String(SLOT_NS));
     return db.all<SlotRow>(sql`
-      select case when timestamp < 0
-                  then (timestamp - (${slotNs} - 1)) / ${slotNs}
-                  else timestamp / ${slotNs} end as slot,
+      select timestamp / ${slotNs} - (timestamp % ${slotNs} < 0) as slot,
              count(*) as n,
              sum(exit <> -1) as known,
              sum(exit not in (0, -1)) as failed

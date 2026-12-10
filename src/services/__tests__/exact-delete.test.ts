@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { sql } from "drizzle-orm";
 import { AtuinCli } from "../atuin-cli";
-import type { CommandResult, PreviewResult, SearchRule } from "../atuin-cli";
+import type { CommandResult, SearchRule } from "../atuin-cli";
 import { atuinPrefixPattern, ExactDelete } from "../exact-delete";
 import { historyFixture } from "../../stores/__tests__/history-fixture";
 import type { HistoryDb } from "../../stores/history-query";
@@ -108,30 +108,10 @@ async function atuinMatches(
   return found.map((r) => r.id);
 }
 
-/** The commands {@link atuinMatches} would find, as atuin's preview lists them. */
-async function atuinMatchedCommands(
-  db: HistoryDb,
-  rule: SearchRule,
-  filters: readonly string[],
-  host: string
-): Promise<string[]> {
-  const hostOnly = !filters.includes(rule.filterMode ?? "global");
-  const found = await db.all<{ command: string }>(
-    sql`select command from history where deleted_at is null
-        and command like ${atuinPrefixPattern(rule.query)}
-        ${hostOnly ? sql`and hostname = ${host}` : sql``}`
-  );
-  return found.map((r) => r.command);
-}
-
 /** Replaces the CLI preview with {@link atuinMatches} under `filters`. */
 function mockAtuinPreview(db: HistoryDb, filters: readonly string[], host = "box:u") {
-  return spyOn(AtuinCli, "previewDelete").mockImplementation(
-    async (rule): Promise<PreviewResult> => {
-      const commands = await atuinMatchedCommands(db, rule, filters, host);
-      const unique = [...new Set(commands)];
-      return { total: commands.length, unique: unique.length, sample: unique };
-    }
+  return spyOn(AtuinCli, "previewDeleteIds").mockImplementation(async (rule) =>
+    atuinMatches(db, rule, filters, host)
   );
 }
 
@@ -139,9 +119,9 @@ describe("ExactDelete.run", () => {
   // Never the real binary: every test replaces deleteMatching, and the CLI
   // preview defaults to atuin's stock config, where global is allowed.
   let spy: ReturnType<typeof spyOn<typeof AtuinCli, "deleteMatching">> | undefined;
-  let preview: ReturnType<typeof spyOn<typeof AtuinCli, "previewDelete">> | undefined;
+  let preview: ReturnType<typeof spyOn<typeof AtuinCli, "previewDeleteIds">> | undefined;
   beforeEach(() => {
-    preview = spyOn(AtuinCli, "previewDelete").mockImplementation(async () => {
+    preview = spyOn(AtuinCli, "previewDeleteIds").mockImplementation(async () => {
       throw new Error("test did not set up the CLI preview");
     });
   });
@@ -351,38 +331,82 @@ describe("ExactDelete.run", () => {
     test("an equal count of a different command is refused, not deleted", async () => {
       const db = twoHosts();
       preview?.mockRestore();
-      // A sync swapped the counted row for a longer command between the scope
-      // read and atuin's preview: same count, different target.
-      preview = spyOn(AtuinCli, "previewDelete").mockImplementation(async () => {
-        const total = (await ExactDelete.scope("secret-cmd", db)).matched;
-        return { total, unique: 1, sample: ["secret-cmd --help"] };
+      // Between the scope read and atuin's preview a sync replaces one counted
+      // row with `secret-cmd ` (trailing space). atuin's prefix search reaches
+      // it, the count is still 2, and atuin prints both commands trimmed, so
+      // only the row ids tell them apart.
+      preview = spyOn(AtuinCli, "previewDeleteIds").mockImplementation(async (rule) => {
+        await db.run(sql`update history set deleted_at = 1 where id = 'here'`);
+        await db.run(
+          sql`insert into history (id, timestamp, duration, exit, command, cwd, session, hostname)
+              values ('swap', 1, 1, 0, 'secret-cmd ', '/', 's1', 'box:u')`
+        );
+        return atuinMatches(db, rule, ["global"], "box:u");
       });
       spy = atuinDelete(db, ["global"]);
-      const { results } = await ExactDelete.run(["secret-cmd"], { db });
+      const { results } = await ExactDelete.run(["secret-cmd"], {
+        db,
+        expected: new Map([["secret-cmd", 2]]),
+      });
       expect(results[0]).toMatchObject({ ok: false, removed: 0, scopeChanged: true });
       expect(spy).not.toHaveBeenCalled();
     });
 
+    test("a copy arriving between the scope read and atuin's preview is drift, not a config refusal", async () => {
+      const db = twoHosts();
+      preview?.mockRestore();
+      preview = spyOn(AtuinCli, "previewDeleteIds").mockImplementation(async (rule) => {
+        await db.run(
+          sql`insert into history (id, timestamp, duration, exit, command, cwd, session, hostname)
+              values ('late', 1, 1, 0, 'secret-cmd', '/', 's1', 'box:u')`
+        );
+        return atuinMatches(db, rule, ["global"], "box:u");
+      });
+      spy = atuinDelete(db, ["global"]);
+      const { results } = await ExactDelete.run(["secret-cmd"], { db });
+      expect(results[0]).toMatchObject({ ok: false, removed: 0, scopeChanged: true });
+      expect(results[0]?.message).not.toContain("config.toml");
+      expect(spy).not.toHaveBeenCalled();
+    });
+
     test("a command atuin prints trimmed is still recognised as the target", async () => {
-      // `--cmd-only` trims; history keeps the escaped trailing space.
+      // atuin prints commands trimmed; history keeps the escaped trailing
+      // space. The preview is matched by row id, which trimming cannot touch.
       const command = "printf foo\\ ";
       const db = rows([command]);
-      preview?.mockRestore();
-      preview = spyOn(AtuinCli, "previewDelete").mockImplementation(async () => ({
-        total: 1,
-        unique: 1,
-        sample: [command.trim()],
-      }));
+      globalAtuin(db);
       spy = spyOn(AtuinCli, "deleteMatching").mockImplementation(async () => ok);
       const { results } = await ExactDelete.run([command], { db });
       expect(results[0]).toMatchObject({ ok: true, removed: 1 });
       expect(spy).toHaveBeenCalledTimes(1);
     });
 
+    test("an error's text never carries the command back out", async () => {
+      // The command is the credential being cleaned up; errors can repeat it.
+      const command = "export AWS_SESSION_TOKEN=abcdef123456";
+      const db = rows([command]);
+      const sqlite = Object.assign(new Error(`constraint failed: '${command}'`), {
+        name: "SQLiteError",
+        code: "SQLITE_ERROR",
+      });
+      const scope = spyOn(ExactDelete, "scope").mockRejectedValueOnce(sqlite);
+      preview?.mockRestore();
+      preview = spyOn(AtuinCli, "previewDeleteIds").mockRejectedValue(new Error(`no match for ${command}`));
+      try {
+        const first = (await ExactDelete.run([command], { db })).results[0];
+        expect(first?.message).toBe("Skipped: could not establish scope. Database error SQLITE_ERROR.");
+        const second = (await ExactDelete.run([command], { db })).results[0];
+        expect(second?.message).toContain("<command>");
+        expect(second?.message).not.toContain("abcdef123456");
+      } finally {
+        scope.mockRestore();
+      }
+    });
+
     test("a CLI preview that fails skips the command without deleting", async () => {
       const db = twoHosts();
       preview?.mockRestore();
-      preview = spyOn(AtuinCli, "previewDelete").mockImplementation(async () => {
+      preview = spyOn(AtuinCli, "previewDeleteIds").mockImplementation(async () => {
         throw new Error("database is locked");
       });
       spy = atuinDelete(db, ["global"]);
