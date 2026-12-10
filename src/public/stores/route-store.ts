@@ -94,6 +94,11 @@ export const useRouteStore = create<RouteState>((set, get) => ({
     // the stale B callback commit after A and leave the page out of step with
     // the hash. Each callback commits only if it is still the latest sync.
     let generation = 0;
+    // Which section transition still owes a focus move. Separate from
+    // `generation`: a same-section update (history -> history/list) landing
+    // before the transition finishes must not cancel the focus the section
+    // change promised. Only a later SECTION change takes the obligation over.
+    let focusOwner = 0;
 
     const sync = (initial: boolean) => {
       const mine = ++generation;
@@ -116,6 +121,7 @@ export const useRouteStore = create<RouteState>((set, get) => ({
         return;
       }
 
+      focusOwner = mine;
       if (!document.startViewTransition) {
         set({ route });
         focusMain();
@@ -131,7 +137,7 @@ export const useRouteStore = create<RouteState>((set, get) => ({
       // finally, not then: a skipped transition rejects, and focus must still
       // move when it does. Only the latest navigation moves focus.
       transition.finished.finally(() => {
-        if (mine === generation) focusMain();
+        if (mine === focusOwner) focusMain();
       });
     };
     sync(true);

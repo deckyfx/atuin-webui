@@ -46,6 +46,11 @@ describe("parseDbUri", () => {
       path: "/data/100%/atuin.db",
     });
     expect(parseDbUri("sqlite:///data/a%20b.db")).toEqual({ kind: "sqlite", path: "/data/a b.db" });
+    // Both at once: the bare "%" stays, the valid escape still decodes.
+    expect(parseDbUri("sqlite:///data/100%/a%20b.db")).toEqual({
+      kind: "sqlite",
+      path: "/data/100%/a b.db",
+    });
   });
 
   test("reports postgres as unsupported rather than unrecognised", () => {

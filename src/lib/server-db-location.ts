@@ -60,6 +60,24 @@ export interface LocatorFs {
 }
 
 /**
+ * Decodes valid %XX escapes and leaves anything else literal, as sqlx does.
+ *
+ * decodeURIComponent is all-or-nothing: one bare "%" ("/data/100%/a%20b.db")
+ * makes it throw, and falling back to the raw string would also skip the
+ * valid "%20" -- naming a different file than the server opens. Each run of
+ * escapes is decoded on its own, and a run that is not valid UTF-8 is kept.
+ */
+function decodePercentEscapes(raw: string): string {
+  return raw.replace(/(?:%[0-9a-f]{2})+/gi, (run) => {
+    try {
+      return decodeURIComponent(run);
+    } catch {
+      return run;
+    }
+  });
+}
+
+/**
  * Parses an sqlx-style database URI as atuin server accepts it.
  *
  * sqlx strips `sqlite://` (or the bare `sqlite:` form) and treats the rest, up
@@ -80,16 +98,7 @@ export function parseDbUri(uri: string): ParsedDbUri | null {
 
   if (scheme === "sqlite") {
     const rest = trimmed.slice("sqlite:".length).replace(/^\/\//, "");
-    const raw = rest.split("?")[0] ?? "";
-    let name: string;
-    try {
-      name = decodeURIComponent(raw);
-    } catch {
-      // A literal "%" that is not an escape ("/data/100%/atuin.db") throws
-      // URIError. Keep the name as written rather than let the exception
-      // escape a function its callers treat as total.
-      name = raw;
-    }
+    const name = decodePercentEscapes(rest.split("?")[0] ?? "");
     // `sqlite::memory:` is a real sqlx form, but an in-memory database lives
     // and dies inside the server process: there is no file to open.
     if (!name || name === ":memory:") return { kind: "unsupported", scheme: "sqlite (in-memory)" };

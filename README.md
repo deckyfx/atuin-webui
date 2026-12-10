@@ -115,7 +115,7 @@ dashboard then judges the browser by the address the proxy appended to
 `X-Forwarded-For`, not by the proxy's own (always private) address, so the
 proxy cannot pass internet clients through by accident. For a chain of
 proxies (an edge proxy in front of a LAN one), set `TRUST_PROXY_HOPS` to the
-number of proxies. A proxy that is *not* declared this way is detected by its
+exact number of proxies; too many lets a client's forged entry through. A proxy that is *not* declared this way is detected by its
 forwarding headers and refused plain HTTP, so it cannot vouch for anyone.
 
 Images: `linux/amd64` and `linux/arm64`, distroless, non-root. Tags:
@@ -169,7 +169,7 @@ hidden.
 | `ALLOW_PUBLIC_BIND` | off | Required to listen beyond loopback; without it the server refuses to start. |
 | `ALLOW_LOCAL_HTTP` | off | Off loopback, accept the token over plain HTTP from loopback and private-network clients. |
 | `TRUST_PROXY_HEADERS` | off | A trusted reverse proxy is in front: honour `X-Forwarded-Proto` for TLS, and take the client address from the `X-Forwarded-For` entry the proxy appended. |
-| `TRUST_PROXY_HOPS` | `1` | How many trusted proxies are chained in front. The client is the `X-Forwarded-For` entry this many places from the end. |
+| `TRUST_PROXY_HOPS` | `1` | How many trusted proxies are chained in front. The client is the `X-Forwarded-For` entry this many places from the end. Must match the real chain exactly: a higher value lets a client's own forged entry be judged. |
 | `ATUIN_SYNC_ADDRESS` | unset | The sync server the dashboard's atuin client uses, forwarded to every CLI call (atuin applies it over `config.toml`'s `sync_address`). |
 
 **Dashboard state**

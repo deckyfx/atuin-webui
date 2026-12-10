@@ -287,9 +287,13 @@ class EnvConfig {
    * How many trusted reverse proxies sit in front, each appending to
    * X-Forwarded-For. The client is the entry this many places from the end;
    * with the default of 1 that is the address the single proxy saw. Set it to
-   * 2 for a chain such as an edge proxy in front of a LAN proxy. Too high is
-   * safe (the header is then too short and nothing is trusted); too low
-   * trusts an inner proxy's private address.
+   * 2 for a chain such as an edge proxy in front of a LAN proxy.
+   *
+   * It must match the real chain EXACTLY, in both directions. Too low judges
+   * an inner proxy's private address. Too high judges an entry the client
+   * wrote itself: with one proxy and a value of 2, a client sending
+   * "X-Forwarded-For: 10.0.0.7" reaches us as "10.0.0.7, <its real address>"
+   * and is judged as 10.0.0.7. Nothing here can detect a wrong count.
    */
   get TRUST_PROXY_HOPS(): number {
     const raw = Bun.env.TRUST_PROXY_HOPS;
