@@ -113,6 +113,35 @@ function skipBackticks(s: string, i: number): number {
 }
 
 /**
+ * The index just past the `${ ... }` opening at `i`, nested and quote-aware.
+ * Unterminated: the end of `s`.
+ */
+function skipParameter(s: string, i: number): number {
+  // `${...}`: everything inside is the expansion's text, `#` and `)`
+  // included (`${unset:- #}`, `${x#prefix}`), up to its own closing brace.
+  let depth = 1;
+  let j = i + 2;
+  while (j < s.length) {
+    const c = s[j]!;
+    if (c === "\\") j += 2;
+    else if (c === "'") {
+      const end = s.indexOf("'", j + 1);
+      j = end === -1 ? s.length : end + 1;
+    } else if (c === '"') j = skipDoubleQuoted(s, j);
+    else if (c === "`") j = skipBackticks(s, j);
+    else if (s.startsWith("$(", j)) j = skipSubstitution(s, j);
+    else if (s.startsWith("${", j)) {
+      depth += 1;
+      j += 2;
+    } else {
+      if (c === "}" && --depth === 0) return j + 1;
+      j += 1;
+    }
+  }
+  return s.length;
+}
+
+/**
  * The index just past the `$( ... )` opening at `i`, quote-aware and nested.
  * A comment inside it is skipped to its newline, so the `)` in
  * `$(printf x # )` + newline + `)` closes nothing. Unterminated: the end of `s`.
@@ -136,6 +165,7 @@ function skipSubstitution(s: string, i: number): number {
       const end = s.indexOf("'", j + 1);
       j = end === -1 ? s.length : end + 1;
     } else if (c === '"') j = skipDoubleQuoted(s, j);
+    else if (s.startsWith("${", j)) j = skipParameter(s, j);
     else if (s.startsWith("$(", j)) j = skipSubstitution(s, j);
     else {
       if (c === "(") depth += 1;

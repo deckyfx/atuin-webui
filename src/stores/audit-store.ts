@@ -2,7 +2,7 @@ import { desc, eq } from "drizzle-orm";
 import { getAppDb } from "../db/app";
 import { pruneAudit } from "../db/app-schema";
 import type { PruneAuditRow, NewPruneAudit } from "../db/app-schema";
-import { maskSecrets } from "../lib/secrets";
+import { findSecrets, REDACTED } from "../lib/secrets";
 
 /**
  * Patterns that commonly carry a secret inline in a shell command.
@@ -87,10 +87,51 @@ const REDACTIONS: Array<[RegExp, Replacement]> = [
  * on what is left, where no inserted mask can be followed by anything.
  */
 export function redactCommand(command: string): string {
+  const found = findSecrets(command);
+  if (found.length === 0) return applyHeuristics(command);
+
+  // Cut at the first recognised credential, as maskSecrets does, but first
+  // move the cut back to the start of any name- or flag-based value that runs
+  // across it. Cutting through such a value split it: a quoted password
+  // holding a token (`--password 'correct horse ghp_… suffix'`) lost its
+  // closing quote, so the heuristic took only `'correct` and left `horse`;
+  // applying the heuristics before the cut instead let one swallow part of
+  // the token (`--password ghp_…"correct horse"`) and hid it from the cut.
+  // Moving a cut can create a new crossing further back, hence the loop.
+  let cut = found[0]!.start;
+  for (const m of found) if (m.start < cut) cut = m.start;
+  for (let moved = true; moved; ) {
+    moved = false;
+    for (const [re, to] of REDACTIONS) {
+      for (const m of command.matchAll(re)) {
+        const end = m.index + m[0].length;
+        const valueStart = m.index + keptPrefixLength(m, to);
+        if (valueStart < cut && end > cut) {
+          cut = valueStart;
+          moved = true;
+        }
+      }
+    }
+  }
+  return applyHeuristics(command.slice(0, cut)) + REDACTED;
+}
+
+/**
+ * How much of a heuristic's match its replacement keeps in front of the
+ * masked value: the `$1` prefix (`--password `, `TOKEN=`), or the `-p` rule's
+ * leading blank, flag and gap. Zero for the rules that replace the whole
+ * match (JWTs, hex blobs).
+ */
+function keptPrefixLength(m: RegExpExecArray | RegExpMatchArray, to: Replacement): number {
+  if (typeof to === "function") return (m[1] ?? "").length + (m[2] ?? "").length + (m[3] ?? "").length;
+  return to.startsWith("$1") ? (m[1] ?? "").length : 0;
+}
+
+/** The name- and flag-based masks, applied to `text` in order. */
+function applyHeuristics(text: string): string {
   return REDACTIONS.reduce(
-    (acc, [re, to]) =>
-      typeof to === "string" ? acc.replace(re, to) : acc.replace(re, to),
-    maskSecrets(command)
+    (acc, [re, to]) => (typeof to === "string" ? acc.replace(re, to) : acc.replace(re, to)),
+    text
   );
 }
 

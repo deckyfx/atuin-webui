@@ -662,7 +662,8 @@ export function HistoryPage() {
       </fieldset>
       {rangeError && (
         <p id="history-range-error" role="alert" className="mb-3 text-xs text-danger">
-          {rangeError.message} The list below still shows the previous dates.
+          {rangeError.message}{" "}
+          {data ? "The list below still shows the previous dates." : "History reloads once the dates are fixed."}
         </p>
       )}
 
@@ -783,6 +784,16 @@ export function HistoryPage() {
               <tr>
                 <td colSpan={7} className="px-4 py-8 text-center text-danger">
                   {loadError}
+                </td>
+              </tr>
+            )}
+            {/* Rows dropped after a delete while the dates were not applied:
+                the reload waits for valid dates, so say so rather than show
+                an empty table with no status. */}
+            {!loading && !loadError && !data && rangeError && (
+              <tr>
+                <td colSpan={7} className="px-4 py-8 text-center text-ink-subtle">
+                  Fix the dates above to reload history.
                 </td>
               </tr>
             )}

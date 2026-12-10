@@ -78,12 +78,11 @@ describe("redactCommand after the credential pass", () => {
   test("keeps nothing after a credential the first pass found", () => {
     // The credential pass hides everything from the first credential on, so
     // no form of quoting or operator can leave part of the value behind.
-    expect(redactCommand("export AWS_SESSION_TOKEN='abc123';echo done")).toBe(
-      "export AWS_SESSION_TOKEN=«redacted»"
-    );
-    expect(redactCommand("export AWS_SESSION_TOKEN=abc123&&echo done")).toBe(
-      "export AWS_SESSION_TOKEN=«redacted»"
-    );
+    // Which mask shows («redacted» or ****) depends on which pass reached the
+    // value first; what matters is that nothing of it, or after it, survives.
+    for (const command of ["export AWS_SESSION_TOKEN='abc123';echo done", "export AWS_SESSION_TOKEN=abc123&&echo done"]) {
+      expect(redactCommand(command)).toMatch(/^export AWS_SESSION_TOKEN=(?:«redacted»|\*\*\*\*)$/);
+    }
     // Literal asterisks are just text to the heuristics: the quoted header
     // value is taken whole, `;dummy` included.
     expect(redactCommand('curl -H "X-API-Key: ****;dummy" https://example.test')).not.toContain("dummy");
@@ -212,5 +211,25 @@ describe("credential headers", () => {
       expect(out).toContain("https://x");
       expect(out).toContain("curl");
     }
+  });
+});
+
+describe("redactCommand, quoted values holding a credential", () => {
+  test("a quoted password with a vendor token inside is masked whole", () => {
+    const token = "ghp_" + "A".repeat(36);
+    const out = redactCommand(`deploy --password 'correct horse ${token} suffix'`);
+    expect(out).toBe("deploy --password ****");
+    expect(out).not.toContain("horse");
+  });
+
+  test("a token that a flag's value runs into is cut at the value, keeping nothing after", () => {
+    const token = "ghp_" + "A".repeat(36);
+    const out = redactCommand(`tool --password ${token}"correct horse"`);
+    expect(out).toBe("tool --password ****");
+  });
+
+  test("a positional vendor token is still cut at", () => {
+    const token = "ghp_" + "A".repeat(36);
+    expect(redactCommand(`git clone https://${token}@github.com/o/r`)).toBe("git clone https://****");
   });
 });

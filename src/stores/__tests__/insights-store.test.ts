@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import * as historySchema from "../../db/history-schema";
-import { AuthorSplitUnavailableError, InsightsStore, type HistoryDb } from "../insights-store";
+import { AuthorSplitUnavailableError, firstShellWord, InsightsStore, type HistoryDb } from "../insights-store";
 import { ZoneClock } from "../../lib/zone-clock";
 
 /**
@@ -302,6 +302,13 @@ describe("InsightsStore edge rows", () => {
       { label: "(cd", failed: 1, known: 1 },
       { label: "a\\;b", failed: 1, known: 1 },
     ]);
+  });
+
+  test("a `#` inside a parameter expansion is text, not a comment", () => {
+    expect(firstShellWord("$(printf '%s' ${unset:- #}) arg")).toBe("$(printf '%s' ${unset:- #})");
+    expect(firstShellWord("$(echo ${x#prefix}) arg")).toBe("$(echo ${x#prefix})");
+    // A backtick substitution inside the expansion hides its own braces.
+    expect(firstShellWord("$(echo ${x:-(`printf }`)}) tail")).toBe("$(echo ${x:-(`printf }`)})");
   });
 
   test("a `)` in a comment inside a substitution does not close it", () => {

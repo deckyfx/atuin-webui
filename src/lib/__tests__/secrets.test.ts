@@ -79,6 +79,22 @@ describe("false-positive guards", () => {
 });
 
 describe("maskSecrets", () => {
+  test("takes a kubectl patch value from its own command only", () => {
+    expect(maskSecrets(`kubectl patch secret s -p '{"data":{"k":"djE="}}'`)).toBe("kubectl patch secret s -p ****");
+    // A Secret may be named `kubectl`; only a command separator ends the command.
+    expect(maskSecrets(`kubectl patch secret kubectl -p '{"data":{"k":"djE="}}'`)).toBe(
+      "kubectl patch secret kubectl -p ****"
+    );
+    // A quoted separator inside an argument does not end the command.
+    expect(maskSecrets(`kubectl --kubeconfig '/tmp/a;b' patch secret s -p '{"data":{"k":"djE="}}'`)).toBe(
+      "kubectl --kubeconfig '/tmp/a;b' patch secret s -p ****"
+    );
+    // A later, unrelated kubectl command's -p is not the secret's patch.
+    expect(maskSecrets("kubectl create secret generic s && kubectl get pods -p x")).toBe(
+      "kubectl create secret generic s && kubectl get pods -p x"
+    );
+  });
+
   test("keeps the command up to its first credential and hides the rest", () => {
     expect(maskSecrets("export AWS_SESSION_TOKEN=demo && echo done")).toBe("export AWS_SESSION_TOKEN=****");
     expect(maskSecrets("atuin login -u me -p hunter22 --verbose")).toBe("atuin login -u me -p ****");

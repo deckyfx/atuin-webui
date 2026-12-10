@@ -24,6 +24,14 @@ describe("purge loop progress", () => {
     ).toBe("uncertain");
   });
 
+  test("a command whose scope moved stops the purge without claiming a failure", () => {
+    const body = { deleted: 1, refused: [{ command: "b", message: "Skipped", scopeChanged: true }] };
+    expect(purgeStop(body, ["a", "b"], null)).toBe("changed");
+    const toast = describePurgeStop("changed", 4, 2, "commands");
+    expect(toast.kind).toBe("info");
+    expect(toast.text).not.toContain("failed");
+  });
+
   test("an ordinary partial batch proceeds", () => {
     expect(purgeStop({ deleted: 1, refused: [{ command: "b", message: "m" }] }, ["a", "b"], null)).toBeNull();
   });

@@ -3,7 +3,6 @@ import { ChartPie, Trash2, Eye, AlertTriangle, X, Info } from "lucide-react";
 import { Card, Skeleton } from "../components/Card";
 import { getJson, postJson, errorMessage, hasNumber } from "../lib/http";
 import { useToastStore, type ToastKind } from "../stores/toast-store";
-import { scopeStale } from "../lib/batch-delete";
 
 interface Category {
   id: string;
@@ -30,11 +29,14 @@ interface Analysis {
 }
 
 /** What /api/history/delete-batch answers when not every command was refused. */
+/** Why a purge loop stopped early; see {@link purgeStop}. */
+type PurgeStop = "refused" | "uncertain" | "changed" | "repeated";
+
 interface BatchBody {
   deleted?: number;
   alreadyGone?: number;
   outcomeUnknown?: boolean;
-  refused?: Array<{ command: string; message?: string; outcomeUnknown?: boolean }>;
+  refused?: Array<{ command: string; message?: string; outcomeUnknown?: boolean; scopeChanged?: boolean }>;
 }
 
 /**
@@ -45,6 +47,9 @@ interface BatchBody {
  * - "uncertain": atuin failed partway through a delete, so some entries may
  *   be gone and the counts shown when the purge was confirmed no longer
  *   describe what is on disk. The next batch is not submitted unseen.
+ * - "changed": a command's scope moved between its checks (a sync landed)
+ *   and it was skipped untouched. Nothing failed, but what the purge was
+ *   confirmed against has changed, so it stops for a fresh look too.
  * - "repeated": the server handed back the batch it just processed. Not a
  *   refusal: the commands may have been deleted and recorded again since
  *   (the producers read live rows), and such a round's deletions count. It is
@@ -55,9 +60,11 @@ export function purgeStop(
   body: BatchBody,
   batch: readonly string[],
   previous: readonly string[] | null
-): "refused" | "uncertain" | "repeated" | null {
+): PurgeStop | null {
   if (!body.deleted && !body.alreadyGone) return "refused";
-  if (scopeStale(body)) return "uncertain";
+  const refused = body.refused ?? [];
+  if (body.outcomeUnknown === true || refused.some((r) => r.outcomeUnknown === true)) return "uncertain";
+  if (refused.some((r) => r.scopeChanged === true)) return "changed";
   const repeated =
     previous !== null && previous.length === batch.length && previous.every((c, i) => c === batch[i]);
   return repeated ? "repeated" : null;
@@ -68,7 +75,7 @@ export function purgeStop(
  * (`removed`, including the last round) and the size of the last batch.
  */
 export function describePurgeStop(
-  stop: "refused" | "uncertain" | "repeated",
+  stop: PurgeStop,
   removed: number,
   batchSize: number,
   noun: string
@@ -81,6 +88,11 @@ export function describePurgeStop(
       return {
         kind: "error",
         text: `${after}: atuin failed partway through a delete and may have removed more. Review the counts before purging again.`,
+      };
+    case "changed":
+      return {
+        kind: "info",
+        text: `${after}: some ${noun} changed while being checked and were left alone. Review the counts before purging again.`,
       };
     case "repeated":
       return {

@@ -238,9 +238,9 @@ export class SecretStore {
     // Sequential, matching the delete: each count is a full table scan (see
     // MAX_COMMAND_BATCH), and parallel reads of one sqlite file gain nothing.
     for (const { id, command } of found) {
-      // redactCommand starts from maskSecrets, which masks every span
-      // findSecrets reports for this same text, so nothing resolve() matched
-      // on can survive into the masked form.
+      // redactCommand cuts at or before the first span findSecrets reports
+      // for this same text and keeps nothing after it, so nothing resolve()
+      // matched on can survive into the masked form.
       const masked = redactCommand(command);
       let scope: ExactScope;
       try {
