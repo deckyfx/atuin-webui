@@ -544,22 +544,20 @@ const PATTERN_DEFS: readonly PatternDef[] = [
   {
     name: "Kubernetes secret create/patch",
     literals: ["kubectl"],
-    // Not upstream's exactly. Both runs, before the subcommand and before
+    // NOT FULLY SUPPORTED: common, everyday forms only. Every kubectl
+    // command line cannot be recognised by a pattern, so detection covers
+    // `kubectl create|patch|replace|edit secret ...` and `-p`/`--patch` values
+    // as usually typed, including quoted arguments, escaped separators and a
+    // Secret named `kubectl`. Unusual spellings (escaped letters inside a
+    // word, very long option lists) may go unreported; that is accepted, not
+    // a bug to chase.
+    //
+    // Not upstream's exactly: both runs, before the subcommand and before
     // `-p`, stop at a command separator or where the next kubectl command
-    // starts, step over quoted segments and backslash escapes whole (a `;`
-    // in `--kubeconfig '/tmp/a;b'` or `/tmp/a\;b` is not a separator; a
-    // backslash before a letter goes alone, so `\patch` still reads as
-    // `patch`, as the shell reads it, and an escaped `\kubectl` value is
-    // not a new command), and
-    // are capped in
-    // length. Upstream's ran to the end of the line, which JS's backtracking
-    // rescans from every mention: seconds on a long line. The cap keeps each
-    // mention's work bounded even when quotes hide the next one; a kubectl
-    // command with more than 512 characters (a quoted string or an escape
-    // counting as one) before `secret`, or between it and `-p`, goes
-    // unreported. A `-p` from a later command is not this secret's patch, and
-    // after the subcommand a command start is `kubectl` plus a word, since a
-    // Secret may itself be named `kubectl` (followed by `-p` or a flag).
+    // starts, step over quoted segments and backslash escapes whole, and are
+    // capped at 512 units. Upstream's ran to the end of the line, which JS's
+    // backtracking rescans from every mention: seconds on a long line. A `-p`
+    // from a later command is not this secret's patch.
     source: String.raw`\bkubectl\s(?:\\[^A-Za-z]|\\(?=[A-Za-z])|'[^'\n]*'|"(?:[^"\\\n]|\\.)*"|(?!(?<!\\)\bkubectl\s)[^\n;&|'"\\]){0,512}?\b(?:create|patch|replace|edit)\s+secrets?\b(?:(?:\\[^A-Za-z]|\\(?=[A-Za-z])|'[^'\n]*'|"(?:[^"\\\n]|\\.)*"|(?!(?<!\\)\bkubectl\s+[A-Za-z])[^\n;&|'"\\]){0,512}?\s(?:-p|--patch)(?:=|[ \t]+)(?<secret>'[^'\n]*'|"(?:[^"\\\n]|\\.)*"|[^\s"']+))?`,
   },
 ];
