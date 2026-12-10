@@ -26,7 +26,9 @@ export function ActivityPage() {
   const total = activity.reduce((sum, a) => sum + a.count, 0);
 
   return (
-    <div className="space-y-6">
+    // Same padding as every other page: without it the admin pages sat flush
+    // against the sidebar.
+    <div className="p-4 sm:p-8 space-y-6">
       <div>
         <h1 className="text-xl font-semibold text-ink">Sync Activity</h1>
         <p className="text-ink-subtle text-sm mt-1">

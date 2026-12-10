@@ -1,4 +1,23 @@
 import { envConfig } from "../env-config";
+
+/**
+ * atuin settings the dashboard forwards to the CLI as environment overrides.
+ *
+ * atuin reads `ATUIN_<KEY>` variables over its config.toml (settings.rs:
+ * `Environment::with_prefix("atuin")`), so ATUIN_SYNC_ADDRESS sets
+ * `sync_address` for every command -- login and sync included. Without this
+ * the dashboard's spawn environment, a deliberate whitelist, dropped it, and
+ * a fresh container's client silently synced to atuin's public server
+ * instead of the one named in its compose file.
+ *
+ * Only named settings pass: forwarding every ATUIN_* variable would also hand
+ * the CLI the dashboard's own configuration (ATUIN_PROFILE, ATUIN_BIN, ...),
+ * which atuin would try to parse as settings.
+ */
+export function atuinSettingOverrides(): Record<string, string> {
+  const sync = envConfig.SYNC_ADDRESS?.trim();
+  return sync ? { ATUIN_SYNC_ADDRESS: sync } : {};
+}
 import { resolveAtuinBin } from "./atuin-binary";
 
 /** Matching strategy passed to `atuin search --search-mode`. */
@@ -167,6 +186,7 @@ export class AtuinCli {
       ATUIN_SESSION: await this.session(),
       ATUIN_CONFIG_DIR: envConfig.CLIENT_CONFIG_DIR,
       XDG_DATA_HOME: envConfig.XDG_DATA_HOME,
+      ...atuinSettingOverrides(),
     };
   }
 

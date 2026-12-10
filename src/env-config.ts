@@ -125,8 +125,9 @@ class EnvConfig {
     return join(dir, "..");
   }
 
-  /** Sync server. Only consulted during bootstrap; afterwards the client's
-   *  own config.toml governs. */
+  /** Sync server address. Forwarded to every atuin CLI call as
+   *  ATUIN_SYNC_ADDRESS, which atuin applies over config.toml's
+   *  `sync_address` -- see atuinSettingOverrides. Unset, config.toml governs. */
   get SYNC_ADDRESS(): string | undefined {
     return Bun.env.ATUIN_SYNC_ADDRESS;
   }

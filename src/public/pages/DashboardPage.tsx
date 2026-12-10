@@ -77,7 +77,7 @@ export function DashboardPage() {
 
   if (error) {
     return (
-      <div className="p-8">
+      <div className="p-4 sm:p-8">
         <p className="text-danger text-sm bg-danger-soft border border-danger/30 rounded-lg px-4 py-3">
           {error}
         </p>
@@ -86,7 +86,7 @@ export function DashboardPage() {
   }
 
   return (
-    <div className="p-8 space-y-6">
+    <div className="p-4 sm:p-8 space-y-6">
       <header>
         <h1 className="text-2xl font-bold text-ink">Overview</h1>
         <p className="text-ink-subtle text-sm mt-1">
@@ -101,7 +101,7 @@ export function DashboardPage() {
         </p>
       </header>
 
-      <div className="grid grid-cols-4 gap-4">
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <StatCard
           label="Commands"
           value={overview ? overview.totalCommands.toLocaleString() : "—"}
@@ -133,7 +133,7 @@ export function DashboardPage() {
         )}
       </Card>
 
-      <div className="grid grid-cols-2 gap-6">
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <Card title="Most-run commands" sub="By first word — the batch-prune targets">
           {!loaded ? (
             <Skeleton height={200} />

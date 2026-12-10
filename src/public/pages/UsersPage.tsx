@@ -135,7 +135,9 @@ export function UsersPage() {
   if (error) return <div className="text-danger text-sm p-8">{error}</div>;
 
   return (
-    <div className="space-y-6">
+    // Same padding as every other page: without it the admin pages sat flush
+    // against the sidebar.
+    <div className="p-4 sm:p-8 space-y-6">
       <div>
         <h1 className="text-xl font-semibold text-ink">Users</h1>
         {deleteError && (
