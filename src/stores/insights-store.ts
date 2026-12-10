@@ -83,6 +83,96 @@ export function agentPredicate(basis: Exclude<AgentBasis, null>): string {
     : `(${byName})`;
 }
 
+/**
+ * The index just past the double-quoted string opening at `i`.
+ *
+ * A command substitution inside it is skipped whole, so the quotes nested in
+ * `"$(printf "My Tools")"` do not close the outer string. Unterminated: the
+ * end of `s`.
+ */
+function skipDoubleQuoted(s: string, i: number): number {
+  let j = i + 1;
+  while (j < s.length && s[j] !== '"') {
+    if (s[j] === "\\") j += 2;
+    else if (s.startsWith("$(", j)) j = skipSubstitution(s, j);
+    else if (s[j] === "`") j = skipBackticks(s, j);
+    else j += 1;
+  }
+  return Math.min(j + 1, s.length);
+}
+
+/**
+ * The index just past the backtick substitution opening at `i`; quotes
+ * inside it do not end anything outside it. Backticks do not nest unescaped,
+ * so the next unescaped backtick closes it. Unterminated: the end of `s`.
+ */
+function skipBackticks(s: string, i: number): number {
+  let j = i + 1;
+  while (j < s.length && s[j] !== "`") j += s[j] === "\\" ? 2 : 1;
+  return Math.min(j + 1, s.length);
+}
+
+/**
+ * The index just past the `$( ... )` opening at `i`, quote-aware and nested.
+ * Unterminated: the end of `s`.
+ */
+function skipSubstitution(s: string, i: number): number {
+  let depth = 1;
+  let j = i + 2;
+  while (j < s.length) {
+    const c = s[j];
+    if (c === "\\") j += 2;
+    else if (c === "'") {
+      const end = s.indexOf("'", j + 1);
+      j = end === -1 ? s.length : end + 1;
+    } else if (c === '"') j = skipDoubleQuoted(s, j);
+    else if (s.startsWith("$(", j)) j = skipSubstitution(s, j);
+    else {
+      if (c === "(") depth += 1;
+      else if (c === ")" && --depth === 0) return j + 1;
+      j += 1;
+    }
+  }
+  return s.length;
+}
+
+/**
+ * The first word of a command as the shell splits it.
+ *
+ * Quotes and backslashes keep whitespace inside the word, so
+ * `"/opt/My Tools/check" --quick` is one program, not `"/opt/My`; splitting
+ * on the first space merged distinct quoted paths into one failure group.
+ * A command substitution, `$( )` or backticks, is part of the word too,
+ * quotes inside it included (`"/opt/$(printf "My Tools")/check"`). Tabs and newlines separate words as
+ * spaces do, and leading whitespace is skipped (legacy atuin kept it, and
+ * " git" is still git). The word is returned as typed, quotes included. An
+ * unterminated quote or substitution runs to the end.
+ */
+export function firstShellWord(command: string): string {
+  const s = command.replace(/^[ \t\r\n]+/, "");
+  let i = 0;
+  while (i < s.length) {
+    const c = s[i];
+    if (c === " " || c === "\t" || c === "\r" || c === "\n") break;
+    if (c === "\\") {
+      i += 2;
+    } else if (c === "'") {
+      // Single quotes have no escapes: the word resumes after the next one.
+      const end = s.indexOf("'", i + 1);
+      i = end === -1 ? s.length : end + 1;
+    } else if (c === '"') {
+      i = skipDoubleQuoted(s, i);
+    } else if (s.startsWith("$(", i)) {
+      i = skipSubstitution(s, i);
+    } else if (c === "`") {
+      i = skipBackticks(s, i);
+    } else {
+      i += 1;
+    }
+  }
+  return s.slice(0, i);
+}
+
 /** Thrown when a filter is requested that this database cannot answer. */
 export class AuthorSplitUnavailableError extends Error {
   constructor() {
@@ -385,12 +475,6 @@ export class InsightsStore {
       toNs: nowMs * 1_000_000,
     };
 
-    // The first word as the shell splits it: tabs and newlines separate words
-    // too, so `git<TAB>push` and a multi-line `cd x<LF>make` rank under their
-    // program rather than as whole command lines. ltrim: legacy atuin kept
-    // leading spaces, and " git" is still git.
-    const spaced = "ltrim(replace(replace(replace(command, char(9), ' '), char(10), ' '), char(13), ' '))";
-    const firstWord = sql.raw(`substr(${spaced}, 1, instr(${spaced} || ' ', ' ') - 1)`);
     const ranked = (label: SQL) =>
       db.all<FailingCommand>(sql`
         select ${label} as label,
@@ -408,7 +492,7 @@ export class InsightsStore {
     // chart and the rankings describe the same rows: a failure synced in
     // between separate statements could appear in the chart and the list
     // beside an overall count that missed it.
-    const { o, slotRows, byFirstWord, byCommand } = db.transaction(() => {
+    const { o, slotRows, perCommand, byCommand } = db.transaction(() => {
       const [o] = db.all<{ total: number; succeeded: number; failed: number; unknown: number }>(sql`
         select count(*) as total,
                coalesce(sum(exit = 0), 0) as succeeded,
@@ -419,10 +503,33 @@ export class InsightsStore {
       return {
         o,
         slotRows: this.slots(db, where, range),
-        byFirstWord: ranked(firstWord),
+        // Every distinct command, not only failing ones: a program's known
+        // runs include its commands that never failed.
+        perCommand: db.all<{ command: string; failed: number; known: number }>(sql`
+          select command, sum(exit not in (0, -1)) as failed, sum(exit <> -1) as known
+          from history where ${where}
+          group by command
+        `),
         byCommand: ranked(sql.raw("command")),
       };
     });
+
+    // First words in JS, like topCommands' normalising: quoting cannot be
+    // followed in SQL, and grouping by command first means each distinct
+    // command is tokenised once rather than once per run.
+    const byWord = new Map<string, FailingCommand>();
+    for (const r of perCommand) {
+      const label = firstShellWord(r.command);
+      const acc = byWord.get(label) ?? { label, failed: 0, known: 0 };
+      acc.failed += r.failed;
+      acc.known += r.known;
+      byWord.set(label, acc);
+    }
+    // Same order as the SQL ranking: failures, then label by code unit.
+    const byFirstWord = [...byWord.values()]
+      .filter((c) => c.failed > 0)
+      .sort((a, b) => b.failed - a.failed || (a.label < b.label ? -1 : a.label > b.label ? 1 : 0))
+      .slice(0, limit);
     const total = o?.total ?? 0;
     const unknown = o?.unknown ?? 0;
 

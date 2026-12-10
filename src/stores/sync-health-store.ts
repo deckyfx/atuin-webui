@@ -1,4 +1,4 @@
-import { count, sql } from "drizzle-orm";
+import { count, eq, sql } from "drizzle-orm";
 import { getServerDb } from "../db";
 import type { ServerDb } from "../db";
 import { store, users } from "../db/schema";
@@ -55,6 +55,7 @@ export interface SyncHealth {
  */
 export class SyncHealthStore {
   static async get(staleDays: number, db: ServerDb = getServerDb(), now = Date.now()): Promise<SyncHealth> {
+    const cutoff = now - staleDays * 86_400_000;
     const rows = await db
       .select({
         userId: store.userId,
@@ -67,22 +68,29 @@ export class SyncHealthStore {
         maxIdx: sql<number>`max(${store.idx})`,
         // ms in SQL: the ns value is past 2^53 and arrives in JS rounded.
         lastRecord: sql<number | null>`max(${store.timestamp}) / 1000000`,
+        // Freshness from the stored ns, not from lastRecord: the division
+        // drops the sub-millisecond part, so a record a fraction of a
+        // millisecond newer than the cutoff would compare as stale.
+        fresh: sql<number>`coalesce(max(${store.timestamp}) > ${BigInt(cutoff) * 1_000_000n}, 0)`,
         // Bytes, not characters: length() of text counts characters.
         payloadBytes: sql<number>`coalesce(sum(length(cast(${store.data} as blob))), 0)`,
+        // Joined, not read in a second query: one statement is one snapshot.
+        // Separately, an account deleted between the two reads had its
+        // records reported as orphans that neither state contained. Constant
+        // within a group, since the group includes the user id; a genuine
+        // orphan has no match and stays null.
+        username: users.username,
       })
       .from(store)
+      .leftJoin(users, eq(users.id, store.userId))
       .groupBy(store.userId, sql`2`, store.tag);
 
-    const names = new Map(
-      (await db.select({ id: users.id, username: users.username }).from(users)).map((u) => [
-        u.id,
-        u.username,
-      ])
-    );
-
-    const cutoff = now - staleDays * 86_400_000;
     const byUser = new Map<number, Map<string, HostHealth>>();
+    const names = new Map<number, string | null>();
+    /** Hosts with at least one record newer than the cutoff. */
+    const fresh = new Set<HostHealth>();
     for (const r of rows) {
+      names.set(r.userId, r.username);
       const hosts = byUser.get(r.userId) ?? new Map<string, HostHealth>();
       byUser.set(r.userId, hosts);
       const host = hosts.get(r.host) ?? {
@@ -103,6 +111,7 @@ export class SyncHealthStore {
       });
       host.records += r.records;
       host.payloadBytes += r.payloadBytes;
+      if (r.fresh === 1) fresh.add(host);
       if (r.lastRecord !== null && (host.lastRecord === null || r.lastRecord > host.lastRecord)) {
         host.lastRecord = r.lastRecord;
       }
@@ -114,8 +123,9 @@ export class SyncHealthStore {
       for (const h of list) {
         // Per host, not per tag: a machine that syncs history daily but set
         // an alias once a year is healthy. A host with no timestamp at all
-        // counts as stale — it cannot show it is alive.
-        h.stale = h.lastRecord === null || h.lastRecord < cutoff;
+        // counts as stale — it cannot show it is alive. Exactly `staleDays`
+        // old is "staleDays or more", so fresh means strictly newer.
+        h.stale = !fresh.has(h);
         h.tags.sort((a, b) => b.records - a.records);
       }
       list.sort((a, b) => (b.lastRecord ?? 0) - (a.lastRecord ?? 0));

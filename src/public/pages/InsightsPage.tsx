@@ -175,10 +175,13 @@ export function InsightsPage() {
           The human/agent filter is unavailable: {authorsError}
         </p>
       )}
-      {[patternsError, failuresError].map(
-        (message) =>
+      {/* Keyed by source, not text: both requests fail with the same message
+          when the cause is shared (the server is down), and a shared key made
+          React drop or duplicate one of the two alerts. */}
+      {([["patterns", patternsError], ["failures", failuresError]] as const).map(
+        ([source, message]) =>
           message && (
-            <p key={message} role="alert" className="text-danger text-sm bg-danger-soft border border-danger/30 rounded-lg px-4 py-3">
+            <p key={source} role="alert" className="text-danger text-sm bg-danger-soft border border-danger/30 rounded-lg px-4 py-3">
               {message}
             </p>
           )

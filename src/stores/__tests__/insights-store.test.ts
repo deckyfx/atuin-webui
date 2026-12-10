@@ -260,4 +260,33 @@ describe("InsightsStore edge rows", () => {
     // The full text is kept per command.
     expect(f.byCommand.map((c) => c.label)).toContain("git\tpush");
   });
+
+  test("failing programs keep a quoted or escaped first word whole", () => {
+    const db = fixture("legacy", [
+      { at: "2026-07-19T10:00:00Z", exit: 1, command: '"/opt/My Tools/check" --quick' },
+      { at: "2026-07-19T10:01:00Z", exit: 1, command: '"/opt/My Scripts/check" --quick' },
+      { at: "2026-07-19T10:02:00Z", exit: 0, command: '"/opt/My Scripts/check" --full' },
+      { at: "2026-07-19T10:03:00Z", exit: 1, command: "'/opt/My Tools/run' -v" },
+      { at: "2026-07-19T10:04:00Z", exit: 1, command: "/opt/My\\ Tools/run -v" },
+      // Unterminated: the word runs to the end, as the shell would read it.
+      { at: "2026-07-19T10:05:00Z", exit: 1, command: '"/opt/half' },
+      // Quotes inside a command substitution do not close the outer string.
+      { at: "2026-07-19T10:06:00Z", exit: 1, command: '"/opt/$(printf "My Tools")/check" --quick' },
+      { at: "2026-07-19T10:07:00Z", exit: 1, command: '"/opt/$(printf "My Scripts")/check" --quick' },
+      { at: "2026-07-19T10:08:00Z", exit: 1, command: '"/opt/`printf "My Tools"`/check" --quick' },
+      { at: "2026-07-19T10:09:00Z", exit: 1, command: '"/opt/`printf "My Scripts"`/check" --quick' },
+    ]);
+    const f = InsightsStore.failures("UTC", "all", db, NOW);
+    expect(f.byFirstWord).toEqual([
+      { label: '"/opt/$(printf "My Scripts")/check"', failed: 1, known: 1 },
+      { label: '"/opt/$(printf "My Tools")/check"', failed: 1, known: 1 },
+      { label: '"/opt/My Scripts/check"', failed: 1, known: 2 },
+      { label: '"/opt/My Tools/check"', failed: 1, known: 1 },
+      { label: '"/opt/`printf "My Scripts"`/check"', failed: 1, known: 1 },
+      { label: '"/opt/`printf "My Tools"`/check"', failed: 1, known: 1 },
+      { label: '"/opt/half', failed: 1, known: 1 },
+      { label: "'/opt/My Tools/run'", failed: 1, known: 1 },
+      { label: "/opt/My\\ Tools/run", failed: 1, known: 1 },
+    ]);
+  });
 });

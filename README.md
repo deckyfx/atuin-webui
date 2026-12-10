@@ -14,7 +14,8 @@ sync server.
 - **Search and clean up**: filter history by host, session, directory, date
   and author, see a command in its session context, delete in batches, prune by
   rule, and purge leaked secrets, always previewed before anything is deleted.
-  Every deletion is recorded in an audit log.
+  Every deletion is recorded in an audit log, including the part of a batch
+  that completed before a later command failed.
 - **Sync-server admin**: users, sessions, per-day sync activity, and per-host
   sync health that flags machines which have gone quiet.
 - **Doctor**: checks the environment and fixes what it can, including downloading

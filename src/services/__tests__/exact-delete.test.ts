@@ -1,13 +1,18 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { sql } from "drizzle-orm";
 import { AtuinCli } from "../atuin-cli";
 import type { CommandResult } from "../atuin-cli";
 import { atuinPrefixPattern, ExactDelete } from "../exact-delete";
 import { historyFixture } from "../../stores/__tests__/history-fixture";
 
 const T0 = Date.UTC(2026, 0, 1);
-const rows = (commands: string[]) =>
+/** Live rows for `commands`, plus soft-deleted rows for `deleted`. */
+const rows = (commands: string[], deleted: string[] = []) =>
   historyFixture(
-    commands.map((command, i) => ({ id: `r${i}`, at: T0 + i, command })),
+    [
+      ...commands.map((command, i) => ({ id: `r${i}`, at: T0 + i, command })),
+      ...deleted.map((command, i) => ({ id: `d${i}`, at: T0 + i, command, deleted: true })),
+    ],
     true
   );
 
@@ -56,6 +61,27 @@ describe("ExactDelete.scope fails closed on everything the CLI would also delete
   });
 });
 
+/**
+ * The CLI's delete runs in global filter mode, which adds `deleted_at is
+ * null`: a soft-deleted row is out of its reach, so it must count neither as
+ * a copy nor as an overmatch.
+ */
+describe("ExactDelete.scope ignores soft-deleted rows", () => {
+  test("deleted copies and deleted longer commands are not counted", async () => {
+    expect(await ExactDelete.scope("make", rows(["make", "make"], ["make", "make install"]))).toEqual({
+      matched: 2,
+      overmatches: 0,
+    });
+  });
+
+  test("a deleted overmatch alone does not block the delete", async () => {
+    expect(await ExactDelete.scope("make", rows(["make"], ["make install"]))).toEqual({
+      matched: 1,
+      overmatches: 0,
+    });
+  });
+});
+
 const ok: CommandResult = { ok: true, stdout: "", stderr: "", exitCode: 0 };
 
 describe("ExactDelete.run", () => {
@@ -79,7 +105,25 @@ describe("ExactDelete.run", () => {
       ["three", true, 1],
     ]);
     expect(results[1]?.message).toContain("Outcome unknown");
+    expect(results[1]?.outcomeUnknown).toBe(true);
     expect(removedRows).toBe(3);
+  });
+
+  test("a failed CLI run is an unknown outcome, not a clean zero", async () => {
+    // A timeout or kill can land after a deletion pass has finished.
+    const db = rows(["one", "one"]);
+    spy = spyOn(AtuinCli, "deleteMatching").mockImplementation(async () => {
+      await db.run(sql`update history set deleted_at = 1 where id = 'r0'`);
+      return { ok: false, stdout: "", stderr: "atuin did not finish within 120s", exitCode: -1 };
+    });
+
+    const { results, removedRows } = await ExactDelete.run(["one"], { db });
+    expect(results[0]).toMatchObject({ command: "one", ok: false, removed: 0, outcomeUnknown: true });
+    expect(results[0]?.message).toContain("Outcome unknown");
+    // What is known afterwards is reported, alongside atuin's own error.
+    expect(results[0]?.message).toContain("1 matching entry is present now; 2 were counted before the delete");
+    expect(results[0]?.message).toContain("did not finish within 120s");
+    expect(removedRows).toBe(0);
   });
 
   test("refuses an overmatching command without calling the CLI", async () => {

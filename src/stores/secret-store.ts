@@ -208,6 +208,13 @@ export class SecretStore {
    * each command covers. `deletable` carries the raw commands, with their
    * counts and masked forms, for the delete route only; it is never sent to
    * the browser.
+   *
+   * A copy written after this preview is caught: the delete route recomputes
+   * the preview against the confirmed fingerprint, and run() re-reads each
+   * command's count right before its own CLI call, skipping any that grew.
+   * One written after that last read and before atuin exits is deleted
+   * uncounted; atuin deletes by query, not by row, so that window can only be
+   * narrowed. See the residual race on {@link ExactDelete.run}.
    */
   static async preview(
     ids: readonly string[],

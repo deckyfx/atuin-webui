@@ -49,15 +49,21 @@ export function serverFixture(): { db: ServerDb; sqlite: Database } {
 
 let seq = 0;
 
-/** Inserts a store record; `host` is raw bytes, as atuin writes it. */
+/**
+ * Inserts a store record; `host` is raw bytes, as atuin writes it.
+ *
+ * `atNs` adds nanoseconds past `atMs`: real atuin timestamps are not whole
+ * milliseconds, and a fixture that only ever stores multiples of 1e6 cannot
+ * catch a conversion that leaks the fraction.
+ */
 export function addRecord(
   sqlite: Database,
-  r: { userId: number; host: Uint8Array; tag: string; idx: number; atMs: number; data?: string }
+  r: { userId: number; host: Uint8Array; tag: string; idx: number; atMs: number; atNs?: number; data?: string }
 ): void {
   seq += 1;
   sqlite
     .prepare(
       "insert into store (id, client_id, host, idx, timestamp, version, tag, data, cek, user_id) values (?, ?, ?, ?, ?, 'v0', ?, ?, 'cek', ?)"
     )
-    .run(`rec-${seq}`, `c-${seq}`, r.host, r.idx, BigInt(r.atMs) * 1_000_000n, r.tag, r.data ?? "xxxx", r.userId);
+    .run(`rec-${seq}`, `c-${seq}`, r.host, r.idx, BigInt(r.atMs) * 1_000_000n + BigInt(r.atNs ?? 0), r.tag, r.data ?? "xxxx", r.userId);
 }

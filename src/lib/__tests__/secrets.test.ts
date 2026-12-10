@@ -97,6 +97,77 @@ describe("maskSecrets", () => {
     );
   });
 
+  test("masks a value continued onto the next line with a backslash", () => {
+    // The shell joins `demo\<newline>phrase` into one word: `demophrase`.
+    expect(maskSecrets("export AWS_SESSION_TOKEN=demo\\\nphrase && echo done")).toBe(
+      "export AWS_SESSION_TOKEN=**** && echo done"
+    );
+    expect(maskSecrets("export AWS_SESSION_TOKEN=demo\\ more\\\nphrase && echo done")).toBe(
+      "export AWS_SESSION_TOKEN=**** && echo done"
+    );
+    // An unescaped newline still ends the command: the next one is not masked.
+    expect(maskSecrets("export AWS_SESSION_TOKEN=demo\\ phrase\necho done")).toBe(
+      "export AWS_SESSION_TOKEN=****\necho done"
+    );
+  });
+
+  test("stops an escaped value at an unescaped shell operator, even with no space before it", () => {
+    expect(maskSecrets(String.raw`export AWS_SESSION_TOKEN=demo\ phrase&& echo done`)).toBe(
+      "export AWS_SESSION_TOKEN=****&& echo done"
+    );
+    expect(maskSecrets(String.raw`export AWS_SESSION_TOKEN=demo\ phrase|cat`)).toBe(
+      "export AWS_SESSION_TOKEN=****|cat"
+    );
+    expect(maskSecrets(String.raw`export AWS_SESSION_TOKEN=demo\ phrase;echo done`)).toBe(
+      "export AWS_SESSION_TOKEN=****;echo done"
+    );
+    // Escaped operators belong to the value.
+    expect(maskSecrets(String.raw`export AWS_SESSION_TOKEN=demo\ a\&\&b\;c && echo done`)).toBe(
+      "export AWS_SESSION_TOKEN=**** && echo done"
+    );
+  });
+
+  test("masks the quoted part of a value that mixes quoting", () => {
+    // `demo" phrase"` is one shell word; so is `demo' phrase'x`.
+    expect(maskSecrets('export AWS_SESSION_TOKEN=demo" phrase" && echo done')).toBe(
+      "export AWS_SESSION_TOKEN=**** && echo done"
+    );
+    expect(maskSecrets("export AWS_SESSION_TOKEN=demo' phrase'x && echo done")).toBe(
+      "export AWS_SESSION_TOKEN=**** && echo done"
+    );
+    expect(maskSecrets('atuin login -p demo" phrase" -u me')).toBe("atuin login -p **** -u me");
+    // A value inside someone else's quotes ends where those quotes close.
+    expect(maskSecrets('docker run -e "AWS_SESSION_TOKEN=demo" image')).toBe(
+      'docker run -e "AWS_SESSION_TOKEN=****" image'
+    );
+    // A value that starts the quoted string is one argument: blanks and
+    // operators inside it are literal, so it runs to the closing quote.
+    expect(maskSecrets('docker run -e "AWS_SESSION_TOKEN=demo phrase" image')).toBe(
+      'docker run -e "AWS_SESSION_TOKEN=****" image'
+    );
+    expect(maskSecrets('docker run -e "AWS_SESSION_TOKEN=demo phrase;tail" image')).toBe(
+      'docker run -e "AWS_SESSION_TOKEN=****" image'
+    );
+    // A complete quoted capture inside other quotes (JSON) is not widened.
+    expect(maskSecrets(`curl -d '{"AWS_SESSION_TOKEN":"abcd1234","enabled":true}' url`)).toBe(
+      `curl -d '{"AWS_SESSION_TOKEN":****,"enabled":true}' url`
+    );
+    // With words before it inside the quotes it is in a script: word rules.
+    expect(maskSecrets('bash -c "export AWS_SESSION_TOKEN=demo && echo done"')).toBe(
+      'bash -c "export AWS_SESSION_TOKEN=**** && echo done"'
+    );
+    expect(maskSecrets("export AWS_SESSION_TOKEN=demo phrase")).toBe(
+      "export AWS_SESSION_TOKEN=**** phrase"
+    );
+    expect(maskSecrets(`bash -c 'export AWS_SESSION_TOKEN=demo" phrase"' && echo done`)).toBe(
+      "bash -c 'export AWS_SESSION_TOKEN=****' && echo done"
+    );
+    // An unterminated quote does not carry the mask onto the next line.
+    expect(maskSecrets('export AWS_SESSION_TOKEN=demo" phrase\necho done')).toBe(
+      "export AWS_SESSION_TOKEN=****\necho done"
+    );
+  });
+
   test("masks a quoted value with spaces whole", () => {
     expect(maskSecrets('atuin login -k "lots of random words"')).toBe("atuin login -k ****");
   });

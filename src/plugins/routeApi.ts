@@ -1,5 +1,4 @@
 import { Elysia, t } from "elysia";
-import { TransactionRollbackError } from "drizzle-orm";
 import { UserStore } from "../stores/user-store";
 import { SessionStore } from "../stores/session-store";
 import { StatsStore } from "../stores/stats-store";
@@ -302,13 +301,16 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       const { results, removedRows } = await ExactDelete.run(body.commands);
 
       const deleted = results.filter((r) => r.ok).length;
+      // A partial batch is "failed" on the status line, so the first line
+      // says what did go: the deletions that completed before a failure are
+      // in matchedCount, and the sample alone lists every command requested.
       await AuditStore.complete(auditId, {
         succeeded: deleted === body.commands.length,
         matchedCount: removedRows,
-        output: results
-          .filter((r) => !r.ok)
-          .map((r) => `${r.command}: ${r.message}`)
-          .join("\n"),
+        output: [
+          `Deleted ${deleted} of ${body.commands.length} commands (${removedRows} entries).`,
+          ...results.filter((r) => !r.ok).map((r) => `${r.command}: ${r.message}`),
+        ].join("\n"),
       });
 
       const payload = {
@@ -636,14 +638,11 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .delete(
     "/users/:id",
     async ({ params, body, set }) => {
-      let outcome: Awaited<ReturnType<typeof UserStore.delete>>;
-      try {
-        outcome = await UserStore.delete(params.id, body.expectedScope);
-      } catch (err) {
-        // Only the deliberate rollback means "the scope moved". Catching every
-        // error here would report a genuine database failure as a stale
-        // preview and invite the operator to simply confirm again.
-        if (!(err instanceof TransactionRollbackError)) throw err;
+      // No catch: "the scope moved" is a returned outcome, so anything thrown
+      // is a genuine database failure, which must not be reported as a stale
+      // preview that invites the operator to simply confirm again.
+      const outcome = await UserStore.delete(params.id, body.expectedScope);
+      if (outcome === "scope-changed") {
         set.status = 409;
         const fresh = await UserStore.deletePreview(params.id);
         return {
@@ -800,13 +799,22 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         .map((r) => ({
           masked: maskedOf.get(r.command) ?? "",
           message: redactCommand(r.message ?? ""),
+          // atuin failed mid-delete: some entries may be gone. See
+          // ExactDeleteResult.outcomeUnknown.
+          outcomeUnknown: r.outcomeUnknown === true,
         }));
       const deleted = results.length - refused.length;
+      const uncertain = refused.some((r) => r.outcomeUnknown);
 
+      // As /history/delete-batch: the first line says what a partial run did
+      // remove, which a "failed" status alone would hide.
       await AuditStore.complete(auditId, {
         succeeded: refused.length === 0,
         matchedCount: removedRows,
-        output: refused.map((r) => `${r.masked}: ${r.message}`).join("\n"),
+        output: [
+          `Deleted ${deleted} of ${commands.length} commands (${removedRows} entries).`,
+          ...refused.map((r) => `${r.masked}: ${r.message}`),
+        ].join("\n"),
       });
 
       // Every command skipped because its scope moved between the check
@@ -822,11 +830,17 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         };
       }
       // Consistent with /history/delete-batch: nothing removed is a failure
-      // on the status line, not a 2xx that reads as "done".
+      // on the status line, not a 2xx that reads as "done". Not "nothing was
+      // deleted" when atuin failed mid-run: that may be untrue, and a retry of
+      // this confirmation now answers 409 with a fresh preview if it is.
       if (deleted === 0) {
         set.status = 500;
+        const lead = uncertain
+          ? "No delete completed, but atuin may have removed some entries."
+          : "Nothing was deleted.";
+        const detail = refused.find((r) => r.outcomeUnknown)?.message ?? refused[0]?.message ?? "";
         return {
-          message: `Nothing was deleted. ${refused[0]?.message ?? ""}`.trim(),
+          message: `${lead} ${detail}`.trim(),
           deleted,
           removedRows,
           refused,

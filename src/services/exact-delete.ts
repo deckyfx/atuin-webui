@@ -22,7 +22,8 @@ export interface ExactDeleteResult {
   ok: boolean;
   /**
    * Entries removed: the scope checked immediately before the delete. 0 unless
-   * ok, and 0 when atuin found nothing left to delete.
+   * ok (see `outcomeUnknown` for a failure that may still have removed some),
+   * and 0 when atuin found nothing left to delete.
    */
   removed: number;
   message?: string;
@@ -31,6 +32,12 @@ export interface ExactDeleteResult {
    * with `expected`): a fresh preview, not a retry, is the remedy.
    */
   scopeChanged?: boolean;
+  /**
+   * The CLI ran, or may have run, and failed: some entries may be gone even
+   * though `removed` is 0. `message` gives how many matching entries are
+   * present now, when that could be read, beside how many were counted. A fresh preview, not a retry, is the remedy.
+   */
+  outcomeUnknown?: boolean;
 }
 
 /**
@@ -191,34 +198,75 @@ export class ExactDelete {
         // the scope check counted went some other way — deleted on another
         // machine and synced in between. Counting them here would put
         // removals in the audit log and the response that this call never made.
-        const removed = res.ok && !res.nothingMatched ? scope.matched : 0;
-        removedRows += removed;
-        results.push({
-          command,
-          ok: res.ok,
-          removed,
-          message: res.ok
-            ? res.nothingMatched
-              ? "Already gone: atuin found nothing to delete."
-              : undefined
-            : (res.stderr || "").trim(),
-        });
+        if (res.ok) {
+          const removed = res.nothingMatched ? 0 : scope.matched;
+          removedRows += removed;
+          results.push({
+            command,
+            ok: true,
+            removed,
+            message: res.nothingMatched ? "Already gone: atuin found nothing to delete." : undefined,
+          });
+        } else {
+          // Not "nothing removed": atuin repeats its delete passes until one
+          // finds nothing (see above), and a timeout, kill or late non-zero
+          // exit can land after a pass has finished, on every synced machine.
+          results.push(
+            await this.unknownOutcome(
+              command,
+              scope.matched,
+              (res.stderr || "").trim() || `atuin exited ${res.exitCode}.`,
+              options.db
+            )
+          );
+        }
       } catch (err) {
         // deleteMatching is written not to throw; if it ever does, the CLI
-        // may or may not have run. Recorded as a failure (nothing counted as
-        // removed) with that uncertainty stated, and the batch continues so
-        // the deletions already done stay in the results.
-        results.push({
-          command,
-          ok: false,
-          removed: 0,
-          message: `Outcome unknown: the delete raised ${
-            err instanceof Error ? err.message : String(err)
-          }`,
-        });
+        // may or may not have run. Same uncertainty as a failed run, and the
+        // batch continues so the deletions already done stay in the results.
+        results.push(
+          await this.unknownOutcome(
+            command,
+            scope.matched,
+            `The delete raised ${err instanceof Error ? err.message : String(err)}`,
+            options.db
+          )
+        );
       }
     }
 
     return { results, removedRows };
+  }
+
+  /**
+   * The result for a delete whose CLI run failed or may have run.
+   *
+   * Nothing is counted as removed: a drop in the count since the scope check
+   * could as well be a deletion synced in from another machine. The two
+   * observations are stated side by side instead, without claiming the
+   * entries now present are the ones counted (new matching history may have
+   * arrived meanwhile), so the response and the audit log say what is known
+   * rather than "nothing was deleted".
+   */
+  private static async unknownOutcome(
+    command: string,
+    checked: number,
+    reason: string,
+    db: HistoryDb | undefined
+  ): Promise<ExactDeleteResult> {
+    let left: string;
+    try {
+      const now = await this.scope(command, db);
+      left = `${now.matched} matching ${now.matched === 1 ? "entry is" : "entries are"} present now; ${checked} ${checked === 1 ? "was" : "were"} counted before the delete.`;
+    } catch {
+      left = `Could not re-read how many matching entries are present now; ${checked} ${checked === 1 ? "was" : "were"} counted before the delete.`;
+    }
+    return {
+      command,
+      ok: false,
+      removed: 0,
+      outcomeUnknown: true,
+      message: `Outcome unknown: atuin may have deleted some entries before failing; ${left} Preview again before retrying. ${reason}`,
+    };
   }
 }

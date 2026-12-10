@@ -45,6 +45,33 @@ interface Preview {
  */
 const MAX_SELECTION = 500;
 
+/** What /api/secrets/delete answers when at least one command was deleted. */
+interface DeleteResult {
+  deleted: number;
+  removedRows: number;
+  total: number;
+  /** Commands not deleted, masked, each with the server's reason. */
+  refused: Array<{ masked: string; message: string }>;
+}
+
+/** Most refusals a toast names; the rest are counted. */
+const REFUSED_SHOWN = 3;
+
+/**
+ * One line per command that was not deleted, so a partial run says which
+ * ones and why rather than only how many.
+ */
+function describeRefused(refused: DeleteResult["refused"]): string {
+  // First line of the command, shortened: a toast is no place for a script.
+  const short = (masked: string) => {
+    const first = masked.split("\n", 1)[0] ?? "";
+    return first.length > 60 || first.length < masked.length ? `${first.slice(0, 60)}…` : first;
+  };
+  const lines = refused.slice(0, REFUSED_SHOWN).map((r) => `${short(r.masked)}: ${r.message}`);
+  if (refused.length > REFUSED_SHOWN) lines.push(`and ${refused.length - REFUSED_SHOWN} more.`);
+  return lines.join("\n");
+}
+
 const isScan = (v: unknown): boolean =>
   hasNumber("scannedCommands", "findingCount")(v) && isArray((v as Scan).groups);
 const isPreview = (v: unknown): boolean =>
@@ -157,7 +184,7 @@ export function SecretsPage() {
     setBusy(true);
     const seq = previewSeq.current;
     try {
-      const body = await postJson<{ deleted: number; removedRows: number; total: number; refused: unknown[] }>(
+      const body = await postJson<DeleteResult>(
         "/api/secrets/delete",
         {
           ids: previewedIds,
@@ -171,8 +198,10 @@ export function SecretsPage() {
         body.refused.length > 0 ? "error" : "success",
         `Deleted ${body.deleted} of ${body.total} command${body.total === 1 ? "" : "s"} ` +
           `(${body.removedRows.toLocaleString()} entries)` +
-          (body.refused.length > 0 ? `; ${body.refused.length} refused.` : ".")
+          (body.refused.length > 0 ? `; ${body.refused.length} not deleted:\n${describeRefused(body.refused)}` : ".")
       );
+      // The rescan is what makes a partial run retryable: whatever was not
+      // deleted is listed again under a live id, to select and preview afresh.
       await runScan();
     } catch (err) {
       if (err instanceof HttpError && err.status === 409) {

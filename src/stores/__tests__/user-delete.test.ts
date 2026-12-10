@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { TransactionRollbackError } from "drizzle-orm";
 import { UserStore } from "../user-store";
 import { addRecord, serverFixture } from "./server-fixture";
 
@@ -62,7 +61,9 @@ describe("UserStore.delete", () => {
     // A preview that predates the legacy rows: the confirmation would not
     // have shown them, so the delete must not go ahead.
     const stale = { ...scope!, legacyHistory: scope!.legacyHistory - 1 };
-    await expect(UserStore.delete(1, stale, f.db)).rejects.toBeInstanceOf(TransactionRollbackError);
+    // The declared result, not a thrown rollback: the route maps it to a
+    // fresh preview, and a rejection is reserved for real database failures.
+    expect(await UserStore.delete(1, stale, f.db)).toBe("scope-changed");
 
     expect(countOf(f, "history", 1)).toBe(3);
     expect(countOf(f, "store", 1)).toBe(2);

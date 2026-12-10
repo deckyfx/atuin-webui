@@ -121,7 +121,11 @@ export class UserStore {
         (r?.c ?? 0) !== expectedScope.records ||
         (h?.c ?? 0) !== expectedScope.legacyHistory
       ) {
-        tx.rollback();
+        // Returned, not tx.rollback(): rollback throws, so the declared
+        // "scope-changed" was never produced and every caller had to know to
+        // catch drizzle's error instead. Nothing has been written yet, so
+        // committing the empty transaction changes nothing.
+        return "scope-changed";
       }
       tx.delete(sessions).where(eq(sessions.userId, userId)).run();
       tx.delete(history).where(eq(history.userId, userId)).run();
