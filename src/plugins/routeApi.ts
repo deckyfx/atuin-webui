@@ -11,7 +11,10 @@ import { AuditStore, redactCommand } from "../stores/audit-store";
 import { SecretStore } from "../stores/secret-store";
 import { SyncHealthStore } from "../stores/sync-health-store";
 import { Doctor } from "../services/doctor";
-import { installAtuin } from "../services/atuin-binary";
+import { binaryVersion, findAtuinBin, installAtuin } from "../services/atuin-binary";
+import { latestAtuinRelease } from "../services/atuin-versions";
+import { clientKeyId } from "../services/atuin-key";
+import { compareVersions } from "../lib/semver";
 import { envConfig } from "../env-config";
 import { Account, actorOf, type Authentication } from "../services/account";
 import { VerbPurge, type BareDecision } from "../services/verb-purge";
@@ -312,6 +315,115 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       }
     },
     { body: t.Optional(t.Object({ version: t.Optional(t.String()) })) }
+  )
+  // Installs the newest atuin release over the dashboard's own copy. The
+  // version in the body is the one Doctor showed: anything else (a newer
+  // release since, or a stale page) is refused rather than installed unseen.
+  .post(
+    "/doctor/update-atuin",
+    async ({ body, set, auth }) => {
+      const auditId = await AuditStore.begin({
+        action: "atuin-update",
+        profile: envConfig.PROFILE,
+        actor: actorOf(auth),
+        rule: { version: body.version },
+      });
+      const refuse = async (status: number, message: string) => {
+        await AuditStore.complete(auditId, { succeeded: false, output: message });
+        set.status = status;
+        return { success: false, message };
+      };
+
+      const bin = await findAtuinBin();
+      if (bin.source !== "managed") {
+        return refuse(
+          409,
+          bin.source === "missing"
+            ? "No atuin is installed yet: download it first."
+            : `This atuin (${bin.source === "env" ? "ATUIN_BIN" : "PATH"}: ${bin.path}) is managed outside the dashboard; update it there.`
+        );
+      }
+      const latest = await latestAtuinRelease();
+      if (latest === null) return refuse(502, "Could not find the latest atuin release on GitHub.");
+      if (latest !== body.version) {
+        return refuse(409, `The latest release is ${latest}, not ${body.version}. Reload Doctor and try again.`);
+      }
+      const installed = await binaryVersion(bin.path);
+      if (installed !== null && compareVersions(installed, latest) >= 0) {
+        return refuse(409, `atuin ${installed} is already at or past ${latest}.`);
+      }
+
+      const steps: string[] = [];
+      try {
+        const result = await installAtuin(latest, (p) => steps.push(p.detail ? `${p.step}: ${p.detail}` : p.step));
+        // The cached "is it installed" probe described the old binary.
+        AtuinCli.forgetInstalled();
+        await AuditStore.complete(auditId, {
+          succeeded: true,
+          output: `Updated atuin ${installed ?? "unknown"} to ${result.version}.`,
+        });
+        return { success: true, ...result, steps };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "Update failed.";
+        await AuditStore.complete(auditId, { succeeded: false, output: message });
+        set.status = 502;
+        return { success: false, message, steps };
+      }
+    },
+    { body: t.Object({ version: t.String({ maxLength: 64 }) }) }
+  )
+
+  // ─── The atuin key ──────────────────────────────────────────────────────
+  // Its public ID only: a hash that tells machines' keys apart, never the key.
+  .get("/atuin-key", async () => ({ id: await clientKeyId() }))
+  // The key itself, as BIP39 words: anyone holding it and the account's
+  // password can read all synced history. A signed-in browser only, after the
+  // owner's password again (Account.confirmPassword), every attempt audited.
+  // Neither the words nor the password are logged or stored.
+  .post(
+    "/atuin-key/reveal",
+    async ({ body, request, server, set, auth }) => {
+      const auditId = await AuditStore.begin({
+        action: "atuin-key-reveal",
+        profile: envConfig.PROFILE,
+        actor: actorOf(auth),
+      });
+      const confirmed = await Account.confirmPassword(
+        request,
+        server?.requestIP(request)?.address,
+        auth,
+        body.password
+      );
+      if (!confirmed.ok) {
+        const refusal = {
+          "not-browser": [403, "The atuin key can only be shown in a signed-in browser, not to a token or API key."],
+          transport: [403, "Showing the key needs TLS here."],
+          throttled: [429, "Too many wrong passwords. Try again later."],
+          setup: [409, "This dashboard is not set up yet."],
+          // 403, not 401: the request is signed in, and the UI reads any 401
+          // as a lost sign-in (lib/http SESSION_LOST_EVENT).
+          refused: [403, "The password is wrong, or the sync server could not check it."],
+        } as const;
+        const [status, message] = refusal[confirmed.reason];
+        await AuditStore.complete(auditId, { succeeded: false, output: `Not shown: ${message}` });
+        set.status = status;
+        if (confirmed.reason === "throttled") set.headers["retry-after"] = String(confirmed.retryAfterS);
+        return { message };
+      }
+      const words = await AtuinCli.keyWords();
+      // The outcome only: the words never reach the audit log.
+      await AuditStore.complete(auditId, {
+        succeeded: words !== null,
+        output: words ? "Key shown." : "atuin could not print the key.",
+      });
+      set.headers["cache-control"] = "no-store";
+      if (!words) {
+        set.status = 502;
+        return { message: "atuin could not print the key. Is the client logged in?" };
+      }
+      return { words };
+    },
+    { body: t.Object({ password: t.String({ minLength: 1, maxLength: 1024 }) }) }
   )
 
   // ─── Client: history reads ──────────────────────────────────────────────

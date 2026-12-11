@@ -87,6 +87,13 @@ export type SignInResult =
   | { ok: false; reason: "refused" };
 
 /**
+ * Outcome of re-confirming the owner's password; see
+ * {@link Account.confirmPassword}. "not-browser": the request came with the
+ * setup token or an API key, which never qualify.
+ */
+export type ConfirmResult = { ok: true } | Exclude<SignInResult, { ok: true }> | { ok: false; reason: "not-browser" };
+
+/**
  * The one message for every refused sign-in. Which half was wrong is never
  * said: telling "not the owner" from "wrong password" would let anyone find
  * the owner's username first and then spend their attempts on the password.
@@ -479,6 +486,48 @@ export class Account {
     peer: string | null | undefined,
     credentials: { username: string; password: string }
   ): Promise<SignInResult> {
+    const checked = await this.checkOwnerPassword(request, peer, credentials.username, credentials.password);
+    if (!checked.ok) return checked;
+    LoginThrottle.succeed(checked.throttleKey);
+    return { ok: true, cookie: this.startSession(request, checked.owner) };
+  }
+
+  /**
+   * Re-confirms the owner's atuin password for a browser that is already
+   * signed in, before something as sensitive as revealing the atuin key.
+   *
+   * Only a browser session qualifies: the setup token and API keys are
+   * credentials a script holds, and the point is proof that the owner is at
+   * the keyboard. The password is checked exactly as {@link signIn} checks
+   * it, under the same lockout and failure floor, so this is no cheaper a
+   * guessing oracle than the sign-in form. The session must still be live
+   * and granted to the owner once the check returns.
+   */
+  static async confirmPassword(
+    request: Request,
+    peer: string | null | undefined,
+    auth: Authentication,
+    password: string
+  ): Promise<ConfirmResult> {
+    if (!auth.ok || auth.via !== "session") return { ok: false, reason: "not-browser" };
+    const checked = await this.checkOwnerPassword(request, peer, null, password);
+    if (!checked.ok) return checked;
+    LoginThrottle.succeed(checked.throttleKey);
+    return this.stillAuthorised(auth, checked.owner) ? { ok: true } : { ok: false, reason: "refused" };
+  }
+
+  /**
+   * The shared half of {@link signIn} and {@link confirmPassword}: transport,
+   * lockout, owner, and the sync server's verdict on the password.
+   *
+   * @param username As typed, or null to check the owner's own name.
+   */
+  private static async checkOwnerPassword(
+    request: Request,
+    peer: string | null | undefined,
+    username: string | null,
+    password: string
+  ): Promise<{ ok: true; owner: string; throttleKey: string } | Exclude<SignInResult, { ok: true }>> {
     const started = Date.now();
     if (!transportAllowed(request, peer)) return { ok: false, reason: "transport" };
 
@@ -495,12 +544,13 @@ export class Account {
     const owner = await this.owner(started);
     if (!owner) return { ok: false, reason: "setup" };
 
+    const name = username ?? owner;
     let accepted = false;
-    if (sameAccount(credentials.username, owner)) {
-      const check = await checkCredentials(credentials.username, credentials.password);
+    if (sameAccount(name, owner)) {
+      const check = await checkCredentials(name, password);
       if (check === "unavailable") {
-        // For the operator: the browser is told only that sign-in failed.
-        console.warn("Sign-in could not be checked: the sync server did not answer as expected.");
+        // For the operator: the browser is told only that the check failed.
+        console.warn("A password could not be checked: the sync server did not answer as expected.");
       }
       accepted = check === "accepted";
     }
@@ -510,8 +560,7 @@ export class Account {
       if (wait > 0) await Bun.sleep(wait);
       return { ok: false, reason: "refused" };
     }
-    LoginThrottle.succeed(key);
-    return { ok: true, cookie: this.startSession(request, owner) };
+    return { ok: true, owner, throttleKey: key };
   }
 
   /** Drops the in-memory owner lookup state. For tests. */

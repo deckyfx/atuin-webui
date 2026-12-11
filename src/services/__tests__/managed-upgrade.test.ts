@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { binaryVersion, upgradeManagedAtuin } from "../atuin-binary";
+import { binaryVersion, installAtuin, upgradeManagedAtuin } from "../atuin-binary";
 
 const VARS = ["DASHBOARD_CONFIG_DIR", "ATUIN_BIN", "ATUIN_VERSION", "PATH"] as const;
 const saved = Object.fromEntries(VARS.map((v) => [v, Bun.env[v]]));
@@ -37,7 +37,7 @@ afterEach(() => {
 });
 
 describe("upgradeManagedAtuin", () => {
-  test("replaces a managed atuin that is not the configured version", async () => {
+  test("raises a managed atuin below ATUIN_VERSION to it", async () => {
     fakeManaged("18.23.0");
     const installed: string[] = [];
     expect(await upgradeManagedAtuin(async (v) => void installed.push(v))).toBe("upgraded");
@@ -51,17 +51,29 @@ describe("upgradeManagedAtuin", () => {
     expect(installed).toEqual([]);
   });
 
-  test("a prerelease pin matches only that prerelease", async () => {
+  test("never downgrades: a newer release installed from Doctor survives a restart", async () => {
+    fakeManaged("18.27.0");
+    const installed: string[] = [];
+    expect(await upgradeManagedAtuin(async (v) => void installed.push(v))).toBe("current");
+    // Compared numerically, not as text: "18.100.0" sorts before "18.25.1".
+    fakeManaged("18.100.0");
+    expect(await upgradeManagedAtuin(async (v) => void installed.push(v))).toBe("current");
+    expect(installed).toEqual([]);
+  });
+
+  test("a prerelease floor is met by that prerelease and by its release", async () => {
     Bun.env.ATUIN_VERSION = "18.25.0-beta.1";
     fakeManaged("18.25.0-beta.1");
     const installed: string[] = [];
     expect(await upgradeManagedAtuin(async (v) => void installed.push(v))).toBe("current");
     fakeManaged("18.25.0");
+    expect(await upgradeManagedAtuin(async (v) => void installed.push(v))).toBe("current");
+    fakeManaged("18.25.0-alpha.3");
     expect(await upgradeManagedAtuin(async (v) => void installed.push(v))).toBe("upgraded");
     expect(installed).toEqual(["18.25.0-beta.1"]);
   });
 
-  test("a stable pin is not satisfied by its prerelease", async () => {
+  test("a stable floor is not met by its prerelease", async () => {
     Bun.env.ATUIN_VERSION = "18.25.0";
     fakeManaged("18.25.0-beta.1");
     const installed: string[] = [];
@@ -86,5 +98,27 @@ describe("upgradeManagedAtuin", () => {
       })
     ).toBe("failed");
     expect(await binaryVersion(join(root, "bin", "atuin"))).toBe("18.23.0");
+  });
+});
+
+describe("review fixes", () => {
+  test("a version probe that never exits gives up instead of hanging Doctor", async () => {
+    const dir = join(root, "bin");
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, "atuin");
+    writeFileSync(path, "#!/bin/sh\nexec /bin/sleep 30\n");
+    chmodSync(path, 0o755);
+    const started = performance.now();
+    expect(await binaryVersion(path, 200)).toBeNull();
+    expect(performance.now() - started).toBeLessThan(5_000);
+  });
+
+  test("a queued floor install does not downgrade a newer binary installed meanwhile", async () => {
+    // Doctor installed 18.26.0 while the startup floor (18.25.1) waited in the
+    // queue: compared inside the queue, the floor install does nothing.
+    fakeManaged("18.26.0");
+    const result = await installAtuin("18.25.1", () => {}, { onlyIfOlder: true });
+    expect(result.version).toBe("18.26.0");
+    expect(await binaryVersion(join(root, "bin", "atuin"))).toBe("18.26.0");
   });
 });

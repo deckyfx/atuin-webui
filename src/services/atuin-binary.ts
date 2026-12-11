@@ -1,8 +1,9 @@
 import { join } from "node:path";
 import { chmod, mkdir, rename, rm } from "node:fs/promises";
 import { envConfig } from "../env-config";
+import { compareVersions, isVersion } from "../lib/semver";
 
-/** Release fetched when none is installed; overridable via ATUIN_VERSION. */
+/** ATUIN_VERSION: fetched when none is installed, and the managed copy's minimum. */
 export function defaultAtuinVersion(): string {
   return envConfig.ATUIN_VERSION;
 }
@@ -141,12 +142,23 @@ let installChain: Promise<unknown> = Promise.resolve();
  */
 export function installAtuin(
   version: string = defaultAtuinVersion(),
-  onProgress: (p: InstallProgress) => void = () => {}
+  onProgress: (p: InstallProgress) => void = () => {},
+  options: { onlyIfOlder?: boolean } = {}
 ): Promise<{ path: string; version: string }> {
-  const run = installChain.then(
-    () => performInstall(version, onProgress),
-    () => performInstall(version, onProgress)
-  );
+  // With `onlyIfOlder` the comparison runs inside the queue, against the
+  // binary as it is once every earlier install has finished: compared before
+  // queueing, a startup floor upgrade could land after a newer release
+  // installed from Doctor and downgrade it.
+  const step = async () => {
+    if (options.onlyIfOlder) {
+      const installed = await binaryVersion(managedBinPath());
+      if (installed !== null && compareVersions(installed, version) >= 0) {
+        return { path: managedBinPath(), version: installed };
+      }
+    }
+    return performInstall(version, onProgress);
+  };
+  const run = installChain.then(step, step);
   // The chain must not reject, or every later install inherits the failure.
   installChain = run.catch(() => undefined);
   return run;
@@ -168,7 +180,7 @@ async function performInstall(
   // sha256 does not help, because the digest is fetched from that same
   // attacker-chosen location. The result would be an arbitrary binary
   // downloaded, marked executable, and then run by this process.
-  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) {
+  if (!isVersion(version)) {
     throw new Error(
       `Invalid atuin version ${JSON.stringify(version)}: expected a release like "18.20.1".`
     );
@@ -269,10 +281,19 @@ export type ManagedUpgrade = "skipped" | "current" | "upgraded" | "failed";
  * release, and a beta pin never matched the beta it installed, so every
  * start downloaded it again.
  */
-export async function binaryVersion(path: string): Promise<string | null> {
+export async function binaryVersion(path: string, timeoutMs = 10_000): Promise<string | null> {
   try {
     const proc = Bun.spawn([path, "--version"], { stdout: "pipe", stderr: "ignore" });
-    const [text, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+    // Bounded: Doctor awaits this, and a binary that never exits (a wrong
+    // file, a hung wrapper) would otherwise hold the whole health report.
+    const timer = setTimeout(() => proc.kill(), timeoutMs);
+    let text: string;
+    let code: number;
+    try {
+      [text, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+    } finally {
+      clearTimeout(timer);
+    }
     if (code !== 0) return null;
     // The same shape performInstall accepts for a pin, ended by whitespace.
     return /(?:^|\s)v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?=\s|$)/m.exec(text)?.[1] ?? null;
@@ -282,31 +303,37 @@ export async function binaryVersion(path: string): Promise<string | null> {
 }
 
 /**
- * Replaces the dashboard's own downloaded atuin when it is not the configured
- * ATUIN_VERSION.
+ * Raises the dashboard's own downloaded atuin to ATUIN_VERSION when it is
+ * older. ATUIN_VERSION is a floor, not a pin.
  *
  * "Bump ATUIN_VERSION and restart to upgrade" was documented but never done:
  * the persisted binary was reused whatever its version, so an install that
  * first downloaded 18.23.0 kept it, and 18.23.0 cannot read records a newer
- * client wrote -- it reports them as a wrong encryption key. Only the managed
- * binary is touched; one supplied through ATUIN_BIN or PATH is the operator's.
- * The client's databases and key live elsewhere and are not affected.
+ * client wrote -- it reports them as a wrong encryption key. Never a
+ * downgrade, though: a newer release installed from Doctor must survive the
+ * next restart, and going back would reopen that same unreadable-records
+ * problem. A prerelease ranks below its release (see compareVersions).
+ *
+ * Only the managed binary is touched; one supplied through ATUIN_BIN or PATH
+ * is the operator's. The client's databases and key live elsewhere and are
+ * not affected. A binary whose version cannot be read is replaced.
  *
  * @param install Injectable for tests.
  */
 export async function upgradeManagedAtuin(
-  install: (version: string) => Promise<unknown> = (version) => installAtuin(version)
+  install: (version: string) => Promise<unknown> = (version) => installAtuin(version, () => {}, { onlyIfOlder: true })
 ): Promise<ManagedUpgrade> {
   const bin = await findAtuinBin();
   if (bin.source !== "managed") return "skipped";
-  const wanted = defaultAtuinVersion();
-  if ((await binaryVersion(bin.path)) === wanted) return "current";
+  const floor = defaultAtuinVersion();
+  const installed = await binaryVersion(bin.path);
   try {
-    await install(wanted);
+    if (installed !== null && compareVersions(installed, floor) >= 0) return "current";
+    await install(floor);
     return "upgraded";
   } catch (err) {
     console.warn(
-      `Could not replace the managed atuin with ${wanted}: ${err instanceof Error ? err.message : String(err)}`
+      `Could not replace the managed atuin with ${floor}: ${err instanceof Error ? err.message : String(err)}`
     );
     return "failed";
   }
