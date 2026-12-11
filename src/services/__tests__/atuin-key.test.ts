@@ -1,8 +1,9 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { clientKeyId, decodeKeyFile, keyFilePath, paserkLocalId } from "../atuin-key";
+import { clientKeyId, decodeKeyFile, paserkLocalId } from "../atuin-key";
+import * as history from "../../db/history";
 
 /** Official PASERK k4.lid vectors (paseto-standard/test-vectors, PASERK/k4.lid.json). */
 const VECTORS = [
@@ -66,35 +67,41 @@ describe("decodeKeyFile", () => {
 });
 
 describe("clientKeyId", () => {
-  test("is the PASERK ID of the key in the file", async () => {
-    const path = join(root, "key");
-    writeFileSync(path, msgpackArrayFile(bytes(VECTORS[1]!.key)));
-    expect(await clientKeyId(path)).toBe(VECTORS[1]!.paserk);
+  // atuin resolves key_path itself (`atuin key --base64`), so these feed the
+  // printed key in directly; only "is the client logged in" is stubbed.
+  let meta: ReturnType<typeof spyOn<typeof history, "readClientMeta">> | undefined;
+  const loggedIn = (yes: boolean) => {
+    meta = spyOn(history, "readClientMeta").mockReturnValue({ loggedIn: yes, hostId: undefined });
+  };
+  afterEach(() => meta?.mockRestore());
+
+  test("is the PASERK ID of the key atuin prints", async () => {
+    loggedIn(true);
+    const printed = msgpackArrayFile(bytes(VECTORS[1]!.key));
+    expect(await clientKeyId(async () => printed)).toBe(VECTORS[1]!.paserk);
   });
 
-  test("is null for a missing or unreadable key", async () => {
-    expect(await clientKeyId(join(root, "absent"))).toBeNull();
-    const bad = join(root, "bad");
-    writeFileSync(bad, "garbage");
-    expect(await clientKeyId(bad)).toBeNull();
+  test("is null when atuin prints nothing usable", async () => {
+    loggedIn(true);
+    expect(await clientKeyId(async () => null)).toBeNull();
+    expect(await clientKeyId(async () => "garbage")).toBeNull();
+    expect(
+      await clientKeyId(async () => {
+        throw new Error("atuin failed");
+      })
+    ).toBeNull();
   });
 
-  test("follows key_path in config.toml, a relative one from the config's folder", async () => {
-    const config = join(root, "config.toml");
-    writeFileSync(config, `key_path = "/elsewhere/key"\n`);
-    expect(await keyFilePath(config)).toBe("/elsewhere/key");
-    // atuin resolves a relative key_path against the folder holding config.toml.
-    writeFileSync(config, `key_path = "relative/key"\n`);
-    expect(await keyFilePath(config)).toBe(join(root, "relative/key"));
-    // `~` and environment variables expand first, as atuin does.
-    writeFileSync(config, `key_path = "~/.local/share/atuin/key"\n`);
-    expect(await keyFilePath(config)).toBe(join(homedir(), ".local/share/atuin/key"));
-    Bun.env.KEYFIX_TEST_DIR = "/srv/keys";
-    writeFileSync(config, `key_path = "\${KEYFIX_TEST_DIR}/key"\n`);
-    expect(await keyFilePath(config)).toBe("/srv/keys/key");
-    delete Bun.env.KEYFIX_TEST_DIR;
-    // `..` is kept as written: collapsing it changes the file behind a symlink.
-    writeFileSync(config, `key_path = "/cfg/link/../key"\n`);
-    expect(await keyFilePath(config)).toBe("/cfg/link/../key");
+  test("never asks atuin for a key before the client is logged in", async () => {
+    // `atuin key` on a client without one generates and saves a new key.
+    loggedIn(false);
+    let asked = false;
+    expect(
+      await clientKeyId(async () => {
+        asked = true;
+        return msgpackArrayFile(bytes(VECTORS[1]!.key));
+      })
+    ).toBeNull();
+    expect(asked).toBe(false);
   });
 });

@@ -1,10 +1,9 @@
-import { homedir } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
+import { readClientMeta } from "../db/history";
+import { AtuinCli } from "./atuin-cli";
 import { blake2b } from "../lib/blake2b";
-import { envConfig } from "../env-config";
 
 /**
- * The atuin encryption key's public identity, and where the key lives.
+ * The atuin encryption key's public identity.
  *
  * The key itself never leaves this module: only its PASERK ID does, which is
  * a one-way hash. atuin prints the same `k4.lid.…` string when a record was
@@ -75,47 +74,25 @@ export function paserkLocalId(key: Uint8Array): string {
   return h + base64url(blake2b(new TextEncoder().encode(h + p), 33));
 }
 
-/** `~` at the start and `$VAR` / `${VAR}` expanded; an unset variable stays as written. */
-function expandPath(value: string): string {
-  const home = value === "~" || value.startsWith("~/") ? homedir() + value.slice(1) : value;
-  return home.replace(/\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g, (whole, braced, bare) => {
-    const v = Bun.env[(braced ?? bare) as string];
-    return v === undefined ? whole : v;
-  });
-}
-
 /**
- * The key file atuin would load: `key_path` from the client's config.toml,
- * else `key` in the client's data folder (atuin's default). As atuin reads it
- * (`RelativeTo<ConfigDir>` in settings.rs): a leading `~` and `$VAR` /
- * `${VAR}` are expanded first, then a relative path is anchored at the folder
- * holding that config.toml. The path is joined as written, not normalised,
- * because `..` after a symlinked folder means something else once collapsed.
- */
-export async function keyFilePath(
-  configPath: string = join(envConfig.CLIENT_CONFIG_DIR, "config.toml")
-): Promise<string> {
-  try {
-    const value = (Bun.TOML.parse(await Bun.file(configPath).text()) as Record<string, unknown>).key_path;
-    if (typeof value === "string" && value.trim()) {
-      const expanded = expandPath(value.trim());
-      return isAbsolute(expanded) ? expanded : `${dirname(configPath)}/${expanded}`;
-    }
-  } catch {
-    // No config, or not readable: atuin falls back to the default too.
-  }
-  return join(envConfig.CLIENT_DATA_DIR, "key");
-}
-
-/**
- * The client's key ID, or null when there is no readable key (a client that
- * never logged in, or a file atuin could not load either).
+ * The client's key ID, or null when it has no key yet (not logged in) or
+ * atuin could not print one.
  *
- * @param path The key file; the client's own by default. Injectable for tests.
+ * The key comes from `atuin key --base64`, run like every other CLI call, so
+ * atuin resolves `key_path` itself (its `~`, variables, relative anchoring)
+ * and nothing here re-implements that. Only for a logged-in client: on one
+ * without a key, `atuin key` would generate and save a new one. The key stays
+ * in memory for the hash and is never returned or logged.
+ *
+ * @param read Where the key comes from; injectable for tests.
  */
-export async function clientKeyId(path?: string): Promise<string | null> {
+export async function clientKeyId(
+  read: () => Promise<string | null> = () => AtuinCli.keyBase64()
+): Promise<string | null> {
   try {
-    const key = decodeKeyFile(await Bun.file(path ?? (await keyFilePath())).text());
+    if (!readClientMeta().loggedIn) return null;
+    const text = await read();
+    const key = text ? decodeKeyFile(text) : null;
     return key ? paserkLocalId(key) : null;
   } catch {
     return null;

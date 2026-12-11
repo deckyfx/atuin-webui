@@ -715,6 +715,17 @@ export class AtuinCli {
    * mnemonic, so an unexpected format (a base64 key, an error on stdout)
    * cannot reach the browser either.
    */
+  /**
+   * The client's key as atuin prints it with `--base64`, for its ID only;
+   * null unless the whole output was read. Never logged or returned to a
+   * client by the caller.
+   */
+  static async keyBase64(): Promise<string | null> {
+    const res = await this.run(["key", "--base64"]);
+    const text = res.stdout.trim();
+    return res.ok && res.stdoutComplete !== false && text ? text : null;
+  }
+
   static async keyWords(): Promise<string | null> {
     const res = await this.run(["key"]);
     const words = res.stdout.trim();
