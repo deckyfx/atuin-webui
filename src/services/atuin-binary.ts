@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { chmod, mkdir, rename, rm } from "node:fs/promises";
 import { envConfig } from "../env-config";
-import { compareVersions, isVersion } from "../lib/semver";
+import { compareVersions, isVersion, versionIn } from "../lib/semver";
 
 /** ATUIN_VERSION: fetched when none is installed, and the managed copy's minimum. */
 export function defaultAtuinVersion(): string {
@@ -304,8 +304,7 @@ export async function binaryVersion(path: string, timeoutMs = 10_000): Promise<s
     }
     const [text, code] = outcome;
     if (code !== 0) return null;
-    // The same shape performInstall accepts for a pin, ended by whitespace.
-    return /(?:^|\s)v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?=\s|$)/m.exec(text)?.[1] ?? null;
+    return versionIn(text);
   } catch {
     return null;
   }

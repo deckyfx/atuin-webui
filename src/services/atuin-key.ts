@@ -1,6 +1,7 @@
 import { readClientMeta } from "../db/history";
 import { AtuinCli } from "./atuin-cli";
 import { blake2b } from "../lib/blake2b";
+import { compareVersions, versionIn } from "../lib/semver";
 
 /**
  * The atuin encryption key's public identity.
@@ -75,22 +76,41 @@ export function paserkLocalId(key: Uint8Array): string {
 }
 
 /**
- * The client's key ID, or null when it has no key yet (not logged in) or
- * atuin could not print one.
+ * The first atuin release whose `atuin key` only loads the key file and fails
+ * when there is none. Before it (up to v18.20.0-beta.2) the command went
+ * through `load_key`, which generates and saves a key when the file is
+ * missing; from v18.20.0-beta.3 it calls `Key::try_load_from_path`
+ * (crates/atuin/src/command/client/sync.rs). The beta is not counted, so a
+ * prerelease of 18.20.0 is treated as the older behaviour.
+ */
+export const KEY_READ_ONLY_SINCE = "18.20.0";
+
+/** Whether the binary's reported version is one whose `atuin key` never writes. */
+async function keyIsReadOnly(version: () => Promise<string | null>): Promise<boolean> {
+  const release = versionIn((await version()) ?? "");
+  return release !== null && compareVersions(release, KEY_READ_ONLY_SINCE) >= 0;
+}
+
+/**
+ * The client's key ID, or null when it has no key or atuin could not print one.
  *
  * The key comes from `atuin key --base64`, run like every other CLI call, so
  * atuin resolves `key_path` itself (its `~`, variables, relative anchoring)
- * and nothing here re-implements that. Only for a logged-in client: on one
- * without a key, `atuin key` would generate and save a new one. The key stays
+ * and nothing here re-implements that. A logged-out client still has a key
+ * when one was restored or kept from an earlier login, and its ID is shown;
+ * but only from {@link KEY_READ_ONLY_SINCE} on, because an older `atuin key`
+ * on a client without a key would generate and save a new one. The key stays
  * in memory for the hash and is never returned or logged.
  *
  * @param read Where the key comes from; injectable for tests.
+ * @param version The binary's `--version` line; injectable for tests.
  */
 export async function clientKeyId(
-  read: () => Promise<string | null> = () => AtuinCli.keyBase64()
+  read: () => Promise<string | null> = () => AtuinCli.keyBase64(),
+  version: () => Promise<string | null> = () => AtuinCli.version()
 ): Promise<string | null> {
   try {
-    if (!readClientMeta().loggedIn) return null;
+    if (!readClientMeta().loggedIn && !(await keyIsReadOnly(version))) return null;
     const text = await read();
     const key = text ? decodeKeyFile(text) : null;
     return key ? paserkLocalId(key) : null;

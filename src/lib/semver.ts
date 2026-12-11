@@ -4,6 +4,15 @@
  */
 export const VERSION_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 
+/**
+ * The release in an atuin `--version` line (`atuin 18.25.1 (sha)`), prerelease
+ * suffix included (`18.25.0-beta.1`), or null when there is none.
+ */
+export function versionIn(text: string): string | null {
+  // The same shape as VERSION_PATTERN, ended by whitespace.
+  return /(?:^|\s)v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?=\s|$)/m.exec(text)?.[1] ?? null;
+}
+
 /** Whether `value` is a release string in {@link VERSION_PATTERN}'s shape. */
 export function isVersion(value: unknown): value is string {
   return typeof value === "string" && VERSION_PATTERN.test(value);

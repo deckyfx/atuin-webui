@@ -132,9 +132,17 @@ describe("POST /api/atuin-key/reveal, client login changes", () => {
 
 describe("GET /api/atuin-key", () => {
   test("is null when the client has no key, never the key itself", async () => {
-    const res = await call("GET", "/api/atuin-key", TOKEN());
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ id: null });
+    // atuin fails `atuin key` when there is no key file to load.
+    const keyBase64 = spyOn(AtuinCli, "keyBase64").mockImplementation(async () => null);
+    const version = spyOn(AtuinCli, "version").mockImplementation(async () => "atuin 18.27.0");
+    try {
+      const res = await call("GET", "/api/atuin-key", TOKEN());
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ id: null });
+    } finally {
+      keyBase64.mockRestore();
+      version.mockRestore();
+    }
   });
 });
 

@@ -92,16 +92,46 @@ describe("clientKeyId", () => {
     ).toBeNull();
   });
 
-  test("never asks atuin for a key before the client is logged in", async () => {
-    // `atuin key` on a client without one generates and saves a new key.
+  test("shows a logged-out client's key when its atuin only reads keys", async () => {
     loggedIn(false);
-    let asked = false;
+    const printed = msgpackArrayFile(bytes(VECTORS[1]!.key));
+    for (const line of ["atuin 18.20.0", "atuin 18.25.1 (abc123)", "atuin 19.0.0"]) {
+      expect(await clientKeyId(async () => printed, async () => line)).toBe(VECTORS[1]!.paserk);
+    }
+  });
+
+  test("never asks an older atuin for a logged-out client's key", async () => {
+    // Before 18.20.0, `atuin key` on a client without one generates and saves
+    // a new key; a prerelease of 18.20.0 and an unknown version count as older.
+    loggedIn(false);
+    for (const line of ["atuin 18.19.0", "atuin 18.20.0-beta.2", "atuin 18.20.0-beta.3", "atuin", null]) {
+      let asked = false;
+      expect(
+        await clientKeyId(
+          async () => {
+            asked = true;
+            return msgpackArrayFile(bytes(VECTORS[1]!.key));
+          },
+          async () => line
+        )
+      ).toBeNull();
+      expect(asked).toBe(false);
+    }
+  });
+
+  test("does not check the version for a logged-in client", async () => {
+    loggedIn(true);
+    let checked = false;
+    const printed = msgpackArrayFile(bytes(VECTORS[1]!.key));
     expect(
-      await clientKeyId(async () => {
-        asked = true;
-        return msgpackArrayFile(bytes(VECTORS[1]!.key));
-      })
-    ).toBeNull();
-    expect(asked).toBe(false);
+      await clientKeyId(
+        async () => printed,
+        async () => {
+          checked = true;
+          return null;
+        }
+      )
+    ).toBe(VECTORS[1]!.paserk);
+    expect(checked).toBe(false);
   });
 });

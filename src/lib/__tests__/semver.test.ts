@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { compareVersions, isVersion } from "../semver";
+import { compareVersions, isVersion, versionIn } from "../semver";
 
 describe("compareVersions", () => {
   test("orders by major, minor, then patch, numerically", () => {
@@ -41,5 +41,20 @@ describe("compareVersions", () => {
     expect(isVersion("18.25.1")).toBe(true);
     expect(isVersion("18.25")).toBe(false);
     expect(isVersion(18)).toBe(false);
+  });
+});
+
+describe("versionIn", () => {
+  test("reads the release from an atuin --version line", () => {
+    expect(versionIn("atuin 18.25.1")).toBe("18.25.1");
+    expect(versionIn("atuin 18.25.0-beta.1 (abc123)\n")).toBe("18.25.0-beta.1");
+    expect(versionIn("atuin v18.27.0")).toBe("18.27.0");
+  });
+
+  test("is null without a whole release", () => {
+    expect(versionIn("atuin")).toBeNull();
+    expect(versionIn("atuin 18.25")).toBeNull();
+    expect(versionIn("atuin18.25.1")).toBeNull();
+    expect(versionIn("")).toBeNull();
   });
 });
