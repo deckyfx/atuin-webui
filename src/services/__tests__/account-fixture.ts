@@ -17,6 +17,10 @@ const VARS = [
   "HOST",
   "ALLOW_LOCAL_HTTP",
   "TRUST_PROXY_HEADERS",
+  "ATUIN_SERVER_DB_PATH",
+  "ATUIN_DB_PATH",
+  "ATUIN_DB_URI",
+  "ATUIN_SERVER_CONFIG_DIR",
 ] as const;
 
 /** The fake sync server's address. */
@@ -67,6 +71,13 @@ export function useAccountFixture(): AccountFixture {
   Bun.env.HOST = "127.0.0.1";
   delete Bun.env.ALLOW_LOCAL_HTTP;
   delete Bun.env.TRUST_PROXY_HEADERS;
+  // A sync-server database that does not exist, whatever the machine running
+  // the tests has configured: a real one would prefill profiles, and the
+  // locator otherwise falls back to the server's config directory.
+  Bun.env.ATUIN_SERVER_DB_PATH = join(root, "no-server", "server.db");
+  delete Bun.env.ATUIN_DB_PATH;
+  delete Bun.env.ATUIN_DB_URI;
+  Bun.env.ATUIN_SERVER_CONFIG_DIR = join(root, "no-server");
 
   closeAppDb();
   migrate(getAppDb(), { migrationsFolder: join(import.meta.dir, "../../../drizzle") });

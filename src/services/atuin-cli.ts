@@ -82,6 +82,14 @@ export interface SearchRule {
   cwd?: string;
   /** Restrict to an exit code. */
   exit?: number;
+  /**
+   * `--author`, each value one flag: `$all-agent`, `$all-user` or a name.
+   * atuin applies it to every search pass of a `--delete` too (verified
+   * against v18.25.1), so it bounds what a delete can reach, not just what
+   * a preview shows. A binary without the flag rejects it, so a caller
+   * relying on it fails closed.
+   */
+  author?: string[];
   /** Natural-language dates, e.g. "30 days ago". */
   before?: string;
   after?: string;
@@ -395,6 +403,7 @@ export class AtuinCli {
     ];
     if (rule.cwd) args.push("--cwd", rule.cwd);
     if (rule.exit !== undefined) args.push("--exit", String(rule.exit));
+    for (const author of rule.author ?? []) args.push("--author", author);
     if (rule.before) args.push("--before", rule.before);
     if (rule.after) args.push("--after", rule.after);
     if (rule.limit !== undefined) args.push("--limit", String(rule.limit));
@@ -576,18 +585,6 @@ export class AtuinCli {
   }
 
   /**
-   * Previews a whole-verb purge: everything invoking `verb`.
-   *
-   * The query carries a trailing space on purpose. A bare "ls" prefix also
-   * matches lsof and lsblk -- 135 entries of real history on one machine --
-   * so purging a verb by its bare prefix silently deletes neighbours that
-   * merely share an opening. "ls " cannot.
-   *
-   * A bare `verb` with no arguments is therefore not covered; it is reported
-   * separately rather than swept in, because removing it needs a bare-prefix
-   * delete that would take the neighbours too.
-   */
-  /**
    * Rejects a verb that would build a meaningless rule.
    *
    * The query is `verb + " "`, so a blank verb yields a lone space: non-empty
@@ -604,30 +601,27 @@ export class AtuinCli {
     return trimmed;
   }
 
-  static async previewVerb(
-    verb: string
-  ): Promise<PreviewResult & { verb: string; bare: number }> {
+  /**
+   * Previews `verb` invoked with arguments: the first half of a whole-verb
+   * purge (services/verb-purge, which removes the bare verb separately).
+   *
+   * The query carries a trailing space on purpose. A bare "ls" prefix also
+   * matches lsof and lsblk -- 135 entries of real history on one machine --
+   * so purging a verb by its bare prefix silently deletes neighbours that
+   * merely share an opening. "ls " cannot; it also cannot reach a bare `ls`,
+   * which is why VerbPurge deletes that by exact match afterwards.
+   */
+  static async previewVerb(verb: string): Promise<PreviewResult & { verb: string }> {
     const name = this.normalisedVerb(verb);
     const preview = await this.previewDelete({
       query: `${name} `,
       searchMode: "prefix",
       filterMode: "global",
     });
-
-    // Count bare invocations separately so the total is explainable: the chip
-    // counts every use of the verb, this purge covers only the ones with
-    // arguments, and an unexplained gap between the two reads as a bug.
-    let bare = 0;
-    try {
-      bare = (await this.previewExact(name)).total;
-    } catch {
-      // Non-fatal: the purge scope is unaffected, only the explanation.
-    }
-
-    return { verb: name, bare, ...preview };
+    return { verb: name, ...preview };
   }
 
-  /** Deletes everything invoking `verb`. See {@link previewVerb} on scope. */
+  /** Deletes everything invoking `verb` with arguments. See {@link previewVerb} on scope. */
   static async deleteVerb(verb: string): Promise<CommandResult> {
     const name = this.normalisedVerb(verb);
     return this.deleteMatching({

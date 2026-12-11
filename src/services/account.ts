@@ -1,4 +1,5 @@
 import { readClientSession } from "../db/history";
+import { ApiKeys, bearerCredential, type ApiKeyView } from "./api-keys";
 import { LoginSessionStore, OwnerStore } from "../stores/account-store";
 import {
   clearedSessionCookie,
@@ -29,7 +30,45 @@ export type Authentication =
       via: "session";
       /** Set-Cookie renewing the sign-in, when it was due; else null. */
       renewal: string | null;
+      /** The stored hash of the session id, to re-check the sign-in later in the request. */
+      idHash: string;
+    }
+  | {
+      ok: true;
+      via: "key";
+      /** Which API key; never the key itself. */
+      key: { id: number; name: string };
     };
+
+/**
+ * Who an authenticated request is, as the audit log records it: "owner" for
+ * a browser signed in as the owner, "token" for the setup token, and
+ * "key:<id>:<name>" for an API key.
+ *
+ * @throws for an unauthenticated request, which no audited route can see:
+ *   the guard answers 401 before any handler runs.
+ */
+export function actorOf(auth: Authentication): string {
+  if (!auth.ok) throw new Error("actorOf: the request was not authenticated.");
+  switch (auth.via) {
+    case "session":
+      return "owner";
+    case "token":
+      return "token";
+    case "key":
+      // The id first: two keys may share a name, and the id is what the
+      // Profile page's list and a revoke name. The name keeps it readable.
+      return `key:${auth.key.id}:${auth.key.name}`;
+  }
+}
+
+/**
+ * Whether a credential granted under `grantedTo` counts while `owner` is the
+ * owner: granted under the current owner, or both null (setup mode).
+ */
+function grantedToCurrent(grantedTo: string | null, owner: string | null): boolean {
+  return owner === null ? grantedTo === null : grantedTo !== null && sameAccount(grantedTo, owner);
+}
 
 /** Outcome of signing a browser out; see {@link Account.endSession}. */
 export type SignOutResult =
@@ -212,6 +251,71 @@ export class Account {
     return username;
   }
 
+  /**
+   * Who owns the dashboard, telling the two kinds of "no owner" apart:
+   * "setup" when the client is not logged in at all, "unresolved" when it is
+   * but the sync server could not say as whom (an outage). {@link owner}
+   * answers null for both; a caller about to grant something durable must
+   * not treat an outage as setup mode.
+   */
+  static async ownerStatus(
+    now = Date.now()
+  ): Promise<{ kind: "owner"; username: string } | { kind: "setup" } | { kind: "unresolved" }> {
+    if (!readClientSession()) return { kind: "setup" };
+    const username = await this.owner(now);
+    return username ? { kind: "owner", username } : { kind: "unresolved" };
+  }
+
+  /**
+   * Issues an API key for the request `auth` let in: a browser session or the
+   * setup token, never another key (the route refuses those first).
+   *
+   * Refused while there is no owner -- in setup mode, because the key would
+   * stop working the moment setup completes, and during an outage, because
+   * an ownerless key is exactly that. The key is written only if, at the
+   * moment of writing, the owner is still the one just resolved and (for a
+   * browser) the session that authorised the request is still live and
+   * granted to that owner: a hand-over between the guard and this point
+   * revokes the session, and must not leave a key behind for the new owner.
+   */
+  static async issueKey(
+    auth: Authentication,
+    name: string,
+    now = Date.now()
+  ): Promise<{ ok: true; key: ApiKeyView & { key: string } } | { ok: false; reason: "setup" | "unresolved" | "revoked" }> {
+    if (!auth.ok || auth.via === "key") return { ok: false, reason: "revoked" };
+    const status = await this.ownerStatus(now);
+    if (status.kind !== "owner") return { ok: false, reason: status.kind };
+    const owner = status.username;
+    const key = ApiKeys.create(name, owner, now, () => this.stillAuthorised(auth, owner, now));
+    return key ? { ok: true, key } : { ok: false, reason: "revoked" };
+  }
+
+  /**
+   * Whether `auth`, checked at the guard, still speaks for `owner` now: the
+   * recorded owner is still them and, for a browser, its session is still
+   * live and granted to them. Synchronous, for use inside the write
+   * transaction of something granted on the owner's behalf (a key, a saved
+   * profile), so an owner hand-over cannot land between it and the write.
+   */
+  static stillAuthorised(auth: Authentication, owner: string, now = Date.now()): boolean {
+    if (!auth.ok) return false;
+    const recorded = OwnerStore.get();
+    if (!recorded || !sameAccount(recorded.username, owner)) return false;
+    switch (auth.via) {
+      case "token":
+        return true;
+      case "session": {
+        const session = LoginSessionStore.find(auth.idHash);
+        return session !== undefined && session.expiresAt > now && grantedToCurrent(session.owner, owner);
+      }
+      case "key": {
+        const key = ApiKeys.byId(auth.key.id);
+        return key !== null && grantedToCurrent(key.owner, owner);
+      }
+    }
+  }
+
   /** Whether the dashboard is waiting for setup or for a password. */
   static async mode(): Promise<SessionMode> {
     return (await this.owner()) ? "login" : "setup";
@@ -305,18 +409,25 @@ export class Account {
   }
 
   /**
-   * Whether the request may use the API: the token (header or `?token=`), or
-   * a live session cookie granted under the current owner.
+   * Whether the request may use the API: the token (header or `?token=`), an
+   * API key (`Authorization: Bearer adk_…`), or a live session cookie --
+   * the last two only while granted under the current owner.
    */
   static async authenticate(
     request: Request,
     peer: string | null | undefined,
     now = Date.now()
   ): Promise<Authentication> {
-    // Checked here as well as in isAuthorised: a cookie crossing a cleartext
-    // hop off-host is as capturable as the token.
+    // Checked here as well as in isAuthorised: a cookie or key crossing a
+    // cleartext hop off-host is as capturable as the token.
     if (!transportAllowed(request, peer)) return { ok: false };
     if (isAuthorised(request, peer)) return { ok: true, via: "token" };
+
+    // A bearer credential decides alone: a wrong or revoked key is refused
+    // even beside a valid cookie, so a script never runs on a browser's
+    // sign-in by accident, and the actor recorded is the one it presented.
+    const bearer = bearerCredential(request);
+    if (bearer !== null) return bearer.key === null ? { ok: false } : this.authenticateKey(bearer.key, now);
 
     const id = readSessionCookie(request);
     if (!id) return { ok: false };
@@ -333,14 +444,27 @@ export class Account {
     // deleted the session meanwhile, and the row read before is stale.
     const live = LoginSessionStore.find(idHash);
     if (!live || live.expiresAt <= now) return { ok: false };
-    const grantedTo = live.owner;
-    if (owner === null ? grantedTo !== null : grantedTo === null || !sameAccount(grantedTo, owner)) {
-      return { ok: false };
-    }
+    if (!grantedToCurrent(live.owner, owner)) return { ok: false };
 
-    if (now - live.lastSeenAt < RENEW_AFTER_MS) return { ok: true, via: "session", renewal: null };
+    if (now - live.lastSeenAt < RENEW_AFTER_MS) return { ok: true, via: "session", renewal: null, idHash };
     LoginSessionStore.touch(idHash, now, now + SESSION_LIFETIME_MS);
-    return { ok: true, via: "session", renewal: sessionCookie(request, id) };
+    return { ok: true, via: "session", renewal: sessionCookie(request, id), idHash };
+  }
+
+  /**
+   * An API key's half of {@link authenticate}. Like a session, a key counts
+   * only while it was minted under the current owner; OwnerStore.set revokes
+   * the rest when the owner changes, and this catches the window where the
+   * owner cannot be resolved at all.
+   */
+  private static async authenticateKey(presented: string, now: number): Promise<Authentication> {
+    if (!ApiKeys.find(presented)) return { ok: false };
+    const owner = await this.owner(now);
+    // Looked up again after the wait: the key may have been revoked meanwhile.
+    const key = ApiKeys.find(presented);
+    if (!key || !grantedToCurrent(key.owner, owner)) return { ok: false };
+    ApiKeys.recordUse(key.id, now);
+    return { ok: true, via: "key", key: { id: key.id, name: key.name } };
   }
 
   /**

@@ -14,9 +14,10 @@
  *   `common_subcommands` match; two equally long matches are the same string,
  *   so which of them wins changes nothing.)
  *
- * That includes 18.23.0, the dashboard's default ATUIN_VERSION — but that
- * binary only runs the dashboard's own CLI work, not these counts, so it is
- * not what a user's `atuin stats` is compared with.
+ * The dashboard's default ATUIN_VERSION (18.25.1) has the first difference
+ * fixed but not the second -- and that binary only runs the dashboard's own
+ * CLI work, not these counts, so it is not what a user's `atuin stats` is
+ * compared with.
  *
  * The point of porting rather than approximating is that the dashboard's "most
  * run" list and the user's own `atuin stats` output should agree. Two quirks

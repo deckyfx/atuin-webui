@@ -95,6 +95,15 @@ export function atuinPrefixPattern(query: string): string {
 }
 
 /**
+ * Which copies a set of history ids is, as one value: SHA-256 over the
+ * sorted ids. A count says how many copies; this says which, so a confirmed
+ * purge can tell "the copy previewed" from "a copy synced in since".
+ */
+export function copiesFingerprint(ids: Iterable<string>): string {
+  return new Bun.CryptoHasher("sha256").update([...ids].sort().join("\0")).digest("hex");
+}
+
+/**
  * Deleting commands by their exact text, through the atuin CLI.
  *
  * One implementation for every caller (History's batch delete, the secret
@@ -140,6 +149,41 @@ export class ExactDelete {
   }
 
   /**
+   * The scope of a whole-verb purge's second half: deleting the bare `verb`
+   * (no arguments) after `verb ` with arguments is gone.
+   *
+   * {@link scope} of the verb, except that what `verb ` (the first half,
+   * AtuinCli.deleteVerb) removes is not counted as an overmatch: by the time
+   * the bare verb's own delete runs those rows are gone, and the delete
+   * re-checks with {@link scope} then anyway. What is left -- `pwdx` for
+   * `pwd`, `lsof` for `ls`, a case variant -- still blocks it.
+   */
+  static async bareVerbScope(verb: string, db: HistoryDb = getHistoryDb()): Promise<ExactScope> {
+    const [row] = await db
+      .select({
+        matched: sql<number>`coalesce(sum(${clientHistory.command} = ${verb}), 0)`,
+        overmatches: sql<number>`coalesce(sum(${clientHistory.command} <> ${verb}), 0)`,
+      })
+      .from(clientHistory)
+      .where(
+        and(
+          isNull(clientHistory.deletedAt),
+          sql`${clientHistory.command} LIKE ${atuinPrefixPattern(verb)}`,
+          sql`${clientHistory.command} NOT LIKE ${atuinPrefixPattern(`${verb} `)}`
+        )
+      );
+    return { matched: row?.matched ?? 0, overmatches: row?.overmatches ?? 0 };
+  }
+
+  /**
+   * {@link copiesFingerprint} of every live exact copy of `command`: what a
+   * preview confirms a delete removes (a bare verb's copies).
+   */
+  static async exactCopies(command: string, db: HistoryDb = getHistoryDb()): Promise<string> {
+    return copiesFingerprint(await this.exactIds(command, db));
+  }
+
+  /**
    * The ids of the live entries whose command is exactly `command`, byte for
    * byte: the rows {@link scope} counts as `matched`.
    */
@@ -163,6 +207,16 @@ export class ExactDelete {
    * are checked when their turn comes, not up front, so growth while earlier
    * ones are deleting is caught too.
    *
+   * `everyCopy` is a SQL rule over rows (a category's copyPredicate) that
+   * every live exact copy must meet; checked before atuin is asked and again
+   * just before the delete, so a command that stopped qualifying since it
+   * was listed (the owner typed an agent-run command) is refused whole.
+   * Those checks and atuin's delete are separate steps, so they narrow the
+   * window without closing it; `atuinAuthor` closes it for authorship, by
+   * having atuin's preview and delete (every pass of it) match only the
+   * copies that rule allows. A copy recorded after the last check is then
+   * left alone rather than deleted uncounted.
+   *
    * Never throws. A failure on one command is recorded and the batch goes on,
    * so the results always account for every delete that did complete — the
    * caller writes them to the audit log, and losing completed deletions from
@@ -185,7 +239,26 @@ export class ExactDelete {
    */
   static async run(
     commands: readonly string[],
-    options: { expected?: ReadonlyMap<string, number>; db?: HistoryDb } = {}
+    options: {
+      expected?: ReadonlyMap<string, number>;
+      db?: HistoryDb;
+      /**
+       * {@link copiesFingerprint} of the copies each command was confirmed
+       * with (a bare verb's, from its preview). Same count can still be other
+       * copies (a sync tombstoned one and brought in another), so the copies
+       * about to go are compared by identity right before the delete.
+       */
+      confirmedCopies?: ReadonlyMap<string, string>;
+      everyCopy?: string;
+      /**
+       * An `--author` filter for atuin's own preview and delete, matching
+       * `everyCopy` (Agent-run: `$all-agent`). The dashboard's re-checks of
+       * `everyCopy` cannot cover a copy recorded while atuin is deleting --
+       * atuin searches again after each pass -- but atuin's filter does: a
+       * person's copy typed then is outside what the delete reaches.
+       */
+      atuinAuthor?: string;
+    } = {}
   ): Promise<{ results: ExactDeleteResult[]; removedRows: number }> {
     const results: ExactDeleteResult[] = [];
     let removedRows = 0;
@@ -239,7 +312,20 @@ export class ExactDelete {
         continue;
       }
 
-      const rule: SearchRule = { query: command, searchMode: "prefix", filterMode: "global" };
+      if (options.everyCopy !== undefined) {
+        const refusal = await this.copiesBreaking(command, options.everyCopy, options.db);
+        if (refusal) {
+          results.push({ command, ok: false, removed: 0, message: refusal });
+          continue;
+        }
+      }
+
+      const rule: SearchRule = {
+        query: command,
+        searchMode: "prefix",
+        filterMode: "global",
+        ...(options.atuinAuthor === undefined ? {} : { author: [options.atuinAuthor] }),
+      };
 
       // The SQL scope is only what atuin will delete if atuin searches the way
       // it is asked to, and it may not: a `--filter-mode` that config.toml's
@@ -289,6 +375,26 @@ export class ExactDelete {
           removed: 0,
           scopeChanged: true,
           message: "Skipped: atuin's search now matches entries other than this command. Preview again.",
+        });
+        continue;
+      }
+      if (options.everyCopy !== undefined) {
+        // Again, as close to the delete as it gets: a copy the owner typed
+        // while atuin was previewing must still stop it.
+        const refusal = await this.copiesBreaking(command, options.everyCopy, options.db);
+        if (refusal) {
+          results.push({ command, ok: false, removed: 0, message: refusal });
+          continue;
+        }
+      }
+      const confirmedCopies = options.confirmedCopies?.get(command);
+      if (confirmedCopies !== undefined && copiesFingerprint(exactNow) !== confirmedCopies) {
+        results.push({
+          command,
+          ok: false,
+          removed: 0,
+          scopeChanged: true,
+          message: "Skipped: the copies it would delete are not the ones previewed. Preview again.",
         });
         continue;
       }
@@ -386,6 +492,30 @@ export class ExactDelete {
     }
 
     return { results, removedRows };
+  }
+
+  /**
+   * Why `command` may not be deleted under `everyCopy`, or null when every
+   * live copy meets it. A failure to read is a refusal too.
+   */
+  private static async copiesBreaking(
+    command: string,
+    everyCopy: string,
+    db: HistoryDb = getHistoryDb()
+  ): Promise<string | null> {
+    try {
+      const [row] = db.all<{ n: number }>(
+        sql`select count(*) as n from history where deleted_at is null
+            and command = ${command} and not (${sql.raw(everyCopy)})`
+      );
+      const n = row?.n ?? 0;
+      return n === 0
+        ? null
+        : `Refusing: ${n} live ${n === 1 ? "copy is" : "copies are"} not agent-run (typed since it was listed), ` +
+            `and deleting the command would remove ${n === 1 ? "it" : "them"} too.`;
+    } catch (err) {
+      return `Skipped: could not check who ran it. ${reasonOf(err, command)}`;
+    }
   }
 
   /**

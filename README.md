@@ -20,6 +20,8 @@ sync server.
   the entry stays pending: it shows what was about to be deleted, not how much
   of it was. Recorded counts are the entries checked just before each delete;
   a matching entry synced in during atuin's own delete can go uncounted.
+- **Profile and API keys**: your name and Gravatar in the sidebar, and keys
+  that let an AI agent or a script use the API without signing in.
 - **Sync-server admin**: users, sessions, per-day sync activity, and per-host
   sync health that flags machines which have gone quiet.
 - **Doctor**: checks the environment and fixes what it can, including downloading
@@ -34,7 +36,7 @@ sync or encryption.
 | | |
 |---|---|
 | ![History: searchable, host-filterable list of commands with directory, duration and exit code](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/history.webp) | ![Analysis: history composition by category, and near-duplicate clusters at a chosen similarity](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/analysis.webp) |
-| **History.** Search, filter by machine, select commands and delete them in a batch after a preview, up to 100 commands per delete. | **Analysis.** What the history is made of (agent output, multi-line scripts, exact duplicates, trivial lookups, `cd`, interrupted commands) and near-duplicates at an adjustable similarity, each with a purge. |
+| **History.** Search, filter by machine, select commands and delete them in a batch after a preview, up to 100 commands per delete. | **Analysis.** What the history is made of (agent output, agent-run commands, multi-line scripts, exact duplicates, trivial lookups, `cd`, interrupted commands) and near-duplicates at an adjustable similarity, each with a purge. |
 | ![Insights: KPIs, commands by local hour and weekday, and the human/agent split](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/insights.webp) | ![Secrets: commands holding a credential, grouped by pattern, with every value masked](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/secrets.webp) |
 | **Insights.** Busiest day and hour, unique-command share, time spent in commands, an hour × weekday heatmap and failure rates, bucketed in your own timezone (DST-correct). Split by human vs AI-agent commands where atuin recorded the author. Most-run commands are normalised like `atuin stats` (as of atuin v18.27), honouring your `[stats]` config, except that the empty "command" `atuin stats` counts between the bars of `a \|\| b` is left out. Equal counts rank by name, as v18.27 does; older clients list them in no set order, so which ties make the cut can differ. | **Secrets.** Scans history with atuin's own secret patterns, the ones a current client refuses to record, and lists the commands where a pattern captures a value: a bare mention such as `echo $AWS_SECRET_ACCESS_KEY` is not listed, and `kubectl` secret commands are not fully supported: their common, everyday forms are detected, unusual spellings may not be. It lets you purge matches through the same preview → confirm → audit flow. Each command is shown up to the first credential atuin's patterns recognise and masked from there on, server-side; the rest is never sent to the browser. The text before that point gets only name-based masks (`MY_TOKEN=…`, `--password …`), so a secret the patterns do not recognise there can still show. |
 | ![Batch Prune: a rule previewed before deletion, showing the matching commands and the entry count](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/prune-preview.webp) | ![Doctor: every check passing, with the paths in use](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/doctor.webp) |
@@ -171,6 +173,49 @@ proxies (an edge proxy in front of a LAN one), set `TRUST_PROXY_HOPS` to the
 exact number of proxies; too many lets a client's forged entry through. A proxy that is *not* declared this way is detected by its
 forwarding headers and refused plain HTTP, so it cannot vouch for anyone.
 
+**Profile.** The avatar and name at the bottom of the sidebar open the
+Profile page. Set a display name (else your atuin username shows) and an
+email for the avatar. The avatar is your [Gravatar](https://gravatar.com),
+looked up by a SHA-256 of the address computed in your browser, so
+gravatar.com sees the hash and your IP address but never the address itself.
+Before the first save the form is prefilled from your account on the sync
+server, when its database is mounted. Hashing works over plain HTTP too, so
+the avatar shows on a LAN address as well.
+
+**API keys for agents and scripts.** Create one on the Profile page, give it
+a name (the agent that will use it), and copy it: the key (`adk_…`) is shown
+once and only its hash is stored, so it cannot be shown again. A script or
+agent sends it as a bearer token:
+
+```bash
+curl -H "Authorization: Bearer adk_…" https://<dashboard>/api/history?search=docker
+curl -H "Authorization: Bearer adk_…" -H "Content-Type: application/json" \
+  -d '{"commands":["make test"]}' https://<dashboard>/api/history/preview-batch
+```
+
+A key has **full access**, the same as a signed-in browser: it can read every
+command in your history (including any secret typed into one) and delete
+history on every synced machine. Give one only to an agent you would let run
+`atuin search --delete` in your shell, and one key per agent, so you can see
+which one did what: the Audit Log records every action as `owner` (a browser),
+`token` (the setup token) or `key:<id>:<name>`. Keys follow the same transport rule
+as the token (TLS, or plain HTTP from a private network under
+`ALLOW_LOCAL_HTTP`). **Revoke** a key on the Profile page; it stops working at
+once and stays listed as revoked, with when it was last used (recorded to the
+minute). A key cannot create, list or revoke keys, so a leaked one cannot mint
+more or hide itself; only a browser sign-in or the setup token can. Creating
+a key also needs a known owner: none is issued during setup, or while the
+owner cannot be established (the client was logged in again and the sync
+server cannot be reached to say as whom). A sync-server outage alone does
+not block it when the owner is already recorded for the client's current
+login. Listing and revoking work regardless, so a leaked key can always be
+revoked. A request with an `Authorization: Bearer`
+header is judged by that header alone: a wrong, revoked or malformed key is
+refused even if a signed-in browser's cookie comes with it. Logging the
+client in as a different account revokes every key, as it signs every
+browser out, and clears the saved profile. The setup token stays what it was: the way in for first-run
+setup and recovery.
+
 Images: `linux/amd64` and `linux/arm64`, distroless, non-root. Tags:
 `<version>`, `<major>.<minor>`, `latest`, and `edge` for the tip of `main`.
 
@@ -203,7 +248,7 @@ them with comments. Boolean flags accept `1` or `true`.
 | `ATUIN_CLIENT_DATA_DIR` | live: `~/.local/share/atuin` | The client's `history.db`, `meta.db`, `records.db` and `key`. Must end in `atuin`: the CLI is handed its parent as `XDG_DATA_HOME`. |
 | `ATUIN_CLIENT_CONFIG_DIR` | live: `~/.config/atuin` | The client's `config.toml`, handed to the CLI as `ATUIN_CONFIG_DIR`. |
 | `ATUIN_BIN` | unset | An atuin binary to use. Otherwise `atuin` on `PATH`, then one the dashboard downloaded. |
-| `ATUIN_VERSION` | `18.23.0` | The release Doctor downloads when no binary is found. |
+| `ATUIN_VERSION` | `18.25.1` | The atuin release the dashboard downloads for its own client. Changing it and restarting replaces that download (the client's history, login and key are kept); an atuin given through `ATUIN_BIN` or `PATH` is left alone. Keep it at or above your other clients' version: an older client cannot read records a newer one wrote, and reports that as a wrong encryption key. |
 
 **Sync-server admin pages (optional).** `ATUIN_SERVER_DB_PATH` (or
 `ATUIN_DB_PATH`), when set, wins outright. Otherwise, when
@@ -257,6 +302,32 @@ change goes through the `atuin` binary (`atuin search --delete`,
 syncs to your other machines and survives `atuin store rebuild`. Each
 history deletion shows its scope first and is recorded in the audit log.
 
+**Exact duplicates** (Analysis) are removed by atuin's own
+`atuin history dedup`, which merges copies of a command run in the same
+directory on the same machine and keeps the newest. Copies of a command run
+in different directories or on different machines are not duplicates to it,
+and stay.
+
+**Whole-command purges include the bare command.** Purging a verb such as
+`pwd` or `cd` removes it with arguments (`pwd -P`) and on its own (`pwd`),
+but leaves `pwdx` alone. When a longer command starts the same way, the bare
+copies stay, because atuin's delete would take that one too. Which bare
+copies go is decided before anything is deleted (from the preview, on Batch
+Prune), so purging `lsof` in the same batch does not free the bare `ls`.
+
+**Agent-run commands** (Analysis) are the commands atuin recorded as run by an
+AI agent, and only those no human ever typed: deleting removes every copy of
+a command, so one you also ran yourself is never offered. Right before each
+command is deleted the dashboard checks again that no live copy is a
+person's, and skips the command if one is. That check and atuin's delete are
+separate steps, so it narrows the window rather than closing it; what closes
+it is that the delete itself asks atuin for agent copies only
+(`atuin search --author '$all-agent' --delete`), so a copy you type even
+while atuin is deleting is outside its reach and stays. It needs an atuin
+recent enough to record authors, and is hidden otherwise; an atuin whose
+`search` has no `--author` makes the purge refuse each command rather than
+delete without the filter.
+
 **The server database is metadata only.** Command text on the server is
 end-to-end encrypted, so the admin pages show accounts, sessions and record
 counts, never commands. The file is opened read-write but never created:
@@ -272,8 +343,9 @@ token: signing in with the owner's atuin username and password
 token for that cookie and redirects to the app, so the token leaves the
 address bar. `GET /api/session` (which screen to show), `/api/session/login`
 and `/api/session/logout` are open. Every other `/api` route needs a live
-session cookie or the token (`X-Dashboard-Token`), on loopback too: another
-account on the same machine can reach 127.0.0.1.
+session cookie, the token (`X-Dashboard-Token`) or an API key
+(`Authorization: Bearer adk_…`), on loopback too: another account on the same
+machine can reach 127.0.0.1. Key management (`/api/keys`) refuses API keys.
 
 **Where the token is accepted:**
 

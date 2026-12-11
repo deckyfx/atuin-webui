@@ -7,7 +7,7 @@ description: >
 inputs:
   version:
     description: atuin release to install. Keep in step with ATUIN_VERSION in the Dockerfile.
-    default: "18.23.0"
+    default: "18.25.1"
 
 runs:
   using: composite

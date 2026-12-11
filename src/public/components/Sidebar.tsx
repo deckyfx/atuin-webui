@@ -17,6 +17,7 @@ import { toHash, useRouteStore } from "../stores/route-store";
 import { useStatusStore } from "../stores/status-store";
 import type { Section } from "../stores/route-store";
 import { SignOutButton } from "./SignOutButton";
+import { OwnerBadge } from "./OwnerBadge";
 
 export interface NavItem {
   id: Section;
@@ -172,7 +173,8 @@ export function Sidebar() {
         <NavGroups idPrefix="sidebar-nav" />
       </nav>
 
-      <div className="px-3 py-3 border-t border-line">
+      <div className="px-3 py-3 border-t border-line space-y-1">
+        <OwnerBadge />
         <SignOutButton />
       </div>
     </aside>

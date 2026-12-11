@@ -14,6 +14,7 @@ const SECTIONS = [
   "users",
   "sessions",
   "activity",
+  "profile",
 ] as const;
 
 /** Derived from SECTIONS so a section added to one cannot be missing from the

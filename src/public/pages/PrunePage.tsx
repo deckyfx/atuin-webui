@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Search, Trash2, X, CopyMinus, RefreshCw, Scissors, AlertTriangle, Sparkles, Check } from "lucide-react";
 import { NOISE_VERBS } from "../lib/noise";
+import { describeVerbPurge, isVerbPurgeAnswer, type VerbPurgeAnswer } from "../lib/verb-purge-result";
 import { getJson, postJson, errorMessage, hasNumber, isArray, HttpError } from "../lib/http";
 
 interface VerbCount {
@@ -68,7 +69,13 @@ export function PrunePage() {
 
   // One-click verb purge: chips are multi-selectable and previewed together.
   const [picked, setPicked] = useState<Set<string>>(new Set());
-  const [verbPreview, setVerbPreview] = useState<{ total: number; unique: number; bare: number } | null>(null);
+  const [verbPreview, setVerbPreview] = useState<{
+    total: number;
+    unique: number;
+    bare: number;
+    bareKept: number;
+    perVerb: Array<{ verb: string; bare: number; bareCopies: string | null }>;
+  } | null>(null);
   const [verbConfirming, setVerbConfirming] = useState(false);
   const [dedupConfirming, setDedupConfirming] = useState(false);
   /** Invalidates in-flight previews when the chip selection changes. */
@@ -180,12 +187,18 @@ export function PrunePage() {
     const seq = ++previewSeq.current;
     try {
       const taken = [...picked];
-      const preview = await postJson<{ total: number; unique: number; bare: number }>(
+      const preview = await postJson<{
+        total: number;
+        unique: number;
+        bare: number;
+        bareKept: number;
+        perVerb: Array<{ verb: string; bare: number; bareCopies: string | null }>;
+      }>(
         "/api/prune/preview-verbs",
         { verbs: taken },
         // Every field the confirm renders: validating `total` alone let the
         // others arrive undefined and reach the UI as "undefined".
-        { expect: hasNumber("total", "unique", "bare") }
+        { expect: hasNumber("total", "unique", "bare", "bareKept") }
       );
       // A preview for a chip selection the user has since changed must not arm
       // the confirm — the same race HistoryPage guards.
@@ -205,20 +218,32 @@ export function PrunePage() {
     setMutating(true);
     try {
       if (previewedVerbs.length === 0) return;
-      const body = await postJson<{
-        removed: number;
-        results?: Array<{ ok: boolean }>;
-      }>("/api/prune/execute-verbs", { verbs: previewedVerbs });
-      const failed = (body.results ?? []).filter((r: { ok: boolean }) => !r.ok);
-      setResult(
-        failed.length
-          ? `Purged ${body.removed?.toLocaleString() ?? 0} entries; ${failed.length} command(s) refused.`
-          : `Purged ${body.removed?.toLocaleString() ?? 0} entries.`
-      );
+      let answer: VerbPurgeAnswer;
+      try {
+        answer = await postJson<VerbPurgeAnswer>("/api/prune/execute-verbs", {
+          verbs: previewedVerbs,
+          // The bare copies the confirmation counted, per verb: the server
+          // deletes those and no more, and refuses a verb whose count moved.
+          expected: (verbPreview?.perVerb ?? []).map((p) => ({
+            verb: p.verb,
+            bare: p.bare,
+            ...(p.bareCopies ? { bareCopies: p.bareCopies } : {}),
+          })),
+        });
+      } catch (err) {
+        // Every verb refused is a 500 carrying the same per-verb answers:
+        // reported like any other outcome. Anything else is a real failure.
+        if (err instanceof HttpError && isVerbPurgeAnswer(err.body)) answer = err.body;
+        else throw err;
+      }
+      // Whatever happened, the preview it was confirmed against is stale now
+      // (some of it ran, or a count moved): drop it and the confirmation, so
+      // the next step is a fresh preview rather than resending the old counts.
+      setResult(describeVerbPurge(answer));
       changePicked(new Set());
       loadVerbs();
     } catch (err) {
-      // Covers both a rejected request and a non-2xx: a purge that did not
+      // A rejected request or an unexpected answer: a purge that did not
       // happen must never read as one that did.
       setResult(`Purge failed: ${errorMessage(err)}`);
     } finally {
@@ -352,16 +377,17 @@ export function PrunePage() {
                   {verbPreview.total.toLocaleString()} entries would be deleted
                 </p>
                 <p className="text-ink-subtle text-xs mb-3">
-                  Everything invoking {[...picked].map((v) => `\`${v}\``).join(", ")} with
-                  arguments. Commands that merely share an opening —{" "}
+                  Everything invoking {[...picked].map((v) => `\`${v}\``).join(", ")}, with
+                  arguments or bare{verbPreview.bare > 0 && ` (${verbPreview.bare.toLocaleString()} bare)`}.
+                  Commands that merely share an opening —{" "}
                   <code className="font-mono">lsof</code> for <code className="font-mono">ls</code>{" "}
                   — are not touched.
-                  {verbPreview.bare > 0 && (
+                  {verbPreview.bareKept > 0 && (
                     <>
                       {" "}
-                      {verbPreview.bare.toLocaleString()} bare invocation
-                      {verbPreview.bare === 1 ? "" : "s"} stay: removing those needs a
-                      bare-prefix delete that would take the neighbours too.
+                      {verbPreview.bareKept.toLocaleString()} bare invocation
+                      {verbPreview.bareKept === 1 ? "" : "s"} stay: removing those by exact
+                      match would also take a longer command that starts the same way.
                     </>
                   )}
                 </p>

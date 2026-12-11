@@ -150,6 +150,12 @@ export function redactValues(value: unknown): unknown {
 export interface AuditIntent {
   action: string;
   profile: string;
+  /**
+   * Who is doing it, as actorOf (services/account) names the
+   * request's credential.
+   * Required, so a new mutating route cannot forget to say.
+   */
+  actor: string;
   /** A JSON-serialisable description of the rule; strings are redacted. */
   rule?: unknown;
   matchedCount?: number;
@@ -176,6 +182,7 @@ export class AuditStore {
     const row: NewPruneAudit = {
       action: intent.action,
       profile: intent.profile,
+      actor: intent.actor,
       // The rule carries the user's search query, which is itself a fragment
       // of a command and can contain the secret they were trying to purge.
       // Redacted per value before serialisation. Running the patterns over

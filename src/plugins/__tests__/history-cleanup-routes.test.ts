@@ -5,6 +5,9 @@ import { appPlugin } from "../routeApp";
 import * as auth from "../../services/auth";
 import { ExactDelete, MAX_COMMAND_BATCH, type ExactDeleteResult } from "../../services/exact-delete";
 import { AuditStore } from "../../stores/audit-store";
+import { HistoryStore } from "../../stores/history-store";
+import { VerbPurge } from "../../services/verb-purge";
+import * as historyDb from "../../db/history";
 
 /**
  * Composed as server.ts does and driven through `handle`, so no port is bound
@@ -95,6 +98,34 @@ describe("/history/delete-batch holds the delete to the previewed counts", () =>
     }
   });
 
+  test("a category's per-copy rule reaches ExactDelete as everyCopy", async () => {
+    const spies = [
+      spyOn(auth, "isAuthorised").mockReturnValue(true),
+      spyOn(AuditStore, "begin").mockResolvedValue(1),
+      spyOn(AuditStore, "complete").mockResolvedValue(undefined),
+      spyOn(HistoryStore, "categories").mockReturnValue([
+        { id: "agent-run", label: "", description: "", cost: "", predicate: "1", copyPredicate: "AGENT", purge: { kind: "exact" } },
+      ]),
+    ];
+    const run = spyOn(ExactDelete, "run").mockResolvedValue({ results: [], removedRows: 0 });
+    try {
+      await app.handle(
+        new Request(
+          "http://localhost/api/history/delete-batch",
+          json("POST", { commands: ["make"], category: "agent-run" })
+        )
+      );
+      expect(run.mock.calls[0]?.[1]?.everyCopy).toBe("AGENT");
+      const unknown = await app.handle(
+        new Request("http://localhost/api/history/delete-batch", json("POST", { commands: ["make"], category: "nope" }))
+      );
+      expect(unknown.status).toBe(404);
+      expect(run).toHaveBeenCalledTimes(1);
+    } finally {
+      for (const s of [...spies, run]) s.mockRestore();
+    }
+  });
+
   test("counts that leave a command out refuse the whole delete", async () => {
     const spies = [spyOn(auth, "isAuthorised").mockReturnValue(true)];
     const run = spyOn(ExactDelete, "run").mockResolvedValue({ results: [], removedRows: 0 });
@@ -173,5 +204,54 @@ describe("/history/delete-batch reports uncertainty and reasons", () => {
     expect(status).toBe(500);
     expect(body.message).toBe(`Nothing was deleted. ${mismatch.message}`);
     expect((body.refused as ExactDeleteResult[])[0]?.message).toBe(mismatch.message);
+  });
+});
+
+describe("/prune/execute-verbs holds each verb to the previewed bare count", () => {
+  test("the confirmed counts, zeros included, reach VerbPurge unchanged and nothing is re-planned", async () => {
+    const spies = [
+      spyOn(auth, "isAuthorised").mockReturnValue(true),
+      spyOn(AuditStore, "begin").mockResolvedValue(1),
+      spyOn(AuditStore, "complete").mockResolvedValue(undefined),
+      spyOn(historyDb, "getHistoryDb").mockReturnValue({} as ReturnType<typeof historyDb.getHistoryDb>),
+    ];
+    const plan = spyOn(VerbPurge, "plan");
+    const runAll = spyOn(VerbPurge, "runAll").mockResolvedValue([]);
+    try {
+      await app.handle(
+        new Request(
+          "http://localhost/api/prune/execute-verbs",
+          json("POST", {
+            verbs: ["lsof", "ls"],
+            expected: [{ verb: "lsof", bare: 1, bareCopies: "a".repeat(64) }, { verb: "ls", bare: 0 }],
+          })
+        )
+      );
+      expect(runAll.mock.calls[0]?.[1]?.bare).toEqual(
+        new Map([
+          ["lsof", { count: 1, copies: "a".repeat(64) }],
+          ["ls", { count: 0 }],
+        ])
+      );
+      expect(plan).not.toHaveBeenCalled();
+    } finally {
+      for (const s of [...spies, plan, runAll]) s.mockRestore();
+    }
+  });
+});
+
+describe("/prune/execute-verbs needs the previewed copies, not only their count", () => {
+  test("a confirmed bare count above 0 without its fingerprint is refused", async () => {
+    const spies = [spyOn(auth, "isAuthorised").mockReturnValue(true)];
+    const runAll = spyOn(VerbPurge, "runAll").mockResolvedValue([]);
+    try {
+      const res = await app.handle(
+        new Request("http://localhost/api/prune/execute-verbs", json("POST", { verbs: ["pwd"], expected: [{ verb: "pwd", bare: 1 }] }))
+      );
+      expect(res.status).toBe(422);
+      expect(runAll).not.toHaveBeenCalled();
+    } finally {
+      for (const s of [...spies, runAll]) s.mockRestore();
+    }
   });
 });

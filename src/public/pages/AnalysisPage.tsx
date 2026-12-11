@@ -193,38 +193,13 @@ export function AnalysisPage() {
       } else if (c.mechanism === "exact") {
         // Deleted in batches of distinct commands: atuin cannot match "is
         // multi-line", so each command goes individually.
-        // Smaller batches than the cap: progress is only visible between
-        // requests, and a 200-command batch left the UI silent for minutes.
-        cancelRef.current = false;
-        let previous: string[] | null = null;
-        for (;;) {
-          if (cancelRef.current) {
-            push("info", `Stopped after ${removed.toLocaleString()}.`);
-            halted = true;
-            break;
-          }
-          const batch = await getJson<{ commands: string[]; distinct: number }>(
-            `/api/history/analysis/${c.id}/commands?limit=50`
-          );
-          if (batch.commands.length === 0) break;
-          setProgress(
-            `${removed.toLocaleString()} removed · ${batch.distinct.toLocaleString()} distinct left`
-          );
-          const body = await postJson<BatchBody>("/api/history/delete-batch", {
-            commands: batch.commands,
-          });
-          removed += body.deleted ?? 0;
-          // Every command in the batch refused means the remainder cannot be
-          // removed either — stop rather than re-fetch the same head forever.
-          const stop = purgeStop(body, batch.commands, previous);
-          if (stop) {
-            const toast = describePurgeStop(stop, removed, batch.commands.length, "commands");
-            push(toast.kind, toast.text);
-            halted = true;
-            break;
-          }
-          previous = batch.commands;
-        }
+        // The category goes along, so the server re-checks its per-copy rule
+        // (Agent-run: no copy a person typed) right before each delete.
+        ({ removed, halted } = await exactLoop(
+          `/api/history/analysis/${c.id}/commands?limit=50`,
+          "/api/history/delete-batch",
+          c.id
+        ));
       }
 
       if (!halted) push("success", `Removed ${removed.toLocaleString()} from ${c.label}.`);
@@ -235,6 +210,42 @@ export function AnalysisPage() {
     } finally {
       setBusy(null);
       setProgress(null);
+    }
+  }
+
+  /**
+   * Fetches a batch of commands from `listUrl` and posts it to `deleteUrl`
+   * until none are left, Stop is pressed, or purgeStop says to stop.
+   * Smaller batches than the cap: progress is only visible between requests,
+   * and a 200-command batch left the UI silent for minutes.
+   */
+  async function exactLoop(
+    listUrl: string,
+    deleteUrl: string,
+    category: string
+  ): Promise<{ removed: number; halted: boolean }> {
+    cancelRef.current = false;
+    let removed = 0;
+    let previous: string[] | null = null;
+    for (;;) {
+      if (cancelRef.current) {
+        push("info", `Stopped after ${removed.toLocaleString()}.`);
+        return { removed, halted: true };
+      }
+      const batch = await getJson<{ commands: string[]; distinct: number }>(listUrl);
+      if (batch.commands.length === 0) return { removed, halted: false };
+      setProgress(`${removed.toLocaleString()} removed · ${batch.distinct.toLocaleString()} distinct left`);
+      const body = await postJson<BatchBody>(deleteUrl, { commands: batch.commands, category });
+      removed += body.deleted ?? 0;
+      // Every command in the batch refused means the remainder cannot be
+      // removed either — stop rather than re-fetch the same head forever.
+      const stop = purgeStop(body, batch.commands, previous);
+      if (stop) {
+        const toast = describePurgeStop(stop, removed, batch.commands.length, "commands");
+        push(toast.kind, toast.text);
+        return { removed, halted: true };
+      }
+      previous = batch.commands;
     }
   }
 

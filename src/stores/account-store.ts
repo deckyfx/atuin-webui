@@ -1,8 +1,10 @@
-import { eq, isNull, lt } from "drizzle-orm";
+import { and, eq, isNull, lt } from "drizzle-orm";
 import { getAppDb } from "../db/app";
 import {
+  apiKeys,
   dashboardOwner,
   dashboardSessions,
+  ownerProfile,
   type DashboardOwnerRow,
   type DashboardSessionRow,
 } from "../db/app-schema";
@@ -32,7 +34,8 @@ export class OwnerStore {
    *   recorded one after a spell in setup mode alike.
    *
    * A refresh for the same account (the client re-logged in) keeps the
-   * sessions granted to that account.
+   * sessions granted to that account. API keys are revoked by the same rule,
+   * and a change of account also deletes the saved profile.
    *
    * @param clientSessionHash SHA-256 of the client's session token the
    *   owner was established from; see the schema.
@@ -46,10 +49,17 @@ export class OwnerStore {
         .get();
       // Case-insensitive, as atuin's own uniqueness is (a unique index on
       // LOWER(username)): "Alice" and "alice" cannot be two accounts.
+      // API keys follow the same rule, revoked rather than deleted so the
+      // owner can still see in the list what existed and when it stopped.
+      const liveKeys = isNull(apiKeys.revokedAt);
       if (previous && previous.username.toLowerCase() !== username.toLowerCase()) {
         tx.delete(dashboardSessions).run();
+        tx.update(apiKeys).set({ revokedAt: now }).where(liveKeys).run();
+        // The saved name and email were the previous owner's.
+        tx.delete(ownerProfile).run();
       } else {
         tx.delete(dashboardSessions).where(isNull(dashboardSessions.owner)).run();
+        tx.update(apiKeys).set({ revokedAt: now }).where(and(liveKeys, isNull(apiKeys.owner))).run();
       }
       tx.insert(dashboardOwner)
         .values({ id: OWNER_ROW, username, clientSessionHash, recordedAt: now })

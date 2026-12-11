@@ -13,7 +13,21 @@ interface AuditRow {
   sample: string | null;
   status: "pending" | "succeeded" | "failed";
   output: string | null;
+  /** "owner", "token" or "key:<id>:<name>"; null on rows from before it was recorded. */
+  actor: string | null;
   createdAt: string;
+}
+
+/** How an actor reads in the log. */
+function describeActor(actor: string | null): string {
+  if (actor === null) return "unknown";
+  if (actor === "owner") return "you (browser)";
+  if (actor === "token") return "setup token";
+  // "key:<id>:<name>"; rows written before the id was recorded are "key:<name>".
+  const key = /^key:(\d+):([\s\S]*)$/.exec(actor);
+  if (key) return `API key "${key[2]}" (#${key[1]})`;
+  if (actor.startsWith("key:")) return `API key "${actor.slice(4)}"`;
+  return actor;
 }
 
 /**
@@ -43,7 +57,7 @@ export function AuditPage() {
           Audit Log
         </h1>
         <p className="text-ink-muted text-sm mt-1">
-          Every batch mutation, captured before it ran.
+          Every batch mutation, captured before it ran, and who ran it.
         </p>
       </header>
 
@@ -101,6 +115,10 @@ export function AuditPage() {
                 )}
                 <span className="font-medium text-sm text-ink">{row.action}</span>
                 <span className="text-xs text-ink-subtle font-mono">{row.profile}</span>
+                <span className="text-xs text-ink-muted">
+                  <span className="sr-only">by </span>
+                  {describeActor(row.actor ?? null)}
+                </span>
                 <span className="flex-1" />
                 {row.matchedCount > 0 && (
                   <span className="text-xs text-ink-muted tabular-nums">

@@ -276,7 +276,7 @@ describe("sessions", () => {
     const t0 = Date.now();
     const cookie = Account.startSession(req(), "alice", t0);
     const fresh = await Account.authenticate(req(cookieFrom(cookie)), null, t0 + 3_600_000);
-    expect(fresh).toEqual({ ok: true, via: "session", renewal: null });
+    expect(fresh).toMatchObject({ ok: true, via: "session", renewal: null });
 
     const later = t0 + 2 * 86_400_000;
     const renewed = await Account.authenticate(req(cookieFrom(cookie)), null, later);

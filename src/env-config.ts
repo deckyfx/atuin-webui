@@ -250,7 +250,7 @@ class EnvConfig {
    * number.
    */
   get ATUIN_VERSION(): string {
-    return Bun.env.ATUIN_VERSION ?? "18.23.0";
+    return Bun.env.ATUIN_VERSION ?? "18.25.1";
   }
 
   /** Explicit path to an atuin binary, overriding discovery. */

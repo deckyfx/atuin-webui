@@ -94,6 +94,17 @@ export async function postJson<T>(
   return parse<T>(res, options);
 }
 
+/** PUT with a JSON body: replaces a resource (the profile). */
+export async function putJson<T>(url: string, body: unknown, options?: JsonOptions): Promise<T> {
+  const res = await fetch(url, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal: options?.signal,
+  });
+  return parse<T>(res, options);
+}
+
 /**
  * DELETE, optionally with a body.
  *

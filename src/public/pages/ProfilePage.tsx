@@ -1,0 +1,436 @@
+import React, { useEffect, useId, useState } from "react";
+import { UserRound, KeyRound, Copy, Check, Trash2, AlertTriangle, Plus, X } from "lucide-react";
+import { Card, Skeleton } from "../components/Card";
+import { Avatar } from "../components/Avatar";
+import { deleteJson, errorMessage, getJson, HttpError, isArray, postJson, putJson } from "../lib/http";
+import { shownName, useProfileStore, type OwnerProfile } from "../stores/profile-store";
+import { useToastStore } from "../stores/toast-store";
+
+/** An API key as GET /api/keys lists it: never the key itself. */
+interface ApiKey {
+  id: number;
+  name: string;
+  prefix: string;
+  createdAt: number;
+  lastUsedAt: number | null;
+  revoked: boolean;
+  revokedAt: number | null;
+}
+
+/** Field errors as PUT /api/profile and POST /api/keys report them. */
+type FieldErrors = Partial<Record<string, string>>;
+
+/** The per-field errors in a 422 body, or null for any other failure. */
+function fieldErrors(err: unknown): FieldErrors | null {
+  if (!(err instanceof HttpError) || err.status !== 422) return null;
+  const errors = (err.body as { errors?: unknown } | undefined)?.errors;
+  if (!errors || typeof errors !== "object") return null;
+  return Object.fromEntries(
+    Object.entries(errors as Record<string, unknown>).filter((e): e is [string, string] => typeof e[1] === "string")
+  );
+}
+
+/** Epoch milliseconds in the viewer's zone. */
+const when = (ms: number) => new Date(ms).toLocaleString();
+
+const inputClass =
+  "w-full bg-surface border border-line rounded-lg px-3 py-2 text-sm text-ink aria-[invalid=true]:border-danger/60";
+const labelClass = "block text-xs uppercase tracking-wider text-ink-subtle mb-1.5";
+
+/** Display name and email, with the avatar they produce. */
+function ProfileForm({ profile }: { profile: OwnerProfile }) {
+  const applySave = useProfileStore((s) => s.applySave);
+  const sessionToken = useProfileStore((s) => s.session);
+  const push = useToastStore((s) => s.push);
+  const [displayName, setDisplayName] = useState(profile.displayName);
+  const [email, setEmail] = useState(profile.email);
+  const [errors, setErrors] = useState<FieldErrors>({});
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const id = useId();
+
+  async function save(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setErrors({});
+    setError(null);
+    // Taken before the request: an answer that lands after the session
+    // changed is the previous owner's and is dropped by applySave.
+    const token = sessionToken();
+    try {
+      const saved = await putJson<OwnerProfile>("/api/profile", { displayName, email });
+      // Remounts this form (keyed by save time) with the normalised values.
+      applySave(token, saved);
+      push("success", "Profile saved.");
+    } catch (err) {
+      const fields = fieldErrors(err);
+      if (fields) setErrors(fields);
+      else setError(errorMessage(err, "Could not save the profile."));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const fallback = profile.username ?? "Owner";
+  return (
+    <form onSubmit={save} noValidate className="space-y-4">
+      <div className="flex items-center gap-4">
+        {/* The saved address, not the draft: every keystroke would otherwise
+            send the hash of a half-typed address to gravatar.com. */}
+        <Avatar email={profile.email} name={profile.displayName.trim() || fallback} size={56} />
+        <p className="text-xs text-ink-subtle">
+          The picture is your{" "}
+          <a href="https://gravatar.com" target="_blank" rel="noreferrer" className="underline hover:text-ink">
+            Gravatar
+          </a>
+          , looked up by a hash of the saved email (it changes when you save); without one, a
+          generated pattern or your initial.
+        </p>
+      </div>
+
+      {!profile.saved && profile.prefilledFrom === "sync-server" && (
+        <p className="text-xs text-ink-muted bg-hover rounded-lg px-3 py-2">
+          Filled in from your account on the sync server. Nothing is stored until you save.
+        </p>
+      )}
+
+      <div>
+        <label htmlFor={`${id}-name`} className={labelClass}>
+          Display name
+        </label>
+        <input
+          id={`${id}-name`}
+          name="name"
+          autoComplete="name"
+          value={displayName}
+          onChange={(e) => setDisplayName(e.target.value)}
+          placeholder={fallback}
+          maxLength={80}
+          aria-invalid={errors.displayName ? true : undefined}
+          aria-describedby={errors.displayName ? `${id}-name-error` : `${id}-name-hint`}
+          className={inputClass}
+        />
+        {errors.displayName ? (
+          <p id={`${id}-name-error`} role="alert" className="text-xs text-danger mt-1">
+            {errors.displayName}
+          </p>
+        ) : (
+          <p id={`${id}-name-hint`} className="text-xs text-ink-subtle mt-1">
+            Leave empty to use your atuin username{profile.username ? ` (${profile.username})` : ""}.
+          </p>
+        )}
+      </div>
+
+      <div>
+        <label htmlFor={`${id}-email`} className={labelClass}>
+          Email
+        </label>
+        <input
+          id={`${id}-email`}
+          name="email"
+          type="email"
+          inputMode="email"
+          autoComplete="email"
+          autoCapitalize="off"
+          spellCheck={false}
+          value={email}
+          onChange={(e) => setEmail(e.target.value)}
+          aria-invalid={errors.email ? true : undefined}
+          aria-describedby={errors.email ? `${id}-email-error` : `${id}-email-hint`}
+          className={inputClass}
+        />
+        {errors.email ? (
+          <p id={`${id}-email-error`} role="alert" className="text-xs text-danger mt-1">
+            {errors.email}
+          </p>
+        ) : (
+          <p id={`${id}-email-hint`} className="text-xs text-ink-subtle mt-1">
+            Optional. Used only for the avatar.
+          </p>
+        )}
+      </div>
+
+      {error && (
+        <p role="alert" className="text-danger text-sm bg-danger-soft border border-danger/30 rounded-lg px-3 py-2">
+          {error}
+        </p>
+      )}
+
+      <button
+        type="submit"
+        disabled={busy}
+        className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-brand-soft border border-brand/40 text-brand text-sm font-medium disabled:opacity-40 hover:brightness-110"
+      >
+        {busy ? "Saving…" : "Save profile"}
+      </button>
+    </form>
+  );
+}
+
+/** The key just created, shown once with a copy button. */
+function NewKey({ name, keyText, onDone }: { name: string; keyText: string; onDone: () => void }) {
+  const [copied, setCopied] = useState(false);
+  const id = useId();
+
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(keyText);
+      setCopied(true);
+    } catch {
+      // Clipboard access can be refused (no secure context, permissions);
+      // the field stays selectable for a manual copy.
+      document.getElementById(`${id}-key`)?.focus();
+    }
+  }
+
+  return (
+    <div className="rounded-lg border border-warn/40 bg-warn-soft p-3 space-y-2">
+      <p className="text-xs text-warn inline-flex items-start gap-1.5" role="status">
+        <AlertTriangle size={13} className="shrink-0 mt-0.5" aria-hidden="true" />
+        Copy the key for "{name}" now. It is shown once and cannot be retrieved again.
+      </p>
+      <div className="flex gap-2">
+        <label htmlFor={`${id}-key`} className="sr-only">
+          New API key
+        </label>
+        <input
+          id={`${id}-key`}
+          readOnly
+          value={keyText}
+          onFocus={(e) => e.currentTarget.select()}
+          spellCheck={false}
+          autoComplete="off"
+          className={`${inputClass} font-mono text-xs`}
+        />
+        <button
+          type="button"
+          onClick={() => void copy()}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-line px-3 text-xs text-ink-muted hover:text-ink hover:bg-hover"
+        >
+          {copied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+          {copied ? "Copied" : "Copy"}
+        </button>
+        <button
+          type="button"
+          onClick={onDone}
+          className="inline-flex items-center gap-1 rounded-lg px-2 text-xs text-ink-muted hover:text-ink"
+        >
+          <X size={13} aria-hidden="true" />
+          Done
+        </button>
+      </div>
+      <p className="text-xs text-ink-subtle">
+        Use it as <code className="font-mono">Authorization: Bearer {keyText.slice(0, 8)}…</code>
+      </p>
+    </div>
+  );
+}
+
+/** Create, list and revoke API keys. */
+function ApiKeys() {
+  const [keys, setKeys] = useState<ApiKey[] | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [name, setName] = useState("");
+  const [nameError, setNameError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [created, setCreated] = useState<{ name: string; key: string } | null>(null);
+  const [confirmRevoke, setConfirmRevoke] = useState<number | null>(null);
+  const push = useToastStore((s) => s.push);
+  const id = useId();
+
+  async function load() {
+    try {
+      setKeys(await getJson<ApiKey[]>("/api/keys", { expect: isArray }));
+      setLoadError(null);
+    } catch (err) {
+      setLoadError(errorMessage(err, "Could not load the API keys."));
+    }
+  }
+
+  useEffect(() => {
+    void load();
+  }, []);
+
+  async function create(e: React.FormEvent) {
+    e.preventDefault();
+    setNameError(null);
+    if (!name.trim()) {
+      setNameError("Name the key, e.g. after the agent that will use it.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const body = await postJson<ApiKey & { key: string }>("/api/keys", { name });
+      setCreated({ name: body.name, key: body.key });
+      setName("");
+      await load();
+    } catch (err) {
+      setNameError(fieldErrors(err)?.name ?? errorMessage(err, "Could not create the key."));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function revoke(key: ApiKey) {
+    if (confirmRevoke !== key.id) {
+      setConfirmRevoke(key.id);
+      return;
+    }
+    setConfirmRevoke(null);
+    try {
+      await deleteJson(`/api/keys/${key.id}`);
+      push("success", `Revoked "${key.name}".`);
+      await load();
+    } catch (err) {
+      push("error", errorMessage(err, "Could not revoke the key."));
+    }
+  }
+
+  return (
+    <div className="space-y-4">
+      <p className="text-xs text-ink-muted">
+        A key lets an agent or script use this dashboard's API without signing in. Each key has{" "}
+        <strong className="text-ink">full access</strong>: it can read every command in your history,
+        including any secrets typed into it, and delete history on every synced machine. Keys can only
+        be created, listed and revoked here (or with the setup token), never with another key.
+      </p>
+
+      <form onSubmit={create} noValidate className="flex flex-wrap items-start gap-2">
+        <div className="flex-1 min-w-48">
+          <label htmlFor={`${id}-keyname`} className={labelClass}>
+            New key name
+          </label>
+          <input
+            id={`${id}-keyname`}
+            name="key-name"
+            autoComplete="off"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="e.g. claude-code on laptop"
+            maxLength={80}
+            aria-invalid={nameError ? true : undefined}
+            aria-describedby={nameError ? `${id}-keyname-error` : undefined}
+            className={inputClass}
+          />
+          {nameError && (
+            <p id={`${id}-keyname-error`} role="alert" className="text-xs text-danger mt-1">
+              {nameError}
+            </p>
+          )}
+        </div>
+        <button
+          type="submit"
+          disabled={busy}
+          className="mt-6 inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-brand-soft border border-brand/40 text-brand text-sm font-medium disabled:opacity-40 hover:brightness-110"
+        >
+          <Plus size={14} aria-hidden="true" />
+          {busy ? "Creating…" : "Create key"}
+        </button>
+      </form>
+
+      {/* Keyed by the key, so "Copied" never carries over to the next one. */}
+      {created && (
+        <NewKey key={created.key} name={created.name} keyText={created.key} onDone={() => setCreated(null)} />
+      )}
+
+      {loadError && (
+        <p role="alert" className="text-danger text-sm bg-danger-soft border border-danger/30 rounded-lg px-3 py-2">
+          {loadError}
+        </p>
+      )}
+      {keys === null && !loadError && <Skeleton height={80} />}
+      {keys?.length === 0 && <p className="text-sm text-ink-subtle">No keys yet.</p>}
+
+      {keys && keys.length > 0 && (
+        <ul className="divide-y divide-line rounded-lg border border-line">
+          {keys.map((k) => (
+            <li key={k.id} className="flex flex-wrap items-center gap-x-4 gap-y-1 px-3 py-2.5">
+              <div className="min-w-0 flex-1">
+                <p className={`text-sm font-medium truncate ${k.revoked ? "text-ink-subtle line-through" : "text-ink"}`}>
+                  {k.name}
+                </p>
+                <p className="text-xs text-ink-subtle">
+                  <code className="font-mono">adk_{k.prefix}…</code> · created {when(k.createdAt)} ·{" "}
+                  {k.lastUsedAt ? `last used ${when(k.lastUsedAt)}` : "never used"}
+                  {k.revokedAt && ` · revoked ${when(k.revokedAt)}`}
+                </p>
+              </div>
+              {!k.revoked && (
+                <div className="flex items-center gap-2">
+                  {confirmRevoke === k.id && (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmRevoke(null)}
+                      className="text-xs text-ink-muted hover:text-ink"
+                    >
+                      Cancel
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void revoke(k)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-danger/40 bg-danger-soft px-2.5 py-1.5 text-xs font-medium text-danger hover:brightness-110"
+                  >
+                    <Trash2 size={13} aria-hidden="true" />
+                    {confirmRevoke === k.id ? "Yes, revoke" : "Revoke"}
+                    <span className="sr-only"> {k.name}</span>
+                  </button>
+                </div>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+/** The owner's profile and the API keys agents use. */
+export function ProfilePage() {
+  const profile = useProfileStore((s) => s.profile);
+  const loadError = useProfileStore((s) => s.error);
+  const ensure = useProfileStore((s) => s.ensure);
+  const retry = useProfileStore((s) => s.retry);
+  useEffect(ensure, [ensure]);
+
+  return (
+    <div className="p-8 max-w-3xl space-y-6">
+      <header>
+        <h1 className="text-2xl font-bold text-ink flex items-center gap-2">
+          <UserRound size={22} className="text-ink-muted" aria-hidden="true" />
+          {profile ? shownName(profile) : "Profile"}
+        </h1>
+        <p className="text-ink-muted text-sm mt-1">How the dashboard names you, and keys for agents.</p>
+      </header>
+
+      <Card title="Profile">
+        {/* Keyed by save time, so the form starts over from what was saved. */}
+        {profile ? (
+          <ProfileForm key={profile.updatedAt ?? "unsaved"} profile={profile} />
+        ) : loadError ? (
+          <div role="alert" className="text-sm text-danger bg-danger-soft border border-danger/30 rounded-lg px-3 py-2 flex items-center justify-between gap-3">
+            <span>Could not load the profile: {loadError}</span>
+            <button
+              type="button"
+              onClick={retry}
+              className="shrink-0 rounded-lg border border-line px-2.5 py-1 text-xs text-ink-muted hover:text-ink hover:bg-hover"
+            >
+              Retry
+            </button>
+          </div>
+        ) : (
+          <Skeleton height={160} />
+        )}
+      </Card>
+
+      <Card title="API keys" sub="For agents and scripts">
+        <div className="flex items-start gap-2 mb-1">
+          <KeyRound size={14} className="text-ink-subtle shrink-0 mt-0.5" aria-hidden="true" />
+          <div className="flex-1">
+            <ApiKeys />
+          </div>
+        </div>
+      </Card>
+    </div>
+  );
+}

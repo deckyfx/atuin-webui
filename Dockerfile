@@ -88,7 +88,7 @@ ENV NODE_ENV=production \
     ATUIN_CLIENT_CONFIG_DIR=/var/lib/atuin-dashboard/client/config/atuin \
     DASHBOARD_CONFIG_DIR=/var/lib/atuin-dashboard/dashboard \
     ATUIN_SERVER_CONFIG_DIR=/config \
-    ATUIN_VERSION=18.23.0
+    ATUIN_VERSION=18.25.1
 
 VOLUME ["/var/lib/atuin-dashboard"]
 

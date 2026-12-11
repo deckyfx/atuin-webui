@@ -1,10 +1,12 @@
-import { and, desc, isNull, sql, count } from "drizzle-orm";
+import { and, desc, isNull, sql, count, type SQL } from "drizzle-orm";
 import { getHistoryDb, readClientMeta } from "../db/history";
 import { clientHistory } from "../db/history-schema";
 import { searchHistory, sessionContext } from "./history-query";
 import type { HistoryListPage, HistoryQuery, SessionContext } from "./history-query";
 import { envConfig } from "../env-config";
-import { CATEGORIES } from "../lib/categories";
+import { categoriesFor, type ResolvedCategory } from "../lib/categories";
+import { InsightsStore } from "./insights-store";
+import type { HistoryDb } from "./history-query";
 import { clusterNearDuplicates } from "../lib/similarity";
 
 export type { HistoryQuery, HistoryListPage as HistoryPage } from "./history-query";
@@ -22,6 +24,41 @@ export interface ClientOverview {
   totalCommands: number;
   totalHosts: number;
   totalSessions: number;
+}
+
+/**
+ * "No live command but `command` itself is within atuin's prefix delete of
+ * it", for a SQL expression naming the command.
+ *
+ * The same predicate as the delete guard (ExactDelete.scope), i.e. atuin's
+ * own prefix LIKE with `*` as `%`, excluding the byte-exact command. Listing
+ * only such commands matters: a narrower filter let pages fill with commands
+ * the guard then refuses -- case variants, wildcard matches -- and a caller
+ * that stops when a page deletes nothing never reached the safe commands
+ * behind them.
+ *
+ * Two checks, cheapest first. A longer command that starts with this one
+ * byte for byte is always within atuin's prefix LIKE (each character of the
+ * command matches itself, wildcards included), so finding one is enough to
+ * rule the command out -- and in binary order such commands sort straight
+ * after it, which the command index answers with a range seek (x'ff' never
+ * occurs in UTF-8, so it bounds every extension). Only the commands that pass
+ * need the full LIKE scan, which no index can serve. Agent-run commands are
+ * often prefixes of each other (`git diff`, `git diff --stat`), and each one
+ * ruled out here saves a table scan.
+ */
+function deletableCommand(command: SQL): SQL {
+  return sql`not exists (
+      select 1 from ${clientHistory} ext
+      where ext.command > ${command}
+        and ext.command < ${command} || cast(x'ff' as text)
+        and ext.deleted_at is null
+    ) and not exists (
+      select 1 from ${clientHistory} ext
+      where ext.deleted_at is null
+        and ext.command like replace(${command}, '*', '%') || '%'
+        and ext.command != ${command}
+    )`;
 }
 
 /** Reads over the atuin client's plaintext history. Read-only by design. */
@@ -197,6 +234,22 @@ export class HistoryStore {
   }
 
   /**
+   * The purge categories this history.db can show. Agent-run is left out
+   * when the file has neither `author_kind` nor `author` (an older atuin):
+   * there is no way to tell who ran a command there.
+   */
+  static categories(db: HistoryDb = getHistoryDb()): ResolvedCategory[] {
+    return categoriesFor({ agentBasis: InsightsStore.agentBasis(db) });
+  }
+
+  /** One category by id. @throws for an id this history.db does not show. */
+  static category(id: string, db: HistoryDb = getHistoryDb()): ResolvedCategory {
+    const found = this.categories(db).find((c) => c.id === id);
+    if (!found) throw new Error(`Unknown category: ${id}`);
+    return found;
+  }
+
+  /**
    * Counts each purge category, plus what is left over.
    *
    * One pass with conditional sums rather than a query per category: the
@@ -205,19 +258,21 @@ export class HistoryStore {
    * history. Each row is assigned to the first category it matches, in the
    * order they are declared, so the numbers add up.
    */
-  static async categorise(): Promise<{
+  static async categorise(db: HistoryDb = getHistoryDb()): Promise<{
     total: number;
     categories: Array<{ id: string; count: number }>;
     remaining: number;
   }> {
-    const db = getHistoryDb();
+    const shown = this.categories(db);
 
-    // CASE assigns each row exactly once, in declaration order.
-    const branches = CATEGORIES.map(
+    // CASE assigns each row exactly once, in declaration order. A predicate
+    // with an uncorrelated `command in (select ...)` (agent-run) is
+    // evaluated once for the statement, not per row.
+    const branches = shown.map(
       (c, i) => sql.raw(`when ${c.predicate} then ${i}`)
     );
     const bucket = sql.join(
-      [sql.raw("case"), ...branches, sql.raw(`else ${CATEGORIES.length} end`)],
+      [sql.raw("case"), ...branches, sql.raw(`else ${shown.length} end`)],
       sql.raw(" ")
     );
 
@@ -228,7 +283,7 @@ export class HistoryStore {
       .groupBy(sql`1`);
 
     const byBucket = new Map(rows.map((r) => [Number(r.bucket), r.count]));
-    const categories = CATEGORIES.map((c, i) => ({
+    const categories = shown.map((c, i) => ({
       id: c.id,
       count: byBucket.get(i) ?? 0,
     }));
@@ -236,7 +291,7 @@ export class HistoryStore {
     return {
       total: rows.reduce((n, r) => n + r.count, 0),
       categories,
-      remaining: byBucket.get(CATEGORIES.length) ?? 0,
+      remaining: byBucket.get(shown.length) ?? 0,
     };
   }
 
@@ -249,29 +304,17 @@ export class HistoryStore {
    */
   static async commandsIn(
     categoryId: string,
-    limit = 500
+    limit = 500,
+    db: HistoryDb = getHistoryDb()
   ): Promise<{ commands: string[]; distinct: number }> {
-    const category = CATEGORIES.find((c) => c.id === categoryId);
-    if (!category) throw new Error(`Unknown category: ${categoryId}`);
+    const category = this.category(categoryId, db);
 
-    const db = getHistoryDb();
     const [totals] = await db
       .select({ distinct: sql<number>`count(distinct ${clientHistory.command})` })
       .from(clientHistory)
       .where(and(this.liveOnly(), sql.raw(category.predicate)));
 
-    // Only commands that can actually be removed: the same predicate as the
-    // delete guard (ExactDelete.scope), i.e. atuin's own prefix LIKE with `*` as
-    // `%`, excluding the byte-exact command. A narrower filter here let pages
-    // fill with commands the guard then refuses -- case variants, wildcard
-    // matches -- and a caller that stops when a page deletes nothing never
-    // reached the safe commands behind them.
-    const deletable = sql`not exists (
-      select 1 from ${clientHistory} ext
-      where ext.deleted_at is null
-        and ext.command like replace(${clientHistory.command}, '*', '%') || '%'
-        and ext.command != ${clientHistory.command}
-    )`;
+    const deletable = deletableCommand(sql`${clientHistory.command}`);
 
     const rows = await db
       .selectDistinct({ command: clientHistory.command })
@@ -288,11 +331,10 @@ export class HistoryStore {
   }
 
   /** A few examples of what a category holds, so a purge can be inspected. */
-  static async sampleOf(categoryId: string, limit = 8): Promise<string[]> {
-    const category = CATEGORIES.find((c) => c.id === categoryId);
-    if (!category) throw new Error(`Unknown category: ${categoryId}`);
+  static async sampleOf(categoryId: string, limit = 8, db: HistoryDb = getHistoryDb()): Promise<string[]> {
+    const category = this.category(categoryId, db);
 
-    const rows = await getHistoryDb()
+    const rows = await db
       .selectDistinct({ command: clientHistory.command })
       .from(clientHistory)
       .where(and(this.liveOnly(), sql.raw(category.predicate)))

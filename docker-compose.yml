@@ -60,7 +60,7 @@ services:
       ATUIN_PROFILE: live
       # The client release the dashboard downloads. Bump and restart to
       # upgrade -- no image rebuild.
-      ATUIN_VERSION: "18.23.0"
+      ATUIN_VERSION: "18.25.1"
       # Where the dashboard's own atuin client syncs to: the service above,
       # over the compose network, never crossing the host.
       ATUIN_SYNC_ADDRESS: "http://atuin:8888"

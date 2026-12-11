@@ -1,4 +1,5 @@
 import type { SearchRule } from "../services/atuin-cli";
+import { agentPredicate, type AgentBasis } from "../stores/insights-store";
 
 /**
  * How a category is removed, or why it cannot be.
@@ -37,9 +38,67 @@ export interface Category {
    * The count is indicative. What a purge actually removes is whatever the
    * atuin CLI matches at confirm time, and that number — not this one — is
    * what the confirmation shows.
+   *
+   * A function when it depends on which columns this history.db has (they
+   * vary with the atuin release that last migrated it); returning null hides
+   * the category on this database.
    */
-  predicate: string;
+  predicate: string | ((shape: HistoryShape) => string | null);
   purge: Purge;
+  /**
+   * A rule over rows that every live copy of a command must meet for the
+   * command to be deleted as part of this category, checked again right
+   * before each delete (ExactDelete.run's `everyCopy`). For a category
+   * defined by who ran a command: listing it was true when listed, and the
+   * owner may have typed it since. Resolved like {@link predicate}.
+   */
+  copyPredicate?: (shape: HistoryShape) => string | null;
+  /**
+   * The same rule as atuin's own `--author` filter, passed to its preview
+   * and delete so that what atuin deletes is bounded by it too, including
+   * copies recorded while it deletes (see ExactDelete.run's `atuinAuthor`).
+   */
+  atuinAuthor?: string;
+}
+
+/** What a category's predicate may depend on in the history.db at hand. */
+export interface HistoryShape {
+  /** How agent rows are recognised here; null when they cannot be. */
+  agentBasis: AgentBasis;
+}
+
+/** A category whose predicate is settled for one history.db. */
+export interface ResolvedCategory extends Omit<Category, "predicate" | "copyPredicate"> {
+  predicate: string;
+  copyPredicate?: string;
+}
+
+/**
+ * The categories this history.db can show, in order, with every predicate
+ * resolved. Read per request by callers: atuin migrates the file in place.
+ */
+export function categoriesFor(shape: HistoryShape): ResolvedCategory[] {
+  return CATEGORIES.flatMap((c) => {
+    const predicate = typeof c.predicate === "string" ? c.predicate : c.predicate(shape);
+    if (predicate === null) return [];
+    const { copyPredicate: copyRule, ...rest } = c;
+    const copyPredicate = copyRule?.(shape) ?? undefined;
+    return [{ ...rest, predicate, ...(copyPredicate ? { copyPredicate } : {}) }];
+  });
+}
+
+/**
+ * Commands every live copy of which an agent ran, by Insights'
+ * classification (agentPredicate). Whole commands, not rows, because the
+ * purge deletes by text: one copy the owner typed puts the command out of
+ * reach entirely. The subquery is uncorrelated, so SQLite runs it once per
+ * statement (a list built over the command index) rather than per row.
+ */
+function agentOnlyPredicate(basis: Exclude<AgentBasis, null>): string {
+  return (
+    "command in (select command from history where deleted_at is null " +
+    `group by command having min(${agentPredicate(basis)}) = 1)`
+  );
 }
 
 /** Commands that are navigation or a glance, not work. */
@@ -64,6 +123,23 @@ export const CATEGORIES: Category[] = [
     cost: "Nothing — these were never typed and cannot be usefully recalled.",
     predicate: "command like '%claude-%' and command like '%/tmp/%'",
     purge: { kind: "rule", rule: { query: "/tmp/claude-", searchMode: "full-text", filterMode: "global" } },
+  },
+  {
+    id: "agent-run",
+    label: "Agent-run commands",
+    description:
+      "Commands atuin recorded as run by an AI agent (Claude Code, Codex and " +
+      "the like). Only commands no human ever typed: one you also ran yourself " +
+      "is left out, because deleting a command removes every copy of it.",
+    cost:
+      "Little — you never typed these. Overlaps Agent scratchpad: its rows are " +
+      "counted there, not here, but purging this removes them too.",
+    predicate: ({ agentBasis }) => (agentBasis === null ? null : agentOnlyPredicate(agentBasis)),
+    copyPredicate: ({ agentBasis }) => (agentBasis === null ? null : agentPredicate(agentBasis)),
+    // agentPredicate mirrors atuin's apply_author_filter, which `$all-agent`
+    // runs: the dashboard's check and atuin's filter classify alike.
+    atuinAuthor: "$all-agent",
+    purge: { kind: "exact" },
   },
   {
     id: "multiline",
