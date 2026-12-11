@@ -1,4 +1,4 @@
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, isNull, sql, type SQL } from "drizzle-orm";
 import { AtuinCli, type SearchRule } from "./atuin-cli";
 import { maskSecrets } from "../lib/secrets";
 import { getHistoryDb } from "../db/history";
@@ -94,6 +94,29 @@ export function atuinPrefixPattern(query: string): string {
   return `${query.replaceAll("*", "%")}%`;
 }
 
+/** `timestamp < beforeNs`, or no condition when there is no bound. */
+function olderThan(beforeNs: bigint | undefined): SQL | undefined {
+  return beforeNs === undefined ? undefined : sql`${clientHistory.timestamp} < ${beforeNs}`;
+}
+
+/**
+ * The `--before` argument for a bound in atuin's nanoseconds: ISO 8601 with
+ * an explicit offset, so the shell's time zone cannot shift it.
+ *
+ * atuin v18.25.1 accepts at most three fractional digits here (six or nine
+ * fail to parse) and then compares whole seconds: `--before 12:00:00.500`
+ * excludes a copy at 12:00:00.200. So a bound is never as fine as the
+ * nanosecond timestamps it is compared with in SQL, and the caller must
+ * compare atuin's own id preview against the SQL set rather than trust
+ * either alone (see ExactDelete.run, `keepNewest`). The milliseconds are
+ * still written: they cost nothing, and an atuin that honours them narrows
+ * the gap instead of widening it.
+ */
+export function atuinInstant(ns: bigint): string {
+  const ms = ns / 1_000_000n - (ns % 1_000_000n < 0n ? 1n : 0n);
+  return new Date(Number(ms)).toISOString().replace(/Z$/, "+00:00");
+}
+
 /**
  * Deleting commands by their exact text, through the atuin CLI.
  *
@@ -123,7 +146,11 @@ export class ExactDelete {
    * CLI would reach the same rows; refusals and already-gone commands are
    * settled here without one.
    */
-  static async scope(command: string, db: HistoryDb = getHistoryDb()): Promise<ExactScope> {
+  static async scope(
+    command: string,
+    db: HistoryDb = getHistoryDb(),
+    beforeNs?: bigint
+  ): Promise<ExactScope> {
     const [row] = await db
       .select({
         matched: sql<number>`coalesce(sum(${clientHistory.command} = ${command}), 0)`,
@@ -133,21 +160,66 @@ export class ExactDelete {
       .where(
         and(
           isNull(clientHistory.deletedAt),
-          sql`${clientHistory.command} LIKE ${atuinPrefixPattern(command)}`
+          sql`${clientHistory.command} LIKE ${atuinPrefixPattern(command)}`,
+          olderThan(beforeNs)
         )
       );
     return { matched: row?.matched ?? 0, overmatches: row?.overmatches ?? 0 };
   }
 
   /**
+   * The scope of a whole-verb purge's second half: deleting the bare `verb`
+   * (no arguments) after `verb ` with arguments is gone.
+   *
+   * {@link scope} of the verb, except that what `verb ` (the first half,
+   * AtuinCli.deleteVerb) removes is not counted as an overmatch: by the time
+   * the bare verb's own delete runs those rows are gone, and the delete
+   * re-checks with {@link scope} then anyway. What is left -- `pwdx` for
+   * `pwd`, `lsof` for `ls`, a case variant -- still blocks it.
+   */
+  static async bareVerbScope(verb: string, db: HistoryDb = getHistoryDb()): Promise<ExactScope> {
+    const [row] = await db
+      .select({
+        matched: sql<number>`coalesce(sum(${clientHistory.command} = ${verb}), 0)`,
+        overmatches: sql<number>`coalesce(sum(${clientHistory.command} <> ${verb}), 0)`,
+      })
+      .from(clientHistory)
+      .where(
+        and(
+          isNull(clientHistory.deletedAt),
+          sql`${clientHistory.command} LIKE ${atuinPrefixPattern(verb)}`,
+          sql`${clientHistory.command} NOT LIKE ${atuinPrefixPattern(`${verb} `)}`
+        )
+      );
+    return { matched: row?.matched ?? 0, overmatches: row?.overmatches ?? 0 };
+  }
+
+  /**
+   * The timestamp (atuin's nanoseconds) of the newest live copy of
+   * `command`, or null when none is left. Read as text: nanosecond epochs
+   * are past 2^53, and a JS number would round them.
+   */
+  static async newestCopy(command: string, db: HistoryDb = getHistoryDb()): Promise<bigint | null> {
+    const [row] = await db
+      .select({ newest: sql<string | null>`cast(max(${clientHistory.timestamp}) as text)` })
+      .from(clientHistory)
+      .where(and(isNull(clientHistory.deletedAt), eq(clientHistory.command, command)));
+    return row?.newest ? BigInt(row.newest) : null;
+  }
+
+  /**
    * The ids of the live entries whose command is exactly `command`, byte for
    * byte: the rows {@link scope} counts as `matched`.
    */
-  private static async exactIds(command: string, db: HistoryDb = getHistoryDb()): Promise<Set<string>> {
+  private static async exactIds(
+    command: string,
+    db: HistoryDb = getHistoryDb(),
+    beforeNs?: bigint
+  ): Promise<Set<string>> {
     const found = await db
       .select({ id: clientHistory.id })
       .from(clientHistory)
-      .where(and(isNull(clientHistory.deletedAt), eq(clientHistory.command, command)));
+      .where(and(isNull(clientHistory.deletedAt), eq(clientHistory.command, command), olderThan(beforeNs)));
     return new Set(found.map((r) => r.id));
   }
 
@@ -162,6 +234,14 @@ export class ExactDelete {
    * scope moved since the operator confirmed it. Later commands in a batch
    * are checked when their turn comes, not up front, so growth while earlier
    * ones are deleting is caught too.
+   *
+   * `keepNewest` deletes only the copies strictly older than each command's
+   * newest live copy (the History "keep one per command" purge). The bound
+   * goes into every check -- the SQL count and overmatch scope, atuin's id
+   * preview, the id re-read -- and into the delete as `--before`, and atuin's
+   * ids must be exactly the SQL set. atuin's bound is whole seconds (see
+   * {@link atuinInstant}), so older copies in the newest one's second make
+   * the sets differ and the command is refused, never deleted down to zero.
    *
    * Never throws. A failure on one command is recorded and the batch goes on,
    * so the results always account for every delete that did complete — the
@@ -185,15 +265,40 @@ export class ExactDelete {
    */
   static async run(
     commands: readonly string[],
-    options: { expected?: ReadonlyMap<string, number>; db?: HistoryDb } = {}
+    options: { expected?: ReadonlyMap<string, number>; db?: HistoryDb; keepNewest?: boolean } = {}
   ): Promise<{ results: ExactDeleteResult[]; removedRows: number }> {
     const results: ExactDeleteResult[] = [];
     let removedRows = 0;
 
     for (const command of commands) {
+      // keepNewest: every check and the delete itself carry the same bound,
+      // the newest live copy's timestamp, read now rather than when the
+      // command was listed. A bound taken earlier would, once that copy was
+      // deleted elsewhere, put every remaining copy "before" it.
+      let before: bigint | undefined;
+      if (options.keepNewest) {
+        let newest: bigint | null;
+        try {
+          newest = await this.newestCopy(command, options.db);
+        } catch (err) {
+          results.push({
+            command,
+            ok: false,
+            removed: 0,
+            message: `Skipped: could not establish scope. ${reasonOf(err, command)}`,
+          });
+          continue;
+        }
+        if (newest === null) {
+          results.push({ command, ok: true, removed: 0 });
+          continue;
+        }
+        before = newest;
+      }
+
       let scope: ExactScope;
       try {
-        scope = await this.scope(command, options.db);
+        scope = await this.scope(command, options.db, before);
       } catch (err) {
         results.push({
           command,
@@ -239,7 +344,12 @@ export class ExactDelete {
         continue;
       }
 
-      const rule: SearchRule = { query: command, searchMode: "prefix", filterMode: "global" };
+      const rule: SearchRule = {
+        query: command,
+        searchMode: "prefix",
+        filterMode: "global",
+        ...(before === undefined ? {} : { before: atuinInstant(before) }),
+      };
 
       // The SQL scope is only what atuin will delete if atuin searches the way
       // it is asked to, and it may not: a `--filter-mode` that config.toml's
@@ -271,8 +381,10 @@ export class ExactDelete {
       // and `cmd ` would come back as `cmd`. Re-read after the preview so the
       // ids are compared against what history.db holds now.
       let exactNow: Set<string>;
+      let newestNow: bigint | null = null;
       try {
-        exactNow = await this.exactIds(command, options.db);
+        exactNow = await this.exactIds(command, options.db, before);
+        if (before !== undefined) newestNow = await this.newestCopy(command, options.db);
       } catch (err) {
         results.push({
           command,
@@ -292,6 +404,18 @@ export class ExactDelete {
         });
         continue;
       }
+      if (before !== undefined && newestNow !== before) {
+        // The copy being kept changed (a newer one arrived, or it was
+        // deleted elsewhere): the bound no longer means "all but the newest".
+        results.push({
+          command,
+          ok: false,
+          removed: 0,
+          scopeChanged: true,
+          message: "Skipped: its newest copy changed while being checked. Preview again.",
+        });
+        continue;
+      }
       if (exactNow.size !== scope.matched) {
         // Drift, not configuration: the count check below would otherwise
         // blame config.toml for a copy that arrived (or left) meanwhile.
@@ -305,6 +429,24 @@ export class ExactDelete {
         continue;
       }
       const cliMatched = cliIds.length;
+      if (before !== undefined && cliMatched < scope.matched) {
+        // Every id atuin returned is an older copy (checked above), but not
+        // every older copy: its --before counts whole seconds, so a copy in
+        // the same second as the newest is out of its reach. Deleting what it
+        // does reach would be safe, but not what was previewed; and asking it
+        // for a later second would reach the newest copy itself.
+        const missed = scope.matched - cliMatched;
+        results.push({
+          command,
+          ok: false,
+          removed: 0,
+          message:
+            `Refusing: atuin's --before bound reaches ${cliMatched} of the ${scope.matched} older ` +
+            `copies. ${missed} ${missed === 1 ? "was" : "were"} recorded in the same second as the ` +
+            `newest copy, which atuin cannot separate from it.`,
+        });
+        continue;
+      }
       if (cliMatched !== scope.matched) {
         results.push({
           command,
@@ -332,7 +474,7 @@ export class ExactDelete {
           // elsewhere, or failing quietly) is a failure, not a success.
           let still: number | null;
           try {
-            still = (await this.scope(command, options.db)).matched;
+            still = (await this.scope(command, options.db, before)).matched;
           } catch {
             still = null;
           }
@@ -366,7 +508,8 @@ export class ExactDelete {
               command,
               scope.matched,
               safeText((res.stderr || "").trim(), command) || `atuin exited ${res.exitCode}.`,
-              options.db
+              options.db,
+              before
             )
           );
         }
@@ -379,7 +522,8 @@ export class ExactDelete {
             command,
             scope.matched,
             `The delete raised ${reasonOf(err, command)}`,
-            options.db
+            options.db,
+            before
           )
         );
       }
@@ -402,11 +546,12 @@ export class ExactDelete {
     command: string,
     checked: number,
     reason: string,
-    db: HistoryDb | undefined
+    db: HistoryDb | undefined,
+    before?: bigint
   ): Promise<ExactDeleteResult> {
     let left: string;
     try {
-      const now = await this.scope(command, db);
+      const now = await this.scope(command, db, before);
       left = `${now.matched} matching ${now.matched === 1 ? "entry is" : "entries are"} present now; ${checked} ${checked === 1 ? "was" : "were"} counted before the delete.`;
     } catch {
       left = `Could not re-read how many matching entries are present now; ${checked} ${checked === 1 ? "was" : "were"} counted before the delete.`;

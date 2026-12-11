@@ -576,18 +576,6 @@ export class AtuinCli {
   }
 
   /**
-   * Previews a whole-verb purge: everything invoking `verb`.
-   *
-   * The query carries a trailing space on purpose. A bare "ls" prefix also
-   * matches lsof and lsblk -- 135 entries of real history on one machine --
-   * so purging a verb by its bare prefix silently deletes neighbours that
-   * merely share an opening. "ls " cannot.
-   *
-   * A bare `verb` with no arguments is therefore not covered; it is reported
-   * separately rather than swept in, because removing it needs a bare-prefix
-   * delete that would take the neighbours too.
-   */
-  /**
    * Rejects a verb that would build a meaningless rule.
    *
    * The query is `verb + " "`, so a blank verb yields a lone space: non-empty
@@ -604,30 +592,27 @@ export class AtuinCli {
     return trimmed;
   }
 
-  static async previewVerb(
-    verb: string
-  ): Promise<PreviewResult & { verb: string; bare: number }> {
+  /**
+   * Previews `verb` invoked with arguments: the first half of a whole-verb
+   * purge (services/verb-purge, which removes the bare verb separately).
+   *
+   * The query carries a trailing space on purpose. A bare "ls" prefix also
+   * matches lsof and lsblk -- 135 entries of real history on one machine --
+   * so purging a verb by its bare prefix silently deletes neighbours that
+   * merely share an opening. "ls " cannot; it also cannot reach a bare `ls`,
+   * which is why VerbPurge deletes that by exact match afterwards.
+   */
+  static async previewVerb(verb: string): Promise<PreviewResult & { verb: string }> {
     const name = this.normalisedVerb(verb);
     const preview = await this.previewDelete({
       query: `${name} `,
       searchMode: "prefix",
       filterMode: "global",
     });
-
-    // Count bare invocations separately so the total is explainable: the chip
-    // counts every use of the verb, this purge covers only the ones with
-    // arguments, and an unexplained gap between the two reads as a bug.
-    let bare = 0;
-    try {
-      bare = (await this.previewExact(name)).total;
-    } catch {
-      // Non-fatal: the purge scope is unaffected, only the explanation.
-    }
-
-    return { verb: name, bare, ...preview };
+    return { verb: name, ...preview };
   }
 
-  /** Deletes everything invoking `verb`. See {@link previewVerb} on scope. */
+  /** Deletes everything invoking `verb` with arguments. See {@link previewVerb} on scope. */
   static async deleteVerb(verb: string): Promise<CommandResult> {
     const name = this.normalisedVerb(verb);
     return this.deleteMatching({

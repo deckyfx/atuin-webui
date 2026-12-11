@@ -3,7 +3,6 @@ import { UserStore } from "../stores/user-store";
 import { SessionStore } from "../stores/session-store";
 import { StatsStore } from "../stores/stats-store";
 import { HistoryStore } from "../stores/history-store";
-import { CATEGORIES } from "../lib/categories";
 import { AtuinCli } from "../services/atuin-cli";
 import { ExactDelete, MAX_COMMAND_BATCH } from "../services/exact-delete";
 import type { SearchRule } from "../services/atuin-cli";
@@ -14,7 +13,10 @@ import { SyncHealthStore } from "../stores/sync-health-store";
 import { Doctor } from "../services/doctor";
 import { installAtuin } from "../services/atuin-binary";
 import { envConfig } from "../env-config";
-import { Account } from "../services/account";
+import { Account, actorOf, type Authentication } from "../services/account";
+import { VerbPurge } from "../services/verb-purge";
+import { ApiKeys, MAX_KEY_NAME } from "../services/api-keys";
+import { MAX_DISPLAY_NAME, Profile } from "../services/profile";
 import { sessionPlugin } from "./routeSession";
 import { APP_VERSION } from "../version";
 import { InsightsStore } from "../stores/insights-store";
@@ -70,6 +72,18 @@ const historyIdSchema = t.String({ minLength: 1, maxLength: 64, pattern: "^[A-Za
  */
 const secretIdsSchema = t.Array(historyIdSchema, { minItems: 1, maxItems: MAX_COMMAND_BATCH });
 
+/**
+ * Refuses an API-key request to a key-management route (403), or returns
+ * undefined to let a browser session or the setup token through.
+ */
+function notWithKey(auth: Authentication, set: Context["set"]): { message: string } | undefined {
+  if (!auth.ok || auth.via !== "key") return undefined;
+  set.status = 403;
+  return {
+    message: "API keys are managed from a signed-in browser or with the setup token, not with an API key.",
+  };
+}
+
 /** A setup login is running; see /setup/login. */
 let setupInFlight = false;
 
@@ -103,6 +117,94 @@ async function finishSetup(
   return { success: true };
 }
 
+/**
+ * Deletes a batch of commands by exact match through ExactDelete, audited,
+ * and answers as /history/delete-batch does. Shared with the "keep one per
+ * command" purge, which differs only in what it asks ExactDelete to keep.
+ */
+async function exactBatch(
+  set: Context["set"],
+  batch: {
+    actor: string;
+    action: string;
+    rule: Record<string, unknown>;
+    commands: string[];
+    run: Parameters<typeof ExactDelete.run>[1];
+  }
+) {
+  // Sequential rather than parallel: each delete appends to the record
+  // store, and concurrent writers would contend on the same sqlite file.
+  const auditId = await AuditStore.begin({
+    action: batch.action,
+    profile: envConfig.PROFILE,
+    actor: batch.actor,
+    rule: batch.rule,
+    sample: batch.commands,
+  });
+
+  // Scope check, overmatch refusal and the CLI delete live in ExactDelete,
+  // shared with the secret scanner so both run the same guard.
+  const { results, removedRows } = await ExactDelete.run(batch.commands, batch.run);
+
+  // `ok` with nothing removed is a command that was already gone: not a
+  // refusal (deleting it again is a no-op), and not a deletion this
+  // request made either, so it is counted apart from both.
+  const refused = results.filter((r) => !r.ok);
+  const alreadyGone = results.filter((r) => r.ok && r.removed === 0).length;
+  const deleted = results.length - refused.length - alreadyGone;
+  // A partial batch is "failed" on the status line, so the first line
+  // says what did go: the deletions that completed before a failure are
+  // in matchedCount, and the sample alone lists every command requested.
+  await AuditStore.complete(auditId, {
+    succeeded: refused.length === 0,
+    matchedCount: removedRows,
+    output: [
+      `Deleted ${deleted} of ${batch.commands.length} commands (${removedRows} entries)` +
+        (alreadyGone > 0 ? `; ${alreadyGone} already gone.` : "."),
+      ...refused.map((r) => `${r.command}: ${r.message}`),
+    ].join("\n"),
+  });
+
+  // As /secrets/delete: atuin failed partway through at least one delete,
+  // so some entries may be gone and the counts the caller confirmed no
+  // longer describe history.db. Set on every answer, partial or not, so a
+  // caller drops its confirmation and previews again rather than
+  // resubmitting. The counts of what did complete are kept beside it.
+  const uncertain = refused.some((r) => r.outcomeUnknown === true);
+  const payload = {
+    deleted,
+    alreadyGone,
+    removedRows,
+    // Each with ExactDelete's own reason: an overmatch, a count atuin and
+    // history.db disagree on, a scope that moved, or a failed CLI run.
+    refused,
+    outcomeUnknown: uncertain,
+    total: batch.commands.length,
+  };
+  // `results` always has an entry here: the body requires at least one
+  // command, so the length test only obscured the real condition.
+  if (refused.length === results.length) {
+    // Every command was refused: a 2xx here reads as "done" to anything
+    // checking the status line, which is how /dedup already behaves. A
+    // batch that was all already gone is not that: there is nothing left
+    // to do, so it answers 2xx with `deleted` 0. Not "nothing was
+    // deleted" when atuin failed mid-run: that may be untrue.
+    set.status = 500;
+    const lead = uncertain
+      ? "No delete completed, but atuin may have removed some entries."
+      : "Nothing was deleted.";
+    // One reason when one stands out; the per-command reasons are in
+    // `refused` either way.
+    const detail =
+      refused.find((r) => r.outcomeUnknown)?.message ??
+      (refused.length === 1
+        ? (refused[0]?.message ?? "")
+        : `None of the ${refused.length} commands could be deleted.`);
+    return { ...payload, message: `${lead} ${detail}`.trim() };
+  }
+  return payload;
+}
+
 export const apiPlugin = new Elysia({ prefix: "/api" })
   // Sign-in state, sign-in and sign-out: registered before the guard, so
   // outside it.
@@ -111,10 +213,16 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   // authorisation boundary: another local account can reach 127.0.0.1, and
   // these endpoints read command text containing credentials and delete
   // history on every synced machine.
-  .onBeforeHandle(async ({ request, set, server }) => {
+  //
+  // Resolved once per request and handed to every handler as `auth`, so a
+  // mutating route records in the audit log who ran it (actorOf) without
+  // authenticating again. The check itself is the onBeforeHandle below.
+  .resolve(async ({ request, server }) => ({
     // The peer address is what lets the opt-in local mode tell a browser on
     // the host or LAN from one on the internet; see isAuthorised.
-    const auth = await Account.authenticate(request, server?.requestIP(request)?.address);
+    auth: await Account.authenticate(request, server?.requestIP(request)?.address),
+  }))
+  .onBeforeHandle(({ auth, set }) => {
     if (auth.ok) {
       // Sliding session: a browser in use keeps being signed in. Token
       // clients (scripts) are left without a cookie they never asked for.
@@ -122,7 +230,7 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       return;
     }
     set.status = 401;
-    return { message: "Unauthorised: sign in, or supply the dashboard token." };
+    return { message: "Unauthorised: sign in, or supply the dashboard token or an API key." };
   })
   // A machine without atuin set up is an expected deployment state (a fresh
   // container on first boot), not a server fault: report it as 503 with the
@@ -261,7 +369,7 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   )
   .post(
     "/history/delete-exact",
-    async ({ body, set }) => {
+    async ({ body, set, auth }) => {
       // Counted before the delete: `matchedCount` records how many entries
       // went, and 1 was the number of *commands* asked for, not the number of
       // rows removed.
@@ -283,6 +391,7 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       const auditId = await AuditStore.begin({
         action: "delete-exact",
         profile: envConfig.PROFILE,
+        actor: actorOf(auth),
         rule: { mode: "exact" },
         matchedCount: matched,
         sample: [body.command],
@@ -338,7 +447,7 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   )
   .post(
     "/history/delete-batch",
-    async ({ body, set }) => {
+    async ({ body, set, auth }) => {
       // Counts, when sent, must cover every command: one left out would be
       // deleted at whatever size it has grown to, which is the very thing
       // sending them is meant to prevent.
@@ -352,83 +461,17 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
           };
         }
       }
-      // Sequential rather than parallel: each delete appends to the record
-      // store, and concurrent writers would contend on the same sqlite file.
-      const auditId = await AuditStore.begin({
-        action: "delete-batch",
-        profile: envConfig.PROFILE,
-        rule: { mode: "exact", requested: body.commands.length },
-        sample: body.commands,
-      });
-
-      // Scope check, overmatch refusal and the CLI delete live in ExactDelete,
-      // shared with the secret scanner so both run the same guard.
       // The counts the user confirmed, when the page sends them (History
       // does; the Analysis purges, which never show per-command counts, do
       // not). run() then skips a command whose scope moved since the preview,
       // so a copy synced in after it was shown is not deleted unseen.
-      const { results, removedRows } = await ExactDelete.run(
-        body.commands,
-        body.expected ? { expected: new Map(body.expected.map((e) => [e.command, e.total])) } : {}
-      );
-
-      // `ok` with nothing removed is a command that was already gone: not a
-      // refusal (deleting it again is a no-op), and not a deletion this
-      // request made either, so it is counted apart from both.
-      const refused = results.filter((r) => !r.ok);
-      const alreadyGone = results.filter((r) => r.ok && r.removed === 0).length;
-      const deleted = results.length - refused.length - alreadyGone;
-      // A partial batch is "failed" on the status line, so the first line
-      // says what did go: the deletions that completed before a failure are
-      // in matchedCount, and the sample alone lists every command requested.
-      await AuditStore.complete(auditId, {
-        succeeded: refused.length === 0,
-        matchedCount: removedRows,
-        output: [
-          `Deleted ${deleted} of ${body.commands.length} commands (${removedRows} entries)` +
-            (alreadyGone > 0 ? `; ${alreadyGone} already gone.` : "."),
-          ...refused.map((r) => `${r.command}: ${r.message}`),
-        ].join("\n"),
+      return await exactBatch(set, {
+        actor: actorOf(auth),
+        action: "delete-batch",
+        rule: { mode: "exact", requested: body.commands.length },
+        commands: body.commands,
+        run: body.expected ? { expected: new Map(body.expected.map((e) => [e.command, e.total])) } : {},
       });
-
-      // As /secrets/delete: atuin failed partway through at least one delete,
-      // so some entries may be gone and the counts the caller confirmed no
-      // longer describe history.db. Set on every answer, partial or not, so a
-      // caller drops its confirmation and previews again rather than
-      // resubmitting. The counts of what did complete are kept beside it.
-      const uncertain = refused.some((r) => r.outcomeUnknown === true);
-      const payload = {
-        deleted,
-        alreadyGone,
-        removedRows,
-        // Each with ExactDelete's own reason: an overmatch, a count atuin and
-        // history.db disagree on, a scope that moved, or a failed CLI run.
-        refused,
-        outcomeUnknown: uncertain,
-        total: body.commands.length,
-      };
-      // `results` always has an entry here: the body requires at least one
-      // command, so the length test only obscured the real condition.
-      if (refused.length === results.length) {
-        // Every command was refused: a 2xx here reads as "done" to anything
-        // checking the status line, which is how /dedup already behaves. A
-        // batch that was all already gone is not that: there is nothing left
-        // to do, so it answers 2xx with `deleted` 0. Not "nothing was
-        // deleted" when atuin failed mid-run: that may be untrue.
-        set.status = 500;
-        const lead = uncertain
-          ? "No delete completed, but atuin may have removed some entries."
-          : "Nothing was deleted.";
-        // One reason when one stands out; the per-command reasons are in
-        // `refused` either way.
-        const detail =
-          refused.find((r) => r.outcomeUnknown)?.message ??
-          (refused.length === 1
-            ? (refused[0]?.message ?? "")
-            : `None of the ${refused.length} commands could be deleted.`);
-        return { ...payload, message: `${lead} ${detail}`.trim() };
-      }
-      return payload;
     },
     {
       body: t.Object({
@@ -447,7 +490,9 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
     return {
       total: counts.total,
       remaining: counts.remaining,
-      categories: CATEGORIES.map((c) => ({
+      // The categories this history.db can show: Agent-run needs atuin's
+      // author columns, and is absent without them.
+      categories: HistoryStore.categories().map((c) => ({
         id: c.id,
         label: c.label,
         description: c.description,
@@ -457,6 +502,7 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         purgeable: c.purge.kind !== "none",
         why: c.purge.kind === "none" ? c.purge.because : undefined,
         mechanism: c.purge.kind,
+        alternative: c.alternative,
       })),
     };
   })
@@ -495,7 +541,7 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       // The server owns what a category means. The client names one and gets
       // back the exact arguments to hand to the existing purge endpoints, so
       // the definition cannot drift between the count and the deletion.
-      const category = CATEGORIES.find((c) => c.id === params.id);
+      const category = HistoryStore.categories().find((c) => c.id === params.id);
       if (!category) {
         set.status = 404;
         return { message: `Unknown category: ${params.id}` };
@@ -522,6 +568,31 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
     }),
     { query: t.Object({ threshold: t.Optional(t.Numeric({ minimum: 0.5, maximum: 1 })) }) }
   )
+  // "Keep one per command": dedup's broader sibling. Every copy of a
+  // repeated command but its newest goes, whatever directory or machine it
+  // ran on; ExactDelete keeps the newest (see its `keepNewest`).
+  .get("/history/keep-newest/preview", async () => await HistoryStore.keepNewestPreview(10))
+  .get(
+    "/history/keep-newest/commands",
+    async ({ query }) => await HistoryStore.keepNewestCommands(query.limit ?? MAX_COMMAND_BATCH),
+    { query: t.Object({ limit: t.Optional(t.Integer({ minimum: 1, maximum: MAX_COMMAND_BATCH })) }) }
+  )
+  .post(
+    "/history/keep-newest",
+    async ({ body, set, auth }) =>
+      await exactBatch(set, {
+        actor: actorOf(auth),
+        action: "keep-newest",
+        rule: { mode: "exact", keep: "newest", requested: body.commands.length },
+        commands: body.commands,
+        run: { keepNewest: true },
+      }),
+    {
+      body: t.Object({
+        commands: t.Array(t.String({ minLength: 1 }), { minItems: 1, maxItems: MAX_COMMAND_BATCH }),
+      }),
+    }
+  )
   .get("/history/hosts", async () => await HistoryStore.byHost())
   .get("/history/verbs", async () => await HistoryStore.topVerbs(20))
   .get("/history/activity", async () => await HistoryStore.activity(30))
@@ -541,7 +612,7 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   )
   .post(
     "/prune/execute",
-    async ({ body, set }) => {
+    async ({ body, set, auth }) => {
       const rule = body as SearchRule;
       if (!rule.query.trim()) {
         // An empty query matches everything; require an explicit rule.
@@ -567,6 +638,7 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       const auditId = await AuditStore.begin({
         action: "delete",
         profile: envConfig.PROFILE,
+        actor: actorOf(auth),
         rule,
         matchedCount: matched.total,
         sample: matched.sample,
@@ -597,13 +669,15 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         // the same sqlite file and the losers exit non-zero.
         const perVerb = [];
         for (const verb of body.verbs) {
-          perVerb.push(await AtuinCli.previewVerb(verb));
+          perVerb.push(await VerbPurge.preview(verb));
         }
         return {
           perVerb,
+          // Bare invocations included: VerbPurge removes them by exact match.
           total: perVerb.reduce((n, p) => n + p.total, 0),
           unique: perVerb.reduce((n, p) => n + p.unique, 0),
           bare: perVerb.reduce((n, p) => n + p.bare, 0),
+          bareKept: perVerb.reduce((n, p) => n + p.bareKept, 0),
           sample: perVerb.flatMap((p) => p.sample).slice(0, 200),
         };
       } catch (err) {
@@ -615,46 +689,28 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   )
   .post(
     "/prune/execute-verbs",
-    async ({ body, set }) => {
+    async ({ body, set, auth }) => {
       // Sequential: each delete appends to the record store, and concurrent
       // writers would contend on the same sqlite file.
       const auditId = await AuditStore.begin({
         action: "purge-verbs",
         profile: envConfig.PROFILE,
-        rule: { verbs: body.verbs, mode: "verb-prefix" },
+        actor: actorOf(auth),
+        rule: { verbs: body.verbs, mode: "verb-prefix+bare" },
       });
 
-      const results: Array<{ verb: string; ok: boolean; removed: number; message?: string }> = [];
-
-      for (const verb of body.verbs) {
-        let removed: number;
-        try {
-          removed = (await AtuinCli.previewVerb(verb)).total;
-        } catch (err) {
-          results.push({
-            verb,
-            ok: false,
-            removed: 0,
-            message: `Skipped: could not preview scope. ${
-              err instanceof Error ? err.message : ""
-            }`.trim(),
-          });
-          continue;
-        }
-        const res = await AtuinCli.deleteVerb(verb);
-        results.push({
-          verb,
-          ok: res.ok,
-          removed: res.ok ? removed : 0,
-          message: res.ok ? undefined : (res.stderr || "").trim(),
-        });
-      }
+      const results = [];
+      for (const verb of body.verbs) results.push(await VerbPurge.run(verb));
 
       const removed = results.reduce((n, r) => n + r.removed, 0);
+      const kept = results.filter((r) => r.bareKept > 0);
       await AuditStore.complete(auditId, {
         succeeded: results.every((r) => r.ok),
         matchedCount: removed,
-        output: results.filter((r) => !r.ok).map((r) => `${r.verb}: ${r.message}`).join("\n"),
+        output: [
+          ...results.filter((r) => !r.ok).map((r) => `${r.verb}: ${r.message}`),
+          ...kept.map((r) => `${r.verb}: ${r.bareKept} bare kept (a longer command starts the same way).`),
+        ].join("\n"),
       });
 
       if (results.length > 0 && results.every((r) => !r.ok)) {
@@ -679,7 +735,7 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   })
   .post(
     "/dedup",
-    async ({ body, set }) => {
+    async ({ body, set, auth }) => {
       // Revalidated against what the caller actually saw: history keeps
       // arriving, and dedup run against a newer database would delete entries
       // that were never previewed.
@@ -699,6 +755,7 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       const auditId = await AuditStore.begin({
         action: "dedup",
         profile: envConfig.PROFILE,
+        actor: actorOf(auth),
         matchedCount: current.removable,
       });
       const res = await AtuinCli.dedup();
@@ -717,6 +774,88 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
     { body: t.Object({ expectedFingerprint: t.String({ minLength: 1 }) }) }
   )
   .get("/audit", async () => await AuditStore.recent(100))
+
+  // ─── Owner profile ──────────────────────────────────────────────────────
+  .get("/profile", async () => await Profile.get())
+  .put(
+    "/profile",
+    async ({ body, set }) => {
+      const checked = Profile.check(body);
+      if (!checked.ok) {
+        set.status = 422;
+        return { message: "The profile was not saved: check the marked fields.", errors: checked.errors };
+      }
+      Profile.save(checked.value);
+      return await Profile.get();
+    },
+    {
+      // Coarse bounds only, so oversized input never reaches the checks;
+      // Profile.check owns the real rules and their per-field messages.
+      body: t.Object({
+        displayName: t.String({ maxLength: MAX_DISPLAY_NAME * 8 }),
+        email: t.String({ maxLength: 1024 }),
+      }),
+    }
+  )
+
+  // ─── API keys ───────────────────────────────────────────────────────────
+  // Managed only from a browser session or with the setup token. A key has
+  // full access to everything else, but not to these: a leaked key must not
+  // be able to mint more keys, list them, or revoke the owner's others to
+  // hide among fewer.
+  .get("/keys", ({ auth, set }) => notWithKey(auth, set) ?? ApiKeys.list())
+  .post(
+    "/keys",
+    async ({ body, set, auth }) => {
+      const refused = notWithKey(auth, set);
+      if (refused) return refused;
+      const name = body.name.trim();
+      if (!name || [...name].length > MAX_KEY_NAME || /\p{Cc}/u.test(name)) {
+        set.status = 422;
+        return {
+          message: `Name the key (at most ${MAX_KEY_NAME} characters), e.g. after the agent that will use it.`,
+          errors: { name: `Use 1 to ${MAX_KEY_NAME} characters, no line breaks.` },
+        };
+      }
+      const auditId = await AuditStore.begin({
+        action: "api-key-create",
+        profile: envConfig.PROFILE,
+        actor: actorOf(auth),
+        rule: { name },
+      });
+      const created = ApiKeys.create(name, await Account.owner());
+      await AuditStore.complete(auditId, { succeeded: true, output: `Key ${created.id} (${created.prefix}…) created.` });
+      // The one response that carries the key: keep it out of every cache.
+      set.headers["cache-control"] = "no-store";
+      set.status = 201;
+      return created;
+    },
+    { body: t.Object({ name: t.String({ maxLength: MAX_KEY_NAME * 8 }) }) }
+  )
+  .delete(
+    "/keys/:id",
+    async ({ params, set, auth }) => {
+      const refused = notWithKey(auth, set);
+      if (refused) return refused;
+      const auditId = await AuditStore.begin({
+        action: "api-key-revoke",
+        profile: envConfig.PROFILE,
+        actor: actorOf(auth),
+        rule: { id: params.id },
+      });
+      const revoked = ApiKeys.revoke(params.id);
+      await AuditStore.complete(auditId, {
+        succeeded: revoked !== undefined,
+        output: revoked ? `Key ${revoked.id} "${revoked.name}" (${revoked.prefix}…) revoked.` : "No key with that id.",
+      });
+      if (!revoked) {
+        set.status = 404;
+        return { message: "No API key with that id." };
+      }
+      return revoked;
+    },
+    { params: t.Object({ id: t.Integer({ minimum: 1 }) }) }
+  )
   .post("/sync", async ({ set }) => {
     const res = await AtuinCli.sync();
     if (!res.ok) {
@@ -853,7 +992,7 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   )
   .post(
     "/secrets/delete",
-    async ({ body, set }) => {
+    async ({ body, set, auth }) => {
       // Recomputed with the same function the preview used, and refused when
       // it moved: history keeps arriving, and a command that gained entries
       // (or lost its last one) since the preview would otherwise be deleted
@@ -884,6 +1023,7 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       const auditId = await AuditStore.begin({
         action: "delete-secrets",
         profile: envConfig.PROFILE,
+        actor: actorOf(auth),
         rule: { mode: "exact", source: "secret-scan", requested: body.ids.length },
         matchedCount: preview.total,
         sample: deletable.map((d) => d.masked),

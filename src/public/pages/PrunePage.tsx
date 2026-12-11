@@ -68,7 +68,12 @@ export function PrunePage() {
 
   // One-click verb purge: chips are multi-selectable and previewed together.
   const [picked, setPicked] = useState<Set<string>>(new Set());
-  const [verbPreview, setVerbPreview] = useState<{ total: number; unique: number; bare: number } | null>(null);
+  const [verbPreview, setVerbPreview] = useState<{
+    total: number;
+    unique: number;
+    bare: number;
+    bareKept: number;
+  } | null>(null);
   const [verbConfirming, setVerbConfirming] = useState(false);
   const [dedupConfirming, setDedupConfirming] = useState(false);
   /** Invalidates in-flight previews when the chip selection changes. */
@@ -180,12 +185,12 @@ export function PrunePage() {
     const seq = ++previewSeq.current;
     try {
       const taken = [...picked];
-      const preview = await postJson<{ total: number; unique: number; bare: number }>(
+      const preview = await postJson<{ total: number; unique: number; bare: number; bareKept: number }>(
         "/api/prune/preview-verbs",
         { verbs: taken },
         // Every field the confirm renders: validating `total` alone let the
         // others arrive undefined and reach the UI as "undefined".
-        { expect: hasNumber("total", "unique", "bare") }
+        { expect: hasNumber("total", "unique", "bare", "bareKept") }
       );
       // A preview for a chip selection the user has since changed must not arm
       // the confirm — the same race HistoryPage guards.
@@ -352,16 +357,17 @@ export function PrunePage() {
                   {verbPreview.total.toLocaleString()} entries would be deleted
                 </p>
                 <p className="text-ink-subtle text-xs mb-3">
-                  Everything invoking {[...picked].map((v) => `\`${v}\``).join(", ")} with
-                  arguments. Commands that merely share an opening —{" "}
+                  Everything invoking {[...picked].map((v) => `\`${v}\``).join(", ")}, with
+                  arguments or bare{verbPreview.bare > 0 && ` (${verbPreview.bare.toLocaleString()} bare)`}.
+                  Commands that merely share an opening —{" "}
                   <code className="font-mono">lsof</code> for <code className="font-mono">ls</code>{" "}
                   — are not touched.
-                  {verbPreview.bare > 0 && (
+                  {verbPreview.bareKept > 0 && (
                     <>
                       {" "}
-                      {verbPreview.bare.toLocaleString()} bare invocation
-                      {verbPreview.bare === 1 ? "" : "s"} stay: removing those needs a
-                      bare-prefix delete that would take the neighbours too.
+                      {verbPreview.bareKept.toLocaleString()} bare invocation
+                      {verbPreview.bareKept === 1 ? "" : "s"} stay: removing those by exact
+                      match would also take a longer command that starts the same way.
                     </>
                   )}
                 </p>

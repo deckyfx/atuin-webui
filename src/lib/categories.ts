@@ -1,4 +1,5 @@
 import type { SearchRule } from "../services/atuin-cli";
+import { agentPredicate, type AgentBasis } from "../stores/insights-store";
 
 /**
  * How a category is removed, or why it cannot be.
@@ -37,9 +38,59 @@ export interface Category {
    * The count is indicative. What a purge actually removes is whatever the
    * atuin CLI matches at confirm time, and that number — not this one — is
    * what the confirmation shows.
+   *
+   * A function when it depends on which columns this history.db has (they
+   * vary with the atuin release that last migrated it); returning null hides
+   * the category on this database.
    */
-  predicate: string;
+  predicate: string | ((shape: HistoryShape) => string | null);
   purge: Purge;
+  /**
+   * A second, broader way to purge the same kind of noise, offered beside
+   * the main one with its own preview and cost.
+   */
+  alternative?: {
+    /** "keep-newest": every copy of a command but its newest, by exact delete. */
+    kind: "keep-newest";
+    label: string;
+    cost: string;
+  };
+}
+
+/** What a category's predicate may depend on in the history.db at hand. */
+export interface HistoryShape {
+  /** How agent rows are recognised here; null when they cannot be. */
+  agentBasis: AgentBasis;
+}
+
+/** A category whose predicate is settled for one history.db. */
+export interface ResolvedCategory extends Omit<Category, "predicate"> {
+  predicate: string;
+}
+
+/**
+ * The categories this history.db can show, in order, with every predicate
+ * resolved. Read per request by callers: atuin migrates the file in place.
+ */
+export function categoriesFor(shape: HistoryShape): ResolvedCategory[] {
+  return CATEGORIES.flatMap((c) => {
+    const predicate = typeof c.predicate === "string" ? c.predicate : c.predicate(shape);
+    return predicate === null ? [] : [{ ...c, predicate }];
+  });
+}
+
+/**
+ * Commands every live copy of which an agent ran, by Insights'
+ * classification (agentPredicate). Whole commands, not rows, because the
+ * purge deletes by text: one copy the owner typed puts the command out of
+ * reach entirely. The subquery is uncorrelated, so SQLite runs it once per
+ * statement (a list built over the command index) rather than per row.
+ */
+function agentOnlyPredicate(basis: Exclude<AgentBasis, null>): string {
+  return (
+    "command in (select command from history where deleted_at is null " +
+    `group by command having min(${agentPredicate(basis)}) = 1)`
+  );
 }
 
 /** Commands that are navigation or a glance, not work. */
@@ -66,6 +117,19 @@ export const CATEGORIES: Category[] = [
     purge: { kind: "rule", rule: { query: "/tmp/claude-", searchMode: "full-text", filterMode: "global" } },
   },
   {
+    id: "agent-run",
+    label: "Agent-run commands",
+    description:
+      "Commands atuin recorded as run by an AI agent (Claude Code, Codex and " +
+      "the like). Only commands no human ever typed: one you also ran yourself " +
+      "is left out, because deleting a command removes every copy of it.",
+    cost:
+      "Little — you never typed these. Overlaps Agent scratchpad: its rows are " +
+      "counted there, not here, but purging this removes them too.",
+    predicate: ({ agentBasis }) => (agentBasis === null ? null : agentOnlyPredicate(agentBasis)),
+    purge: { kind: "exact" },
+  },
+  {
     id: "multiline",
     label: "Multi-line scripts",
     description:
@@ -85,6 +149,14 @@ export const CATEGORIES: Category[] = [
     predicate:
       "rowid not in (select min(rowid) from history where deleted_at is null group by command, cwd, hostname)",
     purge: { kind: "dedup" },
+    alternative: {
+      kind: "keep-newest",
+      label: "Keep one per command (across directories and machines)",
+      cost:
+        "More: every copy but the newest goes, so the directory, machine and time " +
+        "of the older ones are lost, and Insights' usage counts drop to one per " +
+        "command. Removed one command at a time, like the multi-line purge.",
+    },
   },
   {
     id: "trivial",

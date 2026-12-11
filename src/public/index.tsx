@@ -15,6 +15,7 @@ import { DoctorPage } from "./pages/DoctorPage";
 import { UsersPage } from "./pages/UsersPage";
 import { SessionsPage } from "./pages/SessionsPage";
 import { ActivityPage } from "./pages/ActivityPage";
+import { ProfilePage } from "./pages/ProfilePage";
 import { useRouteStore } from "./stores/route-store";
 import type { Section } from "./stores/route-store";
 import { useThemeStore } from "./stores/theme-store";
@@ -43,6 +44,7 @@ function App() {
     users: <UsersPage />,
     sessions: <SessionsPage />,
     activity: <ActivityPage />,
+    profile: <ProfilePage />,
   };
   const content = pages[section];
 

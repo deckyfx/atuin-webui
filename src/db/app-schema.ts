@@ -1,4 +1,4 @@
-import { sqliteTable, integer, text, index } from "drizzle-orm/sqlite-core";
+import { sqliteTable, integer, text, index, uniqueIndex } from "drizzle-orm/sqlite-core";
 import { sql } from "drizzle-orm";
 
 /**
@@ -59,6 +59,12 @@ export const pruneAudit = sqliteTable(
       .notNull()
       .default("pending"),
     output: text("output"),
+    /**
+     * Who ran it: "owner" (a browser signed in as the owner), "token" (the
+     * setup token) or "key:<name>" (an API key). Null on rows written before
+     * this was recorded, which the UI shows as unknown rather than guessing.
+     */
+    actor: text("actor"),
     createdAt: text("created_at")
       .notNull()
       // UTC, not localtime: rows written either side of a DST change or on a
@@ -118,3 +124,55 @@ export const dashboardSessions = sqliteTable(
 );
 
 export type DashboardSessionRow = typeof dashboardSessions.$inferSelect;
+
+/**
+ * The owner's profile: how the dashboard names and pictures them. A single
+ * row (id 1), absent until first saved; until then the API offers values
+ * prefilled from the sync server's account (services/profile).
+ */
+export const ownerProfile = sqliteTable("owner_profile", {
+  id: integer("id").primaryKey(),
+  /** Empty means "use the owner's atuin username". */
+  displayName: text("display_name").notNull().default(""),
+  /** Empty means no avatar image, only an initial. */
+  email: text("email").notNull().default(""),
+  /** Epoch milliseconds. */
+  updatedAt: integer("updated_at").notNull(),
+});
+
+export type OwnerProfileRow = typeof ownerProfile.$inferSelect;
+
+/**
+ * API keys for agents and scripts: each one is full API access, like a
+ * signed-in browser.
+ *
+ * Only a SHA-256 of the key is stored. Keys are 32 random bytes, so an
+ * unsalted fast hash is enough: there is no dictionary to try, and the lookup
+ * by hash is what makes a key check one indexed read. `prefix` is the
+ * first characters after the `adk_` tag, kept so the owner can tell keys
+ * apart in the list; it is far too short to be guessed into a key.
+ */
+export const apiKeys = sqliteTable(
+  "api_keys",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    name: text("name").notNull(),
+    keyHash: text("key_hash").notNull(),
+    prefix: text("prefix").notNull(),
+    /**
+     * The owner the key was minted under; null when minted with the setup
+     * token before there was one. Like a browser session, a key only counts
+     * while this still names the current owner.
+     */
+    owner: text("owner"),
+    /** Epoch milliseconds, like the two below. */
+    createdAt: integer("created_at").notNull(),
+    /** Updated at most once a minute (services/api-keys). */
+    lastUsedAt: integer("last_used_at"),
+    /** Soft revocation: the row stays so the list can show what existed. */
+    revokedAt: integer("revoked_at"),
+  },
+  (table) => [uniqueIndex("idx_api_keys_hash").on(table.keyHash)]
+);
+
+export type ApiKeyRow = typeof apiKeys.$inferSelect;

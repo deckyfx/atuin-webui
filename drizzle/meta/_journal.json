@@ -29,6 +29,13 @@
       "when": 1796937845946,
       "tag": "0003_account_login",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1796949073049,
+      "tag": "0004_profile_api_keys",
+      "breakpoints": true
     }
   ]
 }

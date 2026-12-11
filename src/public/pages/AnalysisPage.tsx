@@ -13,6 +13,15 @@ interface Category {
   purgeable: boolean;
   why?: string;
   mechanism: "rule" | "verbs" | "dedup" | "exact" | "none";
+  /** A broader second purge offered on the same card (duplicates: keep one per command). */
+  alternative?: { kind: "keep-newest"; label: string; cost: string };
+}
+
+/** What "keep one per command" would remove, from its preview. */
+interface KeepNewestPreview {
+  removable: number;
+  commands: number;
+  sample: Array<{ command: string; copies: number }>;
 }
 
 interface FuzzyResult {
@@ -122,6 +131,7 @@ export function AnalysisPage() {
   const [confirming, setConfirming] = useState<{ id: string; count: number } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [progress, setProgress] = useState<string | null>(null);
+  const [keepNewest, setKeepNewest] = useState<KeepNewestPreview | null>(null);
   const push = useToastStore((s) => s.push);
   const seq = useRef(0);
   const cancelRef = useRef(false);
@@ -193,42 +203,81 @@ export function AnalysisPage() {
       } else if (c.mechanism === "exact") {
         // Deleted in batches of distinct commands: atuin cannot match "is
         // multi-line", so each command goes individually.
-        // Smaller batches than the cap: progress is only visible between
-        // requests, and a 200-command batch left the UI silent for minutes.
-        cancelRef.current = false;
-        let previous: string[] | null = null;
-        for (;;) {
-          if (cancelRef.current) {
-            push("info", `Stopped after ${removed.toLocaleString()}.`);
-            halted = true;
-            break;
-          }
-          const batch = await getJson<{ commands: string[]; distinct: number }>(
-            `/api/history/analysis/${c.id}/commands?limit=50`
-          );
-          if (batch.commands.length === 0) break;
-          setProgress(
-            `${removed.toLocaleString()} removed · ${batch.distinct.toLocaleString()} distinct left`
-          );
-          const body = await postJson<BatchBody>("/api/history/delete-batch", {
-            commands: batch.commands,
-          });
-          removed += body.deleted ?? 0;
-          // Every command in the batch refused means the remainder cannot be
-          // removed either — stop rather than re-fetch the same head forever.
-          const stop = purgeStop(body, batch.commands, previous);
-          if (stop) {
-            const toast = describePurgeStop(stop, removed, batch.commands.length, "commands");
-            push(toast.kind, toast.text);
-            halted = true;
-            break;
-          }
-          previous = batch.commands;
-        }
+        ({ removed, halted } = await exactLoop(
+          `/api/history/analysis/${c.id}/commands?limit=50`,
+          "/api/history/delete-batch"
+        ));
       }
 
       if (!halted) push("success", `Removed ${removed.toLocaleString()} from ${c.label}.`);
       setConfirming(null);
+      load();
+    } catch (err) {
+      push("error", errorMessage(err, "Purge failed."));
+    } finally {
+      setBusy(null);
+      setProgress(null);
+    }
+  }
+
+  /**
+   * Fetches a batch of commands from `listUrl` and posts it to `deleteUrl`
+   * until none are left, Stop is pressed, or purgeStop says to stop.
+   * Smaller batches than the cap: progress is only visible between requests,
+   * and a 200-command batch left the UI silent for minutes.
+   */
+  async function exactLoop(listUrl: string, deleteUrl: string): Promise<{ removed: number; halted: boolean }> {
+    cancelRef.current = false;
+    let removed = 0;
+    let previous: string[] | null = null;
+    for (;;) {
+      if (cancelRef.current) {
+        push("info", `Stopped after ${removed.toLocaleString()}.`);
+        return { removed, halted: true };
+      }
+      const batch = await getJson<{ commands: string[]; distinct: number }>(listUrl);
+      if (batch.commands.length === 0) return { removed, halted: false };
+      setProgress(`${removed.toLocaleString()} removed · ${batch.distinct.toLocaleString()} distinct left`);
+      const body = await postJson<BatchBody>(deleteUrl, { commands: batch.commands });
+      removed += body.deleted ?? 0;
+      // Every command in the batch refused means the remainder cannot be
+      // removed either — stop rather than re-fetch the same head forever.
+      const stop = purgeStop(body, batch.commands, previous);
+      if (stop) {
+        const toast = describePurgeStop(stop, removed, batch.commands.length, "commands");
+        push(toast.kind, toast.text);
+        return { removed, halted: true };
+      }
+      previous = batch.commands;
+    }
+  }
+
+  /** Previews "keep one per command", which arms its confirmation. */
+  async function previewKeepNewest() {
+    setKeepNewest(null);
+    try {
+      setKeepNewest(
+        await getJson<KeepNewestPreview>("/api/history/keep-newest/preview", {
+          expect: hasNumber("removable", "commands"),
+        })
+      );
+    } catch (err) {
+      push("error", errorMessage(err, "Could not preview."));
+    }
+  }
+
+  /** Runs "keep one per command": every copy of a command but its newest. */
+  async function purgeKeepNewest() {
+    setBusy("keep-newest");
+    setProgress(null);
+    try {
+      // `removed` counts commands thinned, as the delete-batch answers do.
+      const { removed, halted } = await exactLoop(
+        "/api/history/keep-newest/commands?limit=50",
+        "/api/history/keep-newest"
+      );
+      if (!halted) push("success", `Kept the newest copy of ${removed.toLocaleString()} commands.`);
+      setKeepNewest(null);
       load();
     } catch (err) {
       push("error", errorMessage(err, "Purge failed."));
@@ -510,6 +559,73 @@ export function AnalysisPage() {
                   )}
                 </div>
               </div>
+
+              {c.alternative?.kind === "keep-newest" && (
+                <div className="mt-4 pt-3 border-t border-line">
+                  <div className="flex items-start justify-between gap-4">
+                    <div className="min-w-0">
+                      <h3 className="text-xs font-semibold text-ink">{c.alternative.label}</h3>
+                      <p className="text-xs text-ink-muted mt-1">
+                        The dedup above only merges copies run in the same directory on the same
+                        machine. This keeps just the newest copy of each command, wherever it ran.
+                      </p>
+                      <p className="text-xs text-ink-subtle mt-1.5">
+                        <span className="font-medium">What you lose:</span> {c.alternative.cost}
+                      </p>
+                    </div>
+                    {!keepNewest && (
+                      <button
+                        onClick={() => void previewKeepNewest()}
+                        disabled={busy !== null}
+                        className="shrink-0 inline-flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1.5 text-xs text-ink-muted hover:text-ink hover:bg-hover disabled:opacity-50"
+                      >
+                        <Eye size={13} />
+                        Preview
+                      </button>
+                    )}
+                  </div>
+                  {keepNewest && (
+                    <div className="mt-3 rounded-lg border border-danger/40 bg-danger-soft p-3">
+                      <p className="text-xs text-danger inline-flex items-center gap-1.5">
+                        <AlertTriangle size={13} />
+                        {keepNewest.removable > 0
+                          ? `Removes about ${keepNewest.removable.toLocaleString()} older copies of ${keepNewest.commands.toLocaleString()} commands on every synced machine. There is no undo.`
+                          : "No command has more than one copy."}
+                      </p>
+                      {keepNewest.removable > 0 && (
+                        <p className="text-xs text-warn mt-1.5 inline-flex items-start gap-1.5">
+                          <Info size={13} className="shrink-0 mt-0.5" />
+                          Removed one command at a time. Roughly {estimateMinutes(keepNewest.commands)} min.
+                        </p>
+                      )}
+                      {busy === "keep-newest" && progress && (
+                        <p className="text-xs text-ink-muted mt-2">{progress}</p>
+                      )}
+                      <div className="flex items-center gap-2 mt-3">
+                        {keepNewest.removable > 0 && (
+                          <button
+                            onClick={() => void purgeKeepNewest()}
+                            disabled={busy !== null}
+                            className="rounded-lg bg-danger px-3 py-1.5 text-xs font-medium text-surface disabled:opacity-50"
+                          >
+                            {busy === "keep-newest" ? "Removing…" : "Yes, keep only the newest"}
+                          </button>
+                        )}
+                        <button
+                          onClick={() => {
+                            if (busy === "keep-newest") cancelRef.current = true;
+                            else setKeepNewest(null);
+                          }}
+                          className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs text-ink-muted hover:text-ink"
+                        >
+                          <X size={13} />
+                          {busy === "keep-newest" ? "Stop" : "Cancel"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {sample?.id === c.id && (
                 <div className="mt-3 max-h-48 overflow-y-auto rounded-lg bg-surface border border-line p-2.5">
