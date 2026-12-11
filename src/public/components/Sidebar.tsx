@@ -16,6 +16,7 @@ import {
 import { toHash, useRouteStore } from "../stores/route-store";
 import { useStatusStore } from "../stores/status-store";
 import type { Section } from "../stores/route-store";
+import { SignOutButton } from "./SignOutButton";
 
 export interface NavItem {
   id: Section;
@@ -170,6 +171,10 @@ export function Sidebar() {
       <nav aria-label="Primary" className="flex-1 py-2">
         <NavGroups idPrefix="sidebar-nav" />
       </nav>
+
+      <div className="px-3 py-3 border-t border-line">
+        <SignOutButton />
+      </div>
     </aside>
   );
 }

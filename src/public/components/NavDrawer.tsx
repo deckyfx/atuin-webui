@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Menu, X } from "lucide-react";
 import { Brand, NavGroups } from "./Sidebar";
+import { SignOutButton } from "./SignOutButton";
 
 /** Matches Tailwind's `lg`, where the persistent sidebar takes over. */
 const WIDE_QUERY = "(min-width: 64rem)";
@@ -177,6 +178,9 @@ export function NavDrawer() {
             </div>
             <div className="py-2">
               <NavGroups idPrefix="drawer-nav" onNavigate={closeNow} />
+            </div>
+            <div className="px-3 py-3 border-t border-line">
+              <SignOutButton />
             </div>
           </nav>
         </div>

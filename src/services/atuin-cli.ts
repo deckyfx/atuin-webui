@@ -1,4 +1,5 @@
 import { envConfig } from "../env-config";
+import { mkdir } from "node:fs/promises";
 
 /**
  * atuin settings the dashboard forwards to the CLI as environment overrides.
@@ -187,6 +188,31 @@ async function readCapped(
   return { text: new TextDecoder().decode(out), complete };
 }
 
+/** Client folders already known to exist, so each is created at most once. */
+const ensuredDirs = new Set<string>();
+
+/**
+ * Creates the client's config and data folders when they are missing.
+ *
+ * atuin creates its data folder itself but not the folder that holds its
+ * config.toml: it fails with "could not create config file ... No such file
+ * or directory". The image ships both folders, but a bind-mounted state
+ * directory starts empty (only a named volume is seeded from the image), so a
+ * container whose state lived in a host folder could not log in at all.
+ * Failures are left for atuin to report in its own words.
+ */
+export async function ensureClientDirs(): Promise<void> {
+  for (const dir of [envConfig.CLIENT_CONFIG_DIR, envConfig.CLIENT_DATA_DIR]) {
+    if (ensuredDirs.has(dir)) continue;
+    try {
+      await mkdir(dir, { recursive: true });
+      ensuredDirs.add(dir);
+    } catch {
+      // atuin's own error names the path and the cause.
+    }
+  }
+}
+
 export class AtuinCli {
   /**
    * Environment that pins the binary to the configured profile.
@@ -224,6 +250,7 @@ export class AtuinCli {
   }
 
   private static async env(options: RunOptions): Promise<Record<string, string>> {
+    await ensureClientDirs();
     return {
       PATH: Bun.env.PATH ?? "/usr/bin:/bin",
       HOME: Bun.env.HOME ?? "",

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { LogIn, KeyRound, Download } from "lucide-react";
-import { getJson, postJson, errorMessage, HttpError } from "../lib/http";
+import { getJson, postJson, errorMessage, SESSION_LOST_EVENT } from "../lib/http";
+import { SignInForm } from "./SignInForm";
 
 interface SetupStatus {
   profile: string;
@@ -13,8 +14,20 @@ interface SetupStatus {
   blocked: boolean;
 }
 
+/** `/api/session`: whether this browser is in, and which screen to show if not. */
+interface SessionState {
+  authenticated: boolean;
+  /** "setup": no owner yet, only the token gets in. "login": the owner's password does. */
+  mode: "setup" | "login";
+}
+
 /**
- * First-run bootstrap.
+ * Sign-in, then first-run bootstrap.
+ *
+ * Signed out, it shows the atuin-account sign-in form once the dashboard has
+ * an owner, and the token instructions before it does. Signed in on a client
+ * that has never logged in, it shows the setup form, whose success makes the
+ * account entered there the owner.
  *
  * Credentials are collected here rather than stored in .env: the password is
  * used once by `atuin login` and never persisted by the dashboard, and the key
@@ -30,39 +43,52 @@ export function SetupGate({ children }: { children: React.ReactNode }) {
   const [error, setError] = useState<string | null>(null);
 
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [unauthorised, setUnauthorised] = useState(false);
+  const [session, setSession] = useState<SessionState | null>(null);
   const [installing, setInstalling] = useState(false);
   const [installError, setInstallError] = useState<string | null>(null);
   // Retry can start concurrent requests; only the newest may write state, or a
   // slow earlier failure lands after a fast success and hides a working page.
   const requestSeq = useRef(0);
 
-  const refresh = () => {
+  /**
+   * Re-reads sign-in and setup state.
+   *
+   * @param signedIn A successful sign-in just answered: that answer is the
+   *   proof, so it is taken as is rather than probed again, where a failed
+   *   probe would leave the sign-in form up after a sign-in that worked.
+   */
+  const refresh = async (signedIn?: SessionState) => {
     const seq = ++requestSeq.current;
-    return getJson<SetupStatus>("/api/setup/status")
-      .then((s: SetupStatus) => {
-        if (seq !== requestSeq.current) return;
-        setStatus(s);
+    try {
+      // Sign-in state first: /api/setup/status is behind the guard, and a
+      // 401 there cannot say whether to ask for a password or the token.
+      const s = signedIn ?? (await getJson<SessionState>("/api/session"));
+      if (seq !== requestSeq.current) return;
+      setSession(s);
+      if (!s.authenticated) {
+        setStatus(null);
         setLoadError(null);
-      })
+        return;
+      }
+      const st = await getJson<SetupStatus>("/api/setup/status");
+      if (seq !== requestSeq.current) return;
+      setStatus(st);
+      setLoadError(null);
+    } catch (err) {
       // `status === null` also means "still loading", so a failure that only
       // cleared it rendered a permanently blank page with no explanation.
-      .catch((err) => {
-        if (seq !== requestSeq.current) return;
-        // 401 is a distinct state, not a transport failure: the shell loaded
-        // fine, the caller simply has no token. It gets its own screen with
-        // the remedy rather than "cannot reach the API", which is misleading.
-        if (err instanceof HttpError && err.status === 401) {
-          setUnauthorised(true);
-          setLoadError(null);
-          return;
-        }
-        setLoadError(errorMessage(err));
-      });
+      if (seq !== requestSeq.current) return;
+      setLoadError(errorMessage(err));
+    }
   };
 
   useEffect(() => {
-    refresh();
+    void refresh();
+    // Any API call answered 401 (the session lapsed or was revoked while the
+    // page was open) brings the sign-in screen back.
+    const onLost = () => void refresh();
+    window.addEventListener(SESSION_LOST_EVENT, onLost);
+    return () => window.removeEventListener(SESSION_LOST_EVENT, onLost);
   }, []);
 
   async function submit(e: React.FormEvent) {
@@ -98,21 +124,26 @@ export function SetupGate({ children }: { children: React.ReactNode }) {
     }
   }
 
-  // 401 is not a transport failure: the app shell loads for anyone, but the
-  // data does not, so an unauthorised visitor sees an explanation rather than
-  // a dashboard that silently shows nothing.
-  if (unauthorised) {
+  // Signed out with an owner to sign in as: the everyday case.
+  if (session && !session.authenticated && session.mode === "login" && !loadError) {
+    return <SignInForm onSignedIn={() => void refresh({ authenticated: true, mode: "login" })} />;
+  }
+
+  // Signed out before there is an owner: the app shell loads for anyone, but
+  // the data does not, so the visitor sees how to get in rather than a
+  // dashboard that silently shows nothing.
+  if (session && !session.authenticated && !loadError) {
     return (
       <div className="min-h-screen flex items-center justify-center p-8">
         <div className="max-w-lg">
           <h1 className="text-2xl font-bold text-ink mb-2 flex items-center gap-2">
             <KeyRound size={20} className="text-warn" />
-            Token required
+            Setup token required
           </h1>
           <p className="text-ink-muted text-sm">
-            This dashboard reads your shell history and can delete it on every
-            synced machine, so the API requires a token. Loopback alone does not
-            keep other accounts on this machine out.
+            This dashboard is not connected to an atuin account yet, so the first
+            visit needs the setup token. After setup, you sign in with that atuin
+            account instead.
           </p>
           <p className="text-ink-muted text-sm mt-3">
             Open the URL printed when the server started, or read the token and
@@ -133,7 +164,7 @@ export function SetupGate({ children }: { children: React.ReactNode }) {
           <h1 className="text-xl font-semibold text-ink mb-2">Cannot reach the dashboard API</h1>
           <p className="text-ink-muted text-sm">{loadError}</p>
           <button
-            onClick={() => refresh()}
+            onClick={() => void refresh()}
             className="mt-4 rounded-lg border border-line px-3 py-1.5 text-sm text-ink-muted hover:text-ink hover:bg-hover"
           >
             Retry
@@ -198,7 +229,8 @@ export function SetupGate({ children }: { children: React.ReactNode }) {
         </h1>
         <p className="text-ink-subtle text-sm mb-6">
           This client (<code className="font-mono">{status.profile}</code>) has never logged in.
-          Credentials are used once and are not stored by the dashboard.
+          Credentials are used once and are not stored by the dashboard. This
+          account becomes the one that signs in to the dashboard from now on.
         </p>
 
         <div className="space-y-4">

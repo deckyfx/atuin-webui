@@ -4,7 +4,9 @@ import { envConfig } from "../env-config";
 import { isPrivateAddress } from "../lib/net";
 
 /**
- * Access token for the dashboard API.
+ * Access token for the dashboard API: the credential for first-run setup,
+ * scripts and recovery. Day-to-day, browsers sign in with the owner's atuin
+ * account instead (services/account).
  *
  * Loopback is not an authorisation boundary: every local account on the
  * machine can reach 127.0.0.1. Without a credential, any other user — or any
@@ -133,51 +135,102 @@ function plainHttpAllowed(request: Request, peer: string | null | undefined): bo
 }
 
 /**
- * Whether a request carries the token.
+ * Whether a credential may be accepted over this request's transport at all:
+ * TLS, a loopback bind, or plain HTTP from a private-network client under
+ * ALLOW_LOCAL_HTTP (see {@link plainHttpAllowed}). Applies to the token and
+ * to a password alike -- both are as good as the file or account they unlock
+ * once a passive observer has them.
+ */
+export function transportAllowed(request: Request, clientAddress?: string | null): boolean {
+  return overTls(request) || plainHttpAllowed(request, clientAddress);
+}
+
+/**
+ * Whether a request carries the token, in the `X-Dashboard-Token` header or
+ * `?token=`. Browser sign-ins are a separate check (services/account): the
+ * session cookie carries a random id, never the token.
  *
  * Off-host without TLS, no credential is accepted at all -- unless the
  * operator opted into local plain HTTP and the client is on a private
- * network (see {@link plainHttpAllowed}). `Secure` keeps the cookie off a
- * cleartext hop, but the header and `?token=` forms would still put the token
- * on the wire for a passive observer, and a token that has been captured is as
- * good as the file it came from.
+ * network (see {@link transportAllowed}): the header and `?token=` forms
+ * would put the token on the wire for a passive observer.
  *
  * @param clientAddress The socket peer, from `server.requestIP()`. Omitted,
  *   only the loopback-bind and TLS paths can succeed. Behind a declared
  *   proxy the forwarded client address replaces it (see clientAddressOf).
  */
 export function isAuthorised(request: Request, clientAddress?: string | null): boolean {
-  if (!overTls(request) && !plainHttpAllowed(request, clientAddress)) return false;
+  if (!transportAllowed(request, clientAddress)) return false;
 
   const header = request.headers.get("x-dashboard-token");
   if (header && matches(header.trim())) return true;
 
-  const url = new URL(request.url);
-  const query = url.searchParams.get("token");
-  if (query && matches(query.trim())) return true;
-
-  const cookies = request.headers.get("cookie") ?? "";
-  for (const part of cookies.split(";")) {
-    const [name, ...rest] = part.trim().split("=");
-    if (name === COOKIE && matches(rest.join("=").trim())) return true;
-  }
-  return false;
+  const query = new URL(request.url).searchParams.get("token");
+  return Boolean(query && matches(query.trim()));
 }
 
 /**
- * The Set-Cookie value that turns a `?token=` visit into a session.
- *
- * @param request The visit being answered. `Secure` follows how *it* arrived:
- *   over TLS the cookie is pinned to TLS, so a later downgrade to http cannot
- *   replay it in the clear. Over plain HTTP -- a loopback bind, or the opt-in
- *   local mode -- it is omitted, because the browser would otherwise refuse to
- *   store it and the sign-in would loop back to the token page.
+ * How long a browser stays signed in without being used: 400 days, the
+ * longest a browser keeps a cookie (Chrome caps Max-Age there). Use renews it
+ * (at most daily, see services/account), so a browser in regular use signs in
+ * once.
  */
-export function sessionCookie(request: Request): string {
+export const SESSION_MAX_AGE_S = 400 * 86_400;
+
+/** A session id as {@link newSessionId} makes it: 32 bytes, base64url. */
+const SESSION_ID = /^[A-Za-z0-9_-]{43}$/;
+
+/** A fresh session id: 32 random bytes, so it cannot be guessed. */
+export function newSessionId(): string {
+  return Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
+}
+
+/**
+ * What is stored for a session id: HMAC-SHA256 keyed with the API token.
+ *
+ * A hash, so a copy of the database is not a set of cookies. Keyed with the
+ * token, so replacing the token file (and restarting) leaves every stored
+ * session unmatchable -- the token stays the switch that signs everyone out.
+ */
+export function sessionIdHash(id: string): string {
+  return new Bun.CryptoHasher("sha256", apiToken()).update(id).digest("hex");
+}
+
+/** The session id from the request's cookie, or null when absent or malformed. */
+export function readSessionCookie(request: Request): string | null {
+  for (const part of (request.headers.get("cookie") ?? "").split(";")) {
+    const [name, ...rest] = part.trim().split("=");
+    if (name !== COOKIE) continue;
+    const value = rest.join("=").trim();
+    return SESSION_ID.test(value) ? value : null;
+  }
+  return null;
+}
+
+/** The attributes every form of the cookie shares. */
+function cookieAttributes(request: Request): string {
   // HttpOnly so page scripts cannot read it; SameSite=Strict so another site
-  // cannot make authenticated requests on the user's behalf.
+  // cannot make authenticated requests on the user's behalf. Secure follows
+  // how *this* request arrived: over TLS the cookie is pinned to TLS, so a
+  // later downgrade to http cannot replay it in the clear. Over plain HTTP --
+  // a loopback bind, or the opt-in local mode -- it is omitted, because the
+  // browser would otherwise refuse to store it and the sign-in would loop.
   const secure = overTls(request) ? " Secure;" : "";
-  return `${COOKIE}=${apiToken()}; HttpOnly;${secure} SameSite=Strict; Path=/; Max-Age=604800`;
+  return `HttpOnly;${secure} SameSite=Strict; Path=/`;
+}
+
+/**
+ * The Set-Cookie value that signs this browser in with session `id`.
+ *
+ * @param request The request being answered; decides `Secure`.
+ */
+export function sessionCookie(request: Request, id: string): string {
+  return `${COOKIE}=${id}; ${cookieAttributes(request)}; Max-Age=${SESSION_MAX_AGE_S}`;
+}
+
+/** The Set-Cookie value that removes the session cookie. */
+export function clearedSessionCookie(request: Request): string {
+  return `${COOKIE}=; ${cookieAttributes(request)}; Max-Age=0`;
 }
 
 /** The URL to open, including the token, for printing at startup. */

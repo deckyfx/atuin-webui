@@ -59,29 +59,53 @@ describe("api token", () => {
     expect(auth.isAuthorised(req({ "x-dashboard-token": wrong }))).toBe(false);
   });
 
-  test("the header, the cookie and the query all work", () => {
+  test("the header and the query work", () => {
     const token = auth.apiToken();
     expect(auth.isAuthorised(req({ "x-dashboard-token": token }))).toBe(true);
-    expect(auth.isAuthorised(req({ cookie: `atuin_dashboard_session=${token}` }))).toBe(true);
     expect(auth.isAuthorised(req({}, `http://127.0.0.1:3001/auth?token=${token}`))).toBe(true);
   });
 
-  test("another cookie of the same name-prefix does not pass", () => {
-    expect(auth.isAuthorised(req({ cookie: "atuin_dashboard_session_x=zzz" }))).toBe(false);
+  test("the token in a cookie is not a credential", () => {
+    // The cookie carries a random session id (services/account). A cookie
+    // holding the token, as browsers kept before, no longer gets in.
+    expect(auth.isAuthorised(req({ cookie: `atuin_dashboard_session=${auth.apiToken()}` }))).toBe(false);
   });
 
-  test("the session cookie is HttpOnly and SameSite=Strict", () => {
-    const c = auth.sessionCookie(req({}));
+  test("the session cookie is HttpOnly, SameSite=Strict and lasts 400 days", () => {
+    const c = auth.sessionCookie(req({}), auth.newSessionId());
     expect(c).toContain("HttpOnly");
     expect(c).toContain("SameSite=Strict");
+    expect(c).toContain("Path=/");
+    expect(c).toContain(`Max-Age=${400 * 86_400}`);
   });
 
   test("the cookie is Secure exactly when the visit arrived over TLS", () => {
     // Secure on a plain-HTTP visit would make the browser drop the cookie, and
     // the sign-in would loop; missing on a TLS visit would let a downgrade
     // replay it in the clear.
-    expect(auth.sessionCookie(req({}, "http://127.0.0.1:3001/auth"))).not.toContain("Secure");
-    expect(auth.sessionCookie(req({}, "https://dash.example/auth"))).toContain("Secure");
+    const id = auth.newSessionId();
+    expect(auth.sessionCookie(req({}, "http://127.0.0.1:3001/auth"), id)).not.toContain("Secure");
+    expect(auth.sessionCookie(req({}, "https://dash.example/auth"), id)).toContain("Secure");
+    expect(auth.clearedSessionCookie(req({}, "https://dash.example/x"))).toContain("Secure");
+    expect(auth.clearedSessionCookie(req({}))).toContain("Max-Age=0");
+  });
+
+  test("a session id is 32 random bytes, and only that shape is read back", () => {
+    const id = auth.newSessionId();
+    expect(Buffer.from(id, "base64url").length).toBe(32);
+    expect(auth.newSessionId()).not.toBe(id);
+    expect(auth.readSessionCookie(req({ cookie: `a=1; atuin_dashboard_session=${id}` }))).toBe(id);
+    expect(auth.readSessionCookie(req({ cookie: `atuin_dashboard_session_x=${id}` }))).toBeNull();
+    expect(auth.readSessionCookie(req({ cookie: "atuin_dashboard_session=short" }))).toBeNull();
+    expect(auth.readSessionCookie(req({}))).toBeNull();
+  });
+
+  test("only a keyed hash of the id is stored, never the id", () => {
+    const id = auth.newSessionId();
+    const hash = auth.sessionIdHash(id);
+    expect(hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(hash).not.toContain(id);
+    expect(auth.sessionIdHash(id)).toBe(hash);
   });
 });
 
