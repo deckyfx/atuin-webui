@@ -98,7 +98,9 @@ export async function findAtuinBin(): Promise<ResolvedBin> {
   const explicit = envConfig.ATUIN_BIN;
   if (explicit) return { path: explicit, source: "env" };
 
-  const system = Bun.which("atuin");
+  // PATH passed explicitly: Bun.which otherwise keeps the PATH the process
+  // started with and ignores later changes to it.
+  const system = Bun.which("atuin", { PATH: Bun.env.PATH ?? "" });
   if (system) return { path: system, source: "system" };
 
   const managed = managedBinPath();
@@ -255,4 +257,50 @@ async function performInstall(
 
   onProgress({ step: "installed", detail: dest });
   return { path: dest, version };
+}
+
+/** What {@link upgradeManagedAtuin} did. */
+export type ManagedUpgrade = "skipped" | "current" | "upgraded" | "failed";
+
+/** The `x.y.z` an atuin binary reports for `--version`, or null if it cannot say. */
+export async function binaryVersion(path: string): Promise<string | null> {
+  try {
+    const proc = Bun.spawn([path, "--version"], { stdout: "pipe", stderr: "ignore" });
+    const [text, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+    if (code !== 0) return null;
+    return /\b(\d+\.\d+\.\d+)\b/.exec(text)?.[1] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Replaces the dashboard's own downloaded atuin when it is not the configured
+ * ATUIN_VERSION.
+ *
+ * "Bump ATUIN_VERSION and restart to upgrade" was documented but never done:
+ * the persisted binary was reused whatever its version, so an install that
+ * first downloaded 18.23.0 kept it, and 18.23.0 cannot read records a newer
+ * client wrote -- it reports them as a wrong encryption key. Only the managed
+ * binary is touched; one supplied through ATUIN_BIN or PATH is the operator's.
+ * The client's databases and key live elsewhere and are not affected.
+ *
+ * @param install Injectable for tests.
+ */
+export async function upgradeManagedAtuin(
+  install: (version: string) => Promise<unknown> = (version) => installAtuin(version)
+): Promise<ManagedUpgrade> {
+  const bin = await findAtuinBin();
+  if (bin.source !== "managed") return "skipped";
+  const wanted = defaultAtuinVersion();
+  if ((await binaryVersion(bin.path)) === wanted) return "current";
+  try {
+    await install(wanted);
+    return "upgraded";
+  } catch (err) {
+    console.warn(
+      `Could not replace the managed atuin with ${wanted}: ${err instanceof Error ? err.message : String(err)}`
+    );
+    return "failed";
+  }
 }

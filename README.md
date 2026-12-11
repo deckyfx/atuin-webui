@@ -203,7 +203,7 @@ them with comments. Boolean flags accept `1` or `true`.
 | `ATUIN_CLIENT_DATA_DIR` | live: `~/.local/share/atuin` | The client's `history.db`, `meta.db`, `records.db` and `key`. Must end in `atuin`: the CLI is handed its parent as `XDG_DATA_HOME`. |
 | `ATUIN_CLIENT_CONFIG_DIR` | live: `~/.config/atuin` | The client's `config.toml`, handed to the CLI as `ATUIN_CONFIG_DIR`. |
 | `ATUIN_BIN` | unset | An atuin binary to use. Otherwise `atuin` on `PATH`, then one the dashboard downloaded. |
-| `ATUIN_VERSION` | `18.23.0` | The release Doctor downloads when no binary is found. |
+| `ATUIN_VERSION` | `18.25.1` | The atuin release the dashboard downloads for its own client. Changing it and restarting replaces that download (the client's history, login and key are kept); an atuin given through `ATUIN_BIN` or `PATH` is left alone. Keep it at or above your other clients' version: an older client cannot read records a newer one wrote, and reports that as a wrong encryption key. |
 
 **Sync-server admin pages (optional).** `ATUIN_SERVER_DB_PATH` (or
 `ATUIN_DB_PATH`), when set, wins outright. Otherwise, when

@@ -5,6 +5,8 @@ import { envConfig } from "./env-config";
 import { Migrator } from "./db/migrator";
 import { startupUrl, tokenPath } from "./services/auth";
 import { APP_VERSION } from "./version";
+import { upgradeManagedAtuin } from "./services/atuin-binary";
+import { AtuinCli } from "./services/atuin-cli";
 
 // Bring the dashboard's own database up to date before serving.
 //
@@ -43,6 +45,16 @@ const app = new Elysia()
   .use(apiPlugin)
   .use(appPlugin)
   .listen({ hostname: envConfig.HOST, port: envConfig.PORT });
+
+// In the background: a download must not hold up serving, and a failure only
+// leaves the previous binary in place (logged; Doctor still reports it).
+void upgradeManagedAtuin().then((outcome) => {
+  if (outcome === "upgraded") {
+    // The cached "is atuin installed" probe described the old binary.
+    AtuinCli.forgetInstalled();
+    console.log(`Updated the managed atuin client to ${envConfig.ATUIN_VERSION}.`);
+  }
+});
 
 // The token is in the URL because that is the only place the owning user
 // reliably sees it; the visit exchanges it for a cookie and drops it.

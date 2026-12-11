@@ -40,6 +40,10 @@ export function SetupGate({ children }: { children: React.ReactNode }) {
   const [password, setPassword] = useState("");
   const [key, setKey] = useState("");
   const [busy, setBusy] = useState(false);
+  /** The first sync after a successful setup login is running. */
+  const [syncing, setSyncing] = useState(false);
+  /** Why that first sync failed; shown until the user continues. */
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -97,14 +101,31 @@ export function SetupGate({ children }: { children: React.ReactNode }) {
     setError(null);
     try {
       await postJson("/api/setup/login", { username, password, key });
-      // Drop the secrets from component state immediately on success.
-      setPassword("");
-      setKey("");
-      await refresh();
     } catch (err) {
       // Covers transport failure and a non-2xx alike.
       setError(errorMessage(err, "Login request failed."));
-    } finally {
+      setBusy(false);
+      return;
+    }
+    // Drop the secrets from component state immediately on success.
+    setPassword("");
+    setKey("");
+
+    // `atuin login` only connects the client: its history.db stays empty
+    // until a sync, so the dashboard would open on zeros. Sync now, then
+    // reload the whole page so every view starts from the synced data rather
+    // than the empty state it cached.
+    setSyncing(true);
+    try {
+      await postJson("/api/sync", {});
+      window.location.reload();
+      return;
+    } catch (err) {
+      // The login stands; say why the history is not there yet (a key that
+      // cannot read this server's data is the usual cause) and continue, so
+      // the cause can be fixed and Sync pressed again.
+      setSyncError(errorMessage(err, "The sync failed."));
+      setSyncing(false);
       setBusy(false);
     }
   }
@@ -122,6 +143,36 @@ export function SetupGate({ children }: { children: React.ReactNode }) {
     } finally {
       setInstalling(false);
     }
+  }
+
+  // Logged in, but the first sync failed: said here, on its own screen,
+  // because continuing replaces this component with the (empty) dashboard.
+  // Only while signed in: a sync answered 401 means the session lapsed, and
+  // the sign-in screen below comes first.
+  if (syncError && session?.authenticated) {
+    return (
+      <div className="min-h-screen flex items-center justify-center p-8">
+        <div className="max-w-lg" role="alert">
+          <h1 className="text-2xl font-bold text-ink mb-2">Logged in, but the first sync failed</h1>
+          <p className="text-ink-muted text-sm mb-3">
+            Your history is not in the dashboard yet. Fix the cause below, then use Sync now.
+          </p>
+          <pre className="whitespace-pre-wrap break-words text-xs text-danger bg-danger-soft border border-danger/30 rounded-lg px-4 py-2 max-h-64 overflow-auto">
+            {syncError}
+          </pre>
+          <button
+            type="button"
+            onClick={() => {
+              setSyncError(null);
+              void refresh();
+            }}
+            className="mt-4 inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-brand-soft border border-brand/40 text-brand text-sm font-medium hover:brightness-110"
+          >
+            Continue to the dashboard
+          </button>
+        </div>
+      </div>
+    );
   }
 
   // Signed out with an owner to sign in as: the everyday case.
@@ -308,8 +359,13 @@ export function SetupGate({ children }: { children: React.ReactNode }) {
           className="mt-6 w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-brand-soft border border-brand/40 text-brand text-sm font-medium disabled:opacity-40 hover:brightness-110"
         >
           <LogIn size={15} />
-          {busy ? "Logging in…" : "Log in and sync"}
+          {syncing ? "Syncing your history…" : busy ? "Logging in…" : "Log in and sync"}
         </button>
+        {/* Read out: the first sync of a large history takes a while, and the
+            button text alone changes silently for screen readers. */}
+        <p className="sr-only" role="status" aria-live="polite">
+          {syncing ? "Logged in. Syncing your history; the page reloads when it is done." : ""}
+        </p>
       </form>
     </div>
   );
