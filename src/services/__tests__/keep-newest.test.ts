@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { sql } from "drizzle-orm";
 import { AtuinCli } from "../atuin-cli";
-import { atuinInstant, ExactDelete } from "../exact-delete";
+import { atuinInstant, copiesFingerprint, ExactDelete } from "../exact-delete";
 import { historyFixture, type FixtureRow } from "../../stores/__tests__/history-fixture";
 import { HistoryStore } from "../../stores/history-store";
 import type { HistoryDb } from "../../stores/history-query";
@@ -105,51 +105,209 @@ describe("ExactDelete.run with keepNewest", () => {
   });
 });
 
-describe("HistoryStore keep-newest reads", () => {
-  test("the preview counts every copy but the newest, across directories", async () => {
+describe("ExactDelete.run with keepNewest holds the confirmed scope", () => {
+  const ns = (ms: number) => BigInt(ms) * 1_000_000n;
+
+  test("a newer copy that arrived since the preview skips the command, untouched", async () => {
+    const db = history([
+      { id: "a", at: NOON - 60_000, command: "make" },
+      { id: "c", at: NOON, command: "make" },
+      { id: "n", at: NOON + 60_000, command: "make" },
+    ]);
+    const { results } = await ExactDelete.run(["make"], {
+      db,
+      keepNewest: true,
+      newest: new Map([["make", ns(NOON)]]),
+      expected: new Map([["make", 1]]),
+    });
+    expect(results[0]).toMatchObject({ ok: false, scopeChanged: true });
+    expect(live(db)).toEqual(["a", "c", "n"]);
+  });
+
+  test("an older copy that arrived since the preview skips it too", async () => {
+    const db = history([
+      { id: "a", at: NOON - 60_000, command: "make" },
+      { id: "b", at: NOON - 30_000, command: "make" },
+      { id: "c", at: NOON, command: "make" },
+    ]);
+    const { results } = await ExactDelete.run(["make"], {
+      db,
+      keepNewest: true,
+      newest: new Map([["make", ns(NOON)]]),
+      expected: new Map([["make", 1]]),
+    });
+    expect(results[0]).toMatchObject({ ok: false, scopeChanged: true });
+    expect(live(db)).toEqual(["a", "b", "c"]);
+  });
+
+  test("two copies tied for newest are refused, not reported as already gone", async () => {
+    const db = history([
+      { id: "a", at: NOON - 60_000, command: "make", cwd: "/one" },
+      { id: "b", at: NOON, command: "make", cwd: "/one" },
+      { id: "c", at: NOON, command: "make", cwd: "/two" },
+    ]);
+    const { results } = await ExactDelete.run(["make"], { db, keepNewest: true });
+    expect(results[0]?.ok).toBe(false);
+    expect(results[0]?.message).toMatch(/share the newest/);
+    expect(live(db)).toEqual(["a", "b", "c"]);
+  });
+
+  test("a tie with nothing older is refused as well", async () => {
+    const db = history([
+      { id: "b", at: NOON, command: "make", cwd: "/one" },
+      { id: "c", at: NOON, command: "make", cwd: "/two" },
+    ]);
+    const { results } = await ExactDelete.run(["make"], { db, keepNewest: true });
+    expect(results[0]?.ok).toBe(false);
+  });
+});
+
+describe("HistoryStore.keepNewestPlan", () => {
+  test("plans every repeated command with the newest copy and the count to remove", async () => {
     const db = historyFixture(
       [
-        { id: "a", at: NOON - 2, command: "make", cwd: "/one" },
-        { id: "b", at: NOON - 1, command: "make", cwd: "/two" },
+        { id: "a", at: NOON - 2_000, command: "make", cwd: "/one" },
+        { id: "b", at: NOON - 1_000, command: "make", cwd: "/two" },
         { id: "c", at: NOON, command: "make", cwd: "/three" },
-        { id: "d", at: NOON, command: "ls", cwd: "/one" },
-        { id: "e", at: NOON + 1, command: "ls", cwd: "/two" },
+        { id: "d", at: NOON - 5_000, command: "ls", cwd: "/one" },
+        { id: "e", at: NOON + 1_000, command: "ls", cwd: "/two" },
         { id: "f", at: NOON, command: "once" },
       ],
       true
     );
-    const preview = await HistoryStore.keepNewestPreview(10, db);
-    expect(preview.removable).toBe(3);
-    expect(preview.commands).toBe(2);
-    expect(preview.sample[0]).toEqual({ command: "make", copies: 3 });
+    const plan = await HistoryStore.keepNewestPlan(db);
+    expect(plan.plan).toEqual([
+      { command: "ls", newest: String(BigInt(NOON + 1_000) * 1_000_000n), older: 1, olderCopies: copiesFingerprint(["d"]) },
+      { command: "make", newest: String(BigInt(NOON) * 1_000_000n), older: 2, olderCopies: copiesFingerprint(["a", "b"]) },
+    ]);
+    expect(plan.removable).toBe(3);
+    expect(plan.commands).toBe(2);
+    expect(plan.excluded).toEqual({ sameSecond: { commands: 0, copies: 0 }, overmatch: { commands: 0, copies: 0 } });
   });
 
-  test("the command list leaves out single copies and commands that would overmatch", async () => {
-    const db = historyFixture(
-      [
-        { id: "a", at: NOON - 1, command: "make" },
-        { id: "b", at: NOON, command: "make" },
-        { id: "c", at: NOON - 1, command: "ls" },
-        { id: "d", at: NOON, command: "ls" },
-        { id: "e", at: NOON, command: "lsof" },
-        { id: "f", at: NOON, command: "once" },
-      ],
-      true
-    );
-    expect((await HistoryStore.keepNewestCommands(100, db)).commands).toEqual(["make"]);
-  });
-
-  test("the command list leaves out a command whose older copy shares the newest one's second", async () => {
+  test("leaves out, and counts, commands whose older copy shares the newest one's second, or ties it", async () => {
     const db = historyFixture(
       [
         { id: "a", at: NOON - 60_000, command: "make" },
         { id: "b", at: NOON + 200, command: "make" },
         { id: "c", at: NOON + 500, command: "make" },
-        { id: "d", at: NOON - 1_000, command: "ls" },
-        { id: "e", at: NOON + 500, command: "ls" },
+        { id: "d", at: NOON, command: "git status", cwd: "/one" },
+        { id: "e", at: NOON, command: "git status", cwd: "/two" },
+        { id: "f", at: NOON - 1_000, command: "ls" },
+        { id: "g", at: NOON + 500, command: "ls" },
       ],
       true
     );
-    expect((await HistoryStore.keepNewestCommands(100, db)).commands).toEqual(["ls"]);
+    const plan = await HistoryStore.keepNewestPlan(db);
+    expect(plan.plan.map((p) => p.command)).toEqual(["ls"]);
+    expect(plan.removable).toBe(1);
+    expect(plan.excluded.sameSecond).toEqual({ commands: 2, copies: 3 });
+  });
+
+  test("a longer command older than the newest copy blocks it; one recorded after does not", async () => {
+    const db = historyFixture(
+      [
+        { id: "a", at: NOON - 60_000, command: "make" },
+        { id: "b", at: NOON, command: "make" },
+        { id: "c", at: NOON + 1_000, command: "make install" },
+        { id: "d", at: NOON - 60_000, command: "ls" },
+        { id: "e", at: NOON, command: "ls" },
+        { id: "f", at: NOON - 30_000, command: "ls -la" },
+        { id: "g", at: NOON - 60_000, command: "Cargo" },
+        { id: "h", at: NOON, command: "Cargo" },
+        { id: "i", at: NOON - 30_000, command: "cargo build" },
+      ],
+      true
+    );
+    const plan = await HistoryStore.keepNewestPlan(db);
+    expect(plan.plan.map((p) => p.command)).toEqual(["make"]);
+    // `ls -la` by the cheap byte-prefix check; `cargo build` only by atuin's
+    // case-insensitive LIKE, which the plan checks exactly as the delete will.
+    expect(plan.excluded.overmatch).toEqual({ commands: 2, copies: 2 });
+  });
+
+  test("what it plans, ExactDelete deletes, keeping each newest copy", async () => {
+    const db = history([
+      { id: "a", at: NOON - 2_000, command: "make", cwd: "/one" },
+      { id: "b", at: NOON - 1_000, command: "make", cwd: "/two", hostname: "other:u" },
+      { id: "c", at: NOON, command: "make", cwd: "/three" },
+      { id: "d", at: NOON - 5_000, command: "ls" },
+      { id: "e", at: NOON + 1_000, command: "ls" },
+    ]);
+    const { plan } = await HistoryStore.keepNewestPlan(db);
+    const { results, removedRows } = await ExactDelete.run(
+      plan.map((p) => p.command),
+      {
+        db,
+        keepNewest: true,
+        newest: new Map(plan.map((p) => [p.command, BigInt(p.newest)])),
+        expected: new Map(plan.map((p) => [p.command, p.older])),
+      }
+    );
+    expect(results.every((r) => r.ok)).toBe(true);
+    expect(removedRows).toBe(3);
+    expect(live(db)).toEqual(["c", "e"]);
+  });
+});
+
+describe("review scenarios: keep-newest confirmation", () => {
+  /** The run options a page builds from a plan. */
+  const confirmed = (plan: Awaited<ReturnType<typeof HistoryStore.keepNewestPlan>>["plan"]) => ({
+    keepNewest: true,
+    newest: new Map(plan.map((p) => [p.command, BigInt(p.newest)])),
+    expected: new Map(plan.map((p) => [p.command, p.older])),
+    olderCopies: new Map(plan.map((p) => [p.command, p.olderCopies])),
+  });
+
+  test("an older copy swapped for another (A/B to B/D, same newest, same count) is not deleted", async () => {
+    const db = history([
+      { id: "a", at: NOON - 60_000, command: "make" },
+      { id: "b", at: NOON - 30_000, command: "make" },
+      { id: "n", at: NOON, command: "make" },
+    ]);
+    const { plan } = await HistoryStore.keepNewestPlan(db);
+    // A sync tombstones A and brings in D, also older than the newest.
+    db.run(sql`update history set deleted_at = 1 where id = 'a'`);
+    db.run(sql`insert into history (id, timestamp, duration, exit, command, cwd, session, hostname, author_kind)
+               values ('d', ${BigInt(NOON - 45_000) * 1_000_000n}, 1, 0, 'make', '/d', 's', 'box:u', 1)`);
+    const { results } = await ExactDelete.run(["make"], { db, ...confirmed(plan) });
+    expect(results[0]).toMatchObject({ ok: false, scopeChanged: true });
+    expect(live(db)).toEqual(["b", "d", "n"]);
+  });
+
+  test("expected is the older-copy count: two older copies in separate seconds and the newest remove exactly two", async () => {
+    const db = history([
+      { id: "a", at: NOON - 2_000, command: "make" },
+      { id: "b", at: NOON - 1_000, command: "make" },
+      { id: "n", at: NOON, command: "make" },
+    ]);
+    const { plan } = await HistoryStore.keepNewestPlan(db);
+    expect(plan[0]?.older).toBe(2);
+    const { results, removedRows } = await ExactDelete.run(["make"], { db, ...confirmed(plan) });
+    expect(results[0]).toMatchObject({ ok: true, removed: 2 });
+    expect(removedRows).toBe(2);
+    expect(live(db)).toEqual(["n"]);
+  });
+
+  test("the preview's work cap counts scope checks, accepted or not", async () => {
+    // Each `cmdN` is blocked only by a case variant `CMDN …`, which the cheap
+    // byte-prefix check cannot see: every one needs the full scope check.
+    const rows: FixtureRow[] = [];
+    for (let i = 0; i < 6; i++) {
+      rows.push({ id: `o${i}`, at: NOON - 60_000, command: `cmd${i}` });
+      rows.push({ id: `n${i}`, at: NOON, command: `cmd${i}` });
+      rows.push({ id: `v${i}`, at: NOON - 30_000, command: `CMD${i} --x` });
+    }
+    const db = historyFixture(rows, true);
+    const scope = spyOn(ExactDelete, "scope");
+    try {
+      const plan = await HistoryStore.keepNewestPlan(db, 2);
+      expect(scope).toHaveBeenCalledTimes(2);
+      expect(plan.plan).toEqual([]);
+      expect(plan.excluded.overmatch.commands).toBe(2);
+      expect(plan.remaining).toBe(4);
+    } finally {
+      scope.mockRestore();
+    }
   });
 });

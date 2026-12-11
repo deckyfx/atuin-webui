@@ -136,6 +136,13 @@ export const ownerProfile = sqliteTable("owner_profile", {
   displayName: text("display_name").notNull().default(""),
   /** Empty means no avatar image, only an initial. */
   email: text("email").notNull().default(""),
+  /**
+   * The owner who saved it. A profile is that person's: shown only while
+   * they are still the owner, and deleted when the owner changes
+   * (OwnerStore.set). Null on a row saved before this was recorded, which no
+   * owner is shown.
+   */
+  owner: text("owner"),
   /** Epoch milliseconds. */
   updatedAt: integer("updated_at").notNull(),
 });

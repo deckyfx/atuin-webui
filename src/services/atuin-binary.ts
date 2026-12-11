@@ -262,13 +262,20 @@ async function performInstall(
 /** What {@link upgradeManagedAtuin} did. */
 export type ManagedUpgrade = "skipped" | "current" | "upgraded" | "failed";
 
-/** The `x.y.z` an atuin binary reports for `--version`, or null if it cannot say. */
+/**
+ * The release an atuin binary reports for `--version` (`atuin 18.25.1 (sha)`),
+ * prerelease suffix included (`18.25.0-beta.1`), or null if it cannot say.
+ * The suffix matters: compared without it, a beta looked like its stable
+ * release, and a beta pin never matched the beta it installed, so every
+ * start downloaded it again.
+ */
 export async function binaryVersion(path: string): Promise<string | null> {
   try {
     const proc = Bun.spawn([path, "--version"], { stdout: "pipe", stderr: "ignore" });
     const [text, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
     if (code !== 0) return null;
-    return /\b(\d+\.\d+\.\d+)\b/.exec(text)?.[1] ?? null;
+    // The same shape performInstall accepts for a pin, ended by whitespace.
+    return /(?:^|\s)v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?=\s|$)/m.exec(text)?.[1] ?? null;
   } catch {
     return null;
   }

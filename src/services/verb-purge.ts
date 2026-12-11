@@ -58,13 +58,60 @@ export class VerbPurge {
   }
 
   /**
-   * Purges `verb`: the arguments first, then -- only if that succeeded -- the
-   * bare verb. Never throws; a failure is in the result.
+   * How many bare copies of each verb a purge of `verbs` deletes: the bare
+   * half of {@link preview}, for every verb, read before anything is deleted.
+   * 0 means the bare copies stay. Keyed by the trimmed verb.
    *
-   * The bare half is checked after the first delete, against history as it
-   * then is: before it, every `verb …` row would count as an overmatch.
+   * Read up front, for the whole batch, because the batch's own deletes
+   * change the answer: purging `lsof` removes what blocked the bare `ls`, and
+   * a per-verb decision would then delete a bare `ls` the preview said would
+   * stay -- or not, depending only on the order the verbs were picked in.
+   *
+   * @throws HistoryUnavailableError when history.db cannot be opened.
    */
-  static async run(verb: string, db: HistoryDb = getHistoryDb()): Promise<VerbPurgeResult> {
+  static async plan(verbs: readonly string[], db: HistoryDb = getHistoryDb()): Promise<Map<string, number>> {
+    const plan = new Map<string, number>();
+    for (const verb of verbs) {
+      const name = verb.trim();
+      const bare = await ExactDelete.bareVerbScope(name, db);
+      plan.set(name, bare.overmatches === 0 ? bare.matched : 0);
+    }
+    return plan;
+  }
+
+  /**
+   * Purges each verb in turn, holding every bare half to a decision made
+   * before the first delete: `bare` when the caller confirmed one from a
+   * preview, else {@link plan}. Never throws; failures are in the results.
+   */
+  static async runAll(
+    verbs: readonly string[],
+    options: { db?: HistoryDb; bare?: ReadonlyMap<string, number> } = {}
+  ): Promise<VerbPurgeResult[]> {
+    let plan: ReadonlyMap<string, number>;
+    try {
+      plan = options.bare ?? (await this.plan(verbs, options.db ?? getHistoryDb()));
+    } catch (err) {
+      const message = `Skipped: could not read history.db. ${err instanceof Error ? err.message : ""}`.trim();
+      return verbs.map((verb) => ({ verb, ok: false, removed: 0, bareRemoved: 0, bareKept: 0, message }));
+    }
+    const results: VerbPurgeResult[] = [];
+    for (const verb of verbs) {
+      results.push(await this.run(verb, plan.get(verb.trim()) ?? 0, options.db));
+    }
+    return results;
+  }
+
+  /**
+   * Purges `verb`: the arguments, then -- only if that succeeded and
+   * `bare` is not 0 -- exactly `bare` bare copies. Never throws.
+   *
+   * `bare` is the decision the purge was confirmed with (see {@link runAll}).
+   * The bare delete goes through ExactDelete with it as the expected count,
+   * so a bare copy that arrived since, or a neighbour that now blocks it,
+   * refuses the bare half instead of widening or quietly shrinking it.
+   */
+  static async run(verb: string, bare: number, db?: HistoryDb): Promise<VerbPurgeResult> {
     const failed = (message: string, removed = 0): VerbPurgeResult => ({
       verb,
       ok: false,
@@ -76,7 +123,9 @@ export class VerbPurge {
 
     let name: string;
     let withArgs: number;
+    let history: HistoryDb;
     try {
+      history = db ?? getHistoryDb();
       const preview = await AtuinCli.previewVerb(verb);
       name = preview.verb;
       withArgs = preview.total;
@@ -84,28 +133,37 @@ export class VerbPurge {
       return failed(`Skipped: could not preview scope. ${err instanceof Error ? err.message : ""}`.trim());
     }
 
-    const res = await AtuinCli.deleteVerb(name);
+    let res: Awaited<ReturnType<typeof AtuinCli.deleteVerb>>;
+    try {
+      res = await AtuinCli.deleteVerb(name);
+    } catch (err) {
+      // Not expected (the CLI wrapper reports failures as results), but a
+      // rejection here must not take the batch's completed verbs with it:
+      // runAll's results are what the audit log records. Whether atuin ran
+      // at all is unknown, so the message says so.
+      return failed(
+        `The delete raised before reporting; atuin may or may not have run. ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
     if (!res.ok) return failed((res.stderr || "").trim() || `atuin exited ${res.exitCode}.`);
     const removedWithArgs = res.nothingMatched ? 0 : withArgs;
 
-    let bare: { matched: number; overmatches: number };
-    try {
-      bare = await ExactDelete.scope(name, db);
-    } catch (err) {
-      return failed(
-        `Removed ${removedWithArgs} with arguments; could not check the bare command. ${
-          err instanceof Error ? err.message : ""
-        }`.trim(),
-        removedWithArgs
-      );
-    }
-    if (bare.matched === 0 || bare.overmatches > 0) {
-      // Nothing bare, or a neighbour that an exact delete would take too:
-      // the bare copies stay, which is the purge's stated scope, not a failure.
-      return { verb: name, ok: true, removed: removedWithArgs, bareRemoved: 0, bareKept: bare.matched };
+    if (bare === 0) {
+      // Confirmed to stay. Counted for the report only; a failure to count
+      // is not a failure of the purge.
+      let kept = 0;
+      try {
+        kept = (await ExactDelete.scope(name, history)).matched;
+      } catch {
+        // Unknown; reported as 0 kept.
+      }
+      return { verb: name, ok: true, removed: removedWithArgs, bareRemoved: 0, bareKept: kept };
     }
 
-    const { results, removedRows } = await ExactDelete.run([name], { db });
+    const { results, removedRows } = await ExactDelete.run([name], {
+      db: history,
+      expected: new Map([[name, bare]]),
+    });
     const outcome = results[0];
     if (!outcome?.ok) {
       return failed(

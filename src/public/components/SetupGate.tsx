@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { LogIn, KeyRound, Download } from "lucide-react";
 import { getJson, postJson, errorMessage, SESSION_LOST_EVENT } from "../lib/http";
+import { useProfileStore } from "../stores/profile-store";
 import { SignInForm } from "./SignInForm";
 
 interface SetupStatus {
@@ -177,7 +178,15 @@ export function SetupGate({ children }: { children: React.ReactNode }) {
 
   // Signed out with an owner to sign in as: the everyday case.
   if (session && !session.authenticated && session.mode === "login" && !loadError) {
-    return <SignInForm onSignedIn={() => void refresh({ authenticated: true, mode: "login" })} />;
+    return (
+      <SignInForm
+        onSignedIn={() => {
+          // A new sign-in may be a new owner: nothing cached from before it counts.
+          useProfileStore.getState().reset();
+          void refresh({ authenticated: true, mode: "login" });
+        }}
+      />
+    );
   }
 
   // Signed out before there is an owner: the app shell loads for anyone, but

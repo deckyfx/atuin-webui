@@ -8,6 +8,7 @@ import { categoriesFor, type ResolvedCategory } from "../lib/categories";
 import { InsightsStore } from "./insights-store";
 import type { HistoryDb } from "./history-query";
 import { clusterNearDuplicates } from "../lib/similarity";
+import { ExactDelete } from "../services/exact-delete";
 
 export type { HistoryQuery, HistoryListPage as HistoryPage } from "./history-query";
 
@@ -59,6 +60,32 @@ function deletableCommand(command: SQL): SQL {
         and ext.command like replace(${command}, '*', '%') || '%'
         and ext.command != ${command}
     )`;
+}
+
+/**
+ * Most commands one "keep one per command" plan checks and lists. Each costs
+ * a full-table read (ExactDelete.scope): ~25ms on a 100,000-row history.db,
+ * so 500 keeps a preview near ten seconds there and about one on a typical
+ * one. Deleting them takes several minutes anyway; a larger cleanup is a
+ * second run.
+ */
+export const KEEP_NEWEST_PLAN_MAX = 500;
+
+/** See HistoryStore.keepNewestPlan. */
+export interface KeepNewestPlan {
+  /**
+   * In command order. `newest` is atuin's nanosecond timestamp, as text;
+   * `olderCopies` fingerprints which copies go (ExactDelete's copiesFingerprint).
+   */
+  plan: Array<{ command: string; newest: string; older: number; olderCopies: string }>;
+  /** Commands in the plan. */
+  commands: number;
+  /** Older copies the plan removes. */
+  removable: number;
+  /** Repeated commands the delete would refuse, by reason, with their older copies. */
+  excluded: Record<"sameSecond" | "overmatch", { commands: number; copies: number }>;
+  /** Eligible commands past the plan's cap, for a later run. */
+  remaining: number;
 }
 
 /** Reads over the atuin client's plaintext history. Read-only by design. */
@@ -331,70 +358,90 @@ export class HistoryStore {
   }
 
   /**
-   * What "keep one per command" would remove: every live copy of a command
-   * older than its newest one, wherever and on whichever machine it ran.
-   * Unlike dedup, which only merges copies sharing a directory and host.
+   * The plan for "keep one per command": for each repeated command, the
+   * newest live copy to keep and how many older copies go. Every copy of a
+   * command older than its newest one, wherever and on whichever machine it
+   * ran -- unlike dedup, which only merges copies sharing a directory and
+   * host.
    *
-   * Indicative, like the category counts: a command whose delete would also
-   * reach a longer command, or whose older copies share the newest one's
-   * second (see ExactDelete.run), is refused when its turn comes.
-   */
-  static async keepNewestPreview(
-    sampleSize = 10,
-    db: HistoryDb = getHistoryDb()
-  ): Promise<{ removable: number; commands: number; sample: Array<{ command: string; copies: number }> }> {
-    const repeated = db
-      .select({ command: clientHistory.command, copies: count().as("copies") })
-      .from(clientHistory)
-      .where(this.liveOnly())
-      .groupBy(clientHistory.command)
-      .having(sql`count(*) > 1`)
-      .as("repeated");
-    const [agg] = await db
-      .select({
-        removable: sql<number>`coalesce(sum(${repeated.copies} - 1), 0)`,
-        commands: sql<number>`count(*)`,
-      })
-      .from(repeated);
-    const sample = await db
-      .select({ command: repeated.command, copies: repeated.copies })
-      .from(repeated)
-      .orderBy(desc(repeated.copies))
-      .limit(sampleSize);
-    return { removable: agg?.removable ?? 0, commands: agg?.commands ?? 0, sample };
-  }
-
-  /**
-   * The next commands for "keep one per command": repeated, and deletable by
-   * exact match (see deletableCommand). Grouped before the deletable check,
-   * so it runs once per command rather than once per copy.
+   * The plan is what the purge is confirmed against and then held to: the
+   * page sends each entry back with its batch, and ExactDelete skips a
+   * command whose newest copy or older count moved since. So nothing
+   * outside the plan is ever deleted, however history changes meanwhile.
    *
-   * Also left out: a command with an older copy in the same second as its
-   * newest. atuin's `--before` counts whole seconds, so ExactDelete refuses
-   * it (see its `keepNewest`); listed, it would come back at the head of
-   * every page until a page held nothing else and the purge stopped there.
+   * Left out, and counted, are the commands the delete would refuse:
+   * - `sameSecond`: an older copy in the newest copy's second, or tied with
+   *   it. atuin's `--before` counts whole seconds (see atuinInstant), so it
+   *   cannot keep the newest alone.
+   * - `overmatch`: atuin's prefix delete, bounded to before the newest copy,
+   *   would also reach a longer command (or a case or wildcard variant)
+   *   recorded before it. Checked with ExactDelete.scope itself, the check
+   *   the delete repeats, so the plan and the delete cannot disagree. A
+   *   longer command recorded after the newest copy is out of the delete's
+   *   reach and blocks nothing.
+   *
+   * The overmatch check reads the whole table per command (no index serves
+   * atuin's LIKE), so at most `max` commands get it, planned or refused; the
+   * rest are counted in `remaining` for a later run.
    */
-  static async keepNewestCommands(
-    limit: number,
-    db: HistoryDb = getHistoryDb()
-  ): Promise<{ commands: string[]; distinct: number }> {
-    const rows = db.all<{ command: string }>(sql`
-      select d.command as command
+  static async keepNewestPlan(
+    db: HistoryDb = getHistoryDb(),
+    max = KEEP_NEWEST_PLAN_MAX
+  ): Promise<KeepNewestPlan> {
+    // One row per repeated command, with the two checks an index answers:
+    // whether the newest copy has its second to itself, and whether a
+    // longer command extends this one byte for byte before it.
+    const groups = db.all<{ command: string; newest: string; older: number; separable: number; extended: number }>(sql`
+      select d.command as command, cast(d.newest as text) as newest, d.copies - 1 as older,
+        (select count(*) from history s
+          where s.command = d.command and s.deleted_at is null
+            and s.timestamp >= d.newest - d.newest % 1000000000) = 1 as separable,
+        exists (select 1 from history ext
+          where ext.command > d.command and ext.command < d.command || cast(x'ff' as text)
+            and ext.deleted_at is null and ext.timestamp < d.newest) as extended
       from (
-        select command, max(timestamp) as newest from history where deleted_at is null
+        select command, max(timestamp) as newest, count(*) as copies
+        from history where deleted_at is null
         group by command having count(*) > 1
       ) d
-      where not exists (
-          select 1 from history s
-          where s.command = d.command and s.deleted_at is null
-            and s.timestamp < d.newest
-            and s.timestamp >= d.newest - d.newest % 1000000000
-        )
-        and ${deletableCommand(sql.raw("d.command"))}
-      limit ${limit}
     `);
-    const { commands } = await this.keepNewestPreview(0, db);
-    return { commands: rows.map((r) => r.command), distinct: commands };
+
+    const excluded = { sameSecond: { commands: 0, copies: 0 }, overmatch: { commands: 0, copies: 0 } };
+    const exclude = (why: keyof typeof excluded, older: number) => {
+      excluded[why].commands += 1;
+      excluded[why].copies += older;
+    };
+    const plan: KeepNewestPlan["plan"] = [];
+    let remaining = 0;
+    // Scope checks made, accepted or not: the cap bounds the work, and
+    // commands refused by the full check (a case variant the cheap one
+    // cannot see) cost as much as accepted ones.
+    let checked = 0;
+    for (const g of groups) {
+      if (!g.separable) exclude("sameSecond", g.older);
+      else if (g.extended) exclude("overmatch", g.older);
+      else if (checked >= max) remaining += 1;
+      else {
+        checked += 1;
+        const newest = BigInt(g.newest);
+        const scope = await ExactDelete.scope(g.command, db, newest);
+        if (scope.overmatches > 0) exclude("overmatch", g.older);
+        else
+          plan.push({
+            command: g.command,
+            newest: g.newest,
+            older: scope.matched,
+            olderCopies: await ExactDelete.olderCopies(g.command, newest, db),
+          });
+      }
+    }
+    return {
+      plan,
+      commands: plan.length,
+      removable: plan.reduce((n, p) => n + p.older, 0),
+      excluded,
+      remaining,
+    };
   }
 
   /** A few examples of what a category holds, so a purge can be inspected. */

@@ -13,7 +13,7 @@ interface AuditRow {
   sample: string | null;
   status: "pending" | "succeeded" | "failed";
   output: string | null;
-  /** "owner", "token" or "key:<name>"; null on rows from before it was recorded. */
+  /** "owner", "token" or "key:<id>:<name>"; null on rows from before it was recorded. */
   actor: string | null;
   createdAt: string;
 }
@@ -23,6 +23,9 @@ function describeActor(actor: string | null): string {
   if (actor === null) return "unknown";
   if (actor === "owner") return "you (browser)";
   if (actor === "token") return "setup token";
+  // "key:<id>:<name>"; rows written before the id was recorded are "key:<name>".
+  const key = /^key:(\d+):([\s\S]*)$/.exec(actor);
+  if (key) return `API key "${key[2]}" (#${key[1]})`;
   if (actor.startsWith("key:")) return `API key "${actor.slice(4)}"`;
   return actor;
 }

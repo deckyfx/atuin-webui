@@ -4,6 +4,7 @@ import {
   apiKeys,
   dashboardOwner,
   dashboardSessions,
+  ownerProfile,
   type DashboardOwnerRow,
   type DashboardSessionRow,
 } from "../db/app-schema";
@@ -33,7 +34,8 @@ export class OwnerStore {
    *   recorded one after a spell in setup mode alike.
    *
    * A refresh for the same account (the client re-logged in) keeps the
-   * sessions granted to that account. API keys are revoked by the same rule.
+   * sessions granted to that account. API keys are revoked by the same rule,
+   * and a change of account also deletes the saved profile.
    *
    * @param clientSessionHash SHA-256 of the client's session token the
    *   owner was established from; see the schema.
@@ -53,6 +55,8 @@ export class OwnerStore {
       if (previous && previous.username.toLowerCase() !== username.toLowerCase()) {
         tx.delete(dashboardSessions).run();
         tx.update(apiKeys).set({ revokedAt: now }).where(liveKeys).run();
+        // The saved name and email were the previous owner's.
+        tx.delete(ownerProfile).run();
       } else {
         tx.delete(dashboardSessions).where(isNull(dashboardSessions.owner)).run();
         tx.update(apiKeys).set({ revokedAt: now }).where(and(liveKeys, isNull(apiKeys.owner))).run();

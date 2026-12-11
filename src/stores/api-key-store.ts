@@ -3,15 +3,29 @@ import { getAppDb } from "../db/app";
 import { apiKeys, type ApiKeyRow } from "../db/app-schema";
 
 /** A new key's row, before the database assigns its id. */
-export type NewApiKey = Pick<ApiKeyRow, "name" | "keyHash" | "prefix" | "owner" | "createdAt">;
+export type NewApiKey = Pick<ApiKeyRow, "name" | "keyHash" | "prefix" | "createdAt"> & { owner: string };
 
 /** Persistence for API keys. Keys arrive already hashed; policy lives in services/api-keys. */
 export class ApiKeyStore {
-  /** Stores a key and returns its row. */
-  static create(key: NewApiKey): ApiKeyRow {
-    const row = getAppDb().insert(apiKeys).values(key).returning().get();
-    if (!row) throw new Error("API key insert returned no row.");
-    return row;
+  /**
+   * Stores a key if `check` still passes, in one IMMEDIATE transaction: the
+   * write lock is taken before `check` reads, so an owner hand-over
+   * (OwnerStore.set) from this or another process lands wholly before or
+   * wholly after it, never between the check and the insert. `check` reads
+   * through getAppDb(), the same connection, so it sees the transaction.
+   *
+   * @returns The row, or null when `check` failed and nothing was written.
+   */
+  static createIf(key: NewApiKey, check: () => boolean): ApiKeyRow | null {
+    return getAppDb().transaction(
+      (tx) => {
+        if (!check()) return null;
+        const row = tx.insert(apiKeys).values(key).returning().get();
+        if (!row) throw new Error("API key insert returned no row.");
+        return row;
+      },
+      { behavior: "immediate" }
+    );
   }
 
   /** Every key, newest first, revoked ones included. */
@@ -25,6 +39,15 @@ export class ApiKeyStore {
       .select()
       .from(apiKeys)
       .where(and(eq(apiKeys.keyHash, keyHash), isNull(apiKeys.revokedAt)))
+      .get();
+  }
+
+  /** The unrevoked key with this id, if any. */
+  static findLiveById(id: number): ApiKeyRow | undefined {
+    return getAppDb()
+      .select()
+      .from(apiKeys)
+      .where(and(eq(apiKeys.id, id), isNull(apiKeys.revokedAt)))
       .get();
   }
 

@@ -46,6 +46,14 @@ export interface Category {
   predicate: string | ((shape: HistoryShape) => string | null);
   purge: Purge;
   /**
+   * A rule over rows that every live copy of a command must meet for the
+   * command to be deleted as part of this category, checked again right
+   * before each delete (ExactDelete.run's `everyCopy`). For a category
+   * defined by who ran a command: listing it was true when listed, and the
+   * owner may have typed it since. Resolved like {@link predicate}.
+   */
+  copyPredicate?: (shape: HistoryShape) => string | null;
+  /**
    * A second, broader way to purge the same kind of noise, offered beside
    * the main one with its own preview and cost.
    */
@@ -64,8 +72,9 @@ export interface HistoryShape {
 }
 
 /** A category whose predicate is settled for one history.db. */
-export interface ResolvedCategory extends Omit<Category, "predicate"> {
+export interface ResolvedCategory extends Omit<Category, "predicate" | "copyPredicate"> {
   predicate: string;
+  copyPredicate?: string;
 }
 
 /**
@@ -75,7 +84,10 @@ export interface ResolvedCategory extends Omit<Category, "predicate"> {
 export function categoriesFor(shape: HistoryShape): ResolvedCategory[] {
   return CATEGORIES.flatMap((c) => {
     const predicate = typeof c.predicate === "string" ? c.predicate : c.predicate(shape);
-    return predicate === null ? [] : [{ ...c, predicate }];
+    if (predicate === null) return [];
+    const { copyPredicate: copyRule, ...rest } = c;
+    const copyPredicate = copyRule?.(shape) ?? undefined;
+    return [{ ...rest, predicate, ...(copyPredicate ? { copyPredicate } : {}) }];
   });
 }
 
@@ -127,6 +139,7 @@ export const CATEGORIES: Category[] = [
       "Little — you never typed these. Overlaps Agent scratchpad: its rows are " +
       "counted there, not here, but purging this removes them too.",
     predicate: ({ agentBasis }) => (agentBasis === null ? null : agentOnlyPredicate(agentBasis)),
+    copyPredicate: ({ agentBasis }) => (agentBasis === null ? null : agentPredicate(agentBasis)),
     purge: { kind: "exact" },
   },
   {

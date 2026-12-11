@@ -73,6 +73,7 @@ export function PrunePage() {
     unique: number;
     bare: number;
     bareKept: number;
+    perVerb: Array<{ verb: string; bare: number }>;
   } | null>(null);
   const [verbConfirming, setVerbConfirming] = useState(false);
   const [dedupConfirming, setDedupConfirming] = useState(false);
@@ -185,7 +186,13 @@ export function PrunePage() {
     const seq = ++previewSeq.current;
     try {
       const taken = [...picked];
-      const preview = await postJson<{ total: number; unique: number; bare: number; bareKept: number }>(
+      const preview = await postJson<{
+        total: number;
+        unique: number;
+        bare: number;
+        bareKept: number;
+        perVerb: Array<{ verb: string; bare: number }>;
+      }>(
         "/api/prune/preview-verbs",
         { verbs: taken },
         // Every field the confirm renders: validating `total` alone let the
@@ -213,7 +220,12 @@ export function PrunePage() {
       const body = await postJson<{
         removed: number;
         results?: Array<{ ok: boolean }>;
-      }>("/api/prune/execute-verbs", { verbs: previewedVerbs });
+      }>("/api/prune/execute-verbs", {
+        verbs: previewedVerbs,
+        // The bare copies the confirmation counted, per verb: the server
+        // deletes those and no more, and refuses a verb whose count moved.
+        expected: (verbPreview?.perVerb ?? []).map((p) => ({ verb: p.verb, bare: p.bare })),
+      });
       const failed = (body.results ?? []).filter((r: { ok: boolean }) => !r.ok);
       setResult(
         failed.length

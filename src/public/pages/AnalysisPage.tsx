@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ChartPie, Trash2, Eye, AlertTriangle, X, Info } from "lucide-react";
 import { Card, Skeleton } from "../components/Card";
-import { getJson, postJson, errorMessage, hasNumber } from "../lib/http";
+import { getJson, postJson, errorMessage, hasNumber, HttpError } from "../lib/http";
 import { useToastStore, type ToastKind } from "../stores/toast-store";
 
 interface Category {
@@ -17,12 +17,27 @@ interface Category {
   alternative?: { kind: "keep-newest"; label: string; cost: string };
 }
 
-/** What "keep one per command" would remove, from its preview. */
+/** One planned command of "keep one per command": its newest copy and how many older ones go. */
+interface KeepNewestEntry {
+  command: string;
+  /** atuin's nanosecond timestamp, as text. */
+  newest: string;
+  older: number;
+  /** Which older copies go, fingerprinted; sent back so only those do. */
+  olderCopies: string;
+}
+
+/** The plan GET /api/history/keep-newest/preview answers, which the purge is held to. */
 interface KeepNewestPreview {
+  plan: KeepNewestEntry[];
   removable: number;
   commands: number;
-  sample: Array<{ command: string; copies: number }>;
+  excluded: Record<"sameSecond" | "overmatch", { commands: number; copies: number }>;
+  remaining: number;
 }
+
+/** Commands per keep-newest request: progress shows between requests. */
+const KEEP_NEWEST_BATCH = 50;
 
 interface FuzzyResult {
   threshold: number;
@@ -203,9 +218,12 @@ export function AnalysisPage() {
       } else if (c.mechanism === "exact") {
         // Deleted in batches of distinct commands: atuin cannot match "is
         // multi-line", so each command goes individually.
+        // The category goes along, so the server re-checks its per-copy rule
+        // (Agent-run: no copy a person typed) right before each delete.
         ({ removed, halted } = await exactLoop(
           `/api/history/analysis/${c.id}/commands?limit=50`,
-          "/api/history/delete-batch"
+          "/api/history/delete-batch",
+          c.id
         ));
       }
 
@@ -226,7 +244,11 @@ export function AnalysisPage() {
    * Smaller batches than the cap: progress is only visible between requests,
    * and a 200-command batch left the UI silent for minutes.
    */
-  async function exactLoop(listUrl: string, deleteUrl: string): Promise<{ removed: number; halted: boolean }> {
+  async function exactLoop(
+    listUrl: string,
+    deleteUrl: string,
+    category: string
+  ): Promise<{ removed: number; halted: boolean }> {
     cancelRef.current = false;
     let removed = 0;
     let previous: string[] | null = null;
@@ -238,7 +260,7 @@ export function AnalysisPage() {
       const batch = await getJson<{ commands: string[]; distinct: number }>(listUrl);
       if (batch.commands.length === 0) return { removed, halted: false };
       setProgress(`${removed.toLocaleString()} removed · ${batch.distinct.toLocaleString()} distinct left`);
-      const body = await postJson<BatchBody>(deleteUrl, { commands: batch.commands });
+      const body = await postJson<BatchBody>(deleteUrl, { commands: batch.commands, category });
       removed += body.deleted ?? 0;
       // Every command in the batch refused means the remainder cannot be
       // removed either — stop rather than re-fetch the same head forever.
@@ -258,7 +280,7 @@ export function AnalysisPage() {
     try {
       setKeepNewest(
         await getJson<KeepNewestPreview>("/api/history/keep-newest/preview", {
-          expect: hasNumber("removable", "commands"),
+          expect: (v) => hasNumber("removable", "commands", "remaining")(v) && Array.isArray((v as KeepNewestPreview).plan),
         })
       );
     } catch (err) {
@@ -266,17 +288,56 @@ export function AnalysisPage() {
     }
   }
 
-  /** Runs "keep one per command": every copy of a command but its newest. */
-  async function purgeKeepNewest() {
+  /**
+   * Runs "keep one per command" over the previewed plan, and only it: each
+   * batch carries its entries' newest copy and older count, and the server
+   * skips any that moved. Refusals and skips are counted, not fatal: the
+   * plan is finite, so there is no batch to loop on.
+   */
+  async function purgeKeepNewest(preview: KeepNewestPreview) {
     setBusy("keep-newest");
     setProgress(null);
+    cancelRef.current = false;
+    let thinned = 0;
+    let gone = 0;
+    let refused = 0;
+    let changed = 0;
+    let stopped: string | null = null;
     try {
-      // `removed` counts commands thinned, as the delete-batch answers do.
-      const { removed, halted } = await exactLoop(
-        "/api/history/keep-newest/commands?limit=50",
-        "/api/history/keep-newest"
-      );
-      if (!halted) push("success", `Kept the newest copy of ${removed.toLocaleString()} commands.`);
+      for (let i = 0; i < preview.plan.length; i += KEEP_NEWEST_BATCH) {
+        if (cancelRef.current) {
+          stopped = "Stopped";
+          break;
+        }
+        setProgress(`${i.toLocaleString()} of ${preview.plan.length.toLocaleString()} commands done`);
+        const batch = preview.plan.slice(i, i + KEEP_NEWEST_BATCH);
+        let body: BatchBody;
+        try {
+          body = await postJson<BatchBody>("/api/history/keep-newest", { commands: batch });
+        } catch (err) {
+          // Every command in the batch refused is a 500 carrying the same
+          // per-command answers: counted like any other batch.
+          if (err instanceof HttpError && err.status === 500 && Array.isArray((err.body as BatchBody | undefined)?.refused)) {
+            body = err.body as BatchBody;
+          } else {
+            throw err;
+          }
+        }
+        thinned += body.deleted ?? 0;
+        gone += body.alreadyGone ?? 0;
+        changed += (body.refused ?? []).filter((r) => r.scopeChanged).length;
+        refused += (body.refused ?? []).filter((r) => !r.scopeChanged).length;
+        if (body.outcomeUnknown || (body.refused ?? []).some((r) => r.outcomeUnknown)) {
+          stopped = "Stopped: atuin failed partway through a delete and may have removed more";
+          break;
+        }
+      }
+      const parts = [`kept the newest copy of ${thinned.toLocaleString()} commands`];
+      if (gone > 0) parts.push(`${gone.toLocaleString()} already down to one`);
+      if (changed > 0) parts.push(`${changed.toLocaleString()} changed since the preview and were left alone`);
+      if (refused > 0) parts.push(`${refused.toLocaleString()} refused (see the Audit Log)`);
+      const text = `${stopped ? `${stopped}: ` : ""}${parts.join("; ")}.`;
+      push(stopped || refused > 0 ? "error" : changed > 0 ? "info" : "success", text.charAt(0).toUpperCase() + text.slice(1));
       setKeepNewest(null);
       load();
     } catch (err) {
@@ -589,9 +650,29 @@ export function AnalysisPage() {
                       <p className="text-xs text-danger inline-flex items-center gap-1.5">
                         <AlertTriangle size={13} />
                         {keepNewest.removable > 0
-                          ? `Removes about ${keepNewest.removable.toLocaleString()} older copies of ${keepNewest.commands.toLocaleString()} commands on every synced machine. There is no undo.`
-                          : "No command has more than one copy."}
+                          ? `Removes ${keepNewest.removable.toLocaleString()} older copies of ${keepNewest.commands.toLocaleString()} commands on every synced machine. There is no undo.`
+                          : "Nothing to remove here."}
                       </p>
+                      {(keepNewest.excluded.sameSecond.commands > 0 || keepNewest.excluded.overmatch.commands > 0) && (
+                        <p className="text-xs text-ink-muted mt-1.5">
+                          Left out, because atuin cannot delete them without taking more:{" "}
+                          {[
+                            keepNewest.excluded.sameSecond.commands > 0 &&
+                              `${keepNewest.excluded.sameSecond.commands.toLocaleString()} commands (${keepNewest.excluded.sameSecond.copies.toLocaleString()} copies) with an older copy in the same second as the newest`,
+                            keepNewest.excluded.overmatch.commands > 0 &&
+                              `${keepNewest.excluded.overmatch.commands.toLocaleString()} commands (${keepNewest.excluded.overmatch.copies.toLocaleString()} copies) that a longer command starts with`,
+                          ]
+                            .filter(Boolean)
+                            .join("; ")}
+                          .
+                        </p>
+                      )}
+                      {keepNewest.remaining > 0 && (
+                        <p className="text-xs text-ink-muted mt-1.5">
+                          {keepNewest.remaining.toLocaleString()} more commands after these: preview again once this
+                          run is done.
+                        </p>
+                      )}
                       {keepNewest.removable > 0 && (
                         <p className="text-xs text-warn mt-1.5 inline-flex items-start gap-1.5">
                           <Info size={13} className="shrink-0 mt-0.5" />
@@ -604,7 +685,7 @@ export function AnalysisPage() {
                       <div className="flex items-center gap-2 mt-3">
                         {keepNewest.removable > 0 && (
                           <button
-                            onClick={() => void purgeKeepNewest()}
+                            onClick={() => void purgeKeepNewest(keepNewest)}
                             disabled={busy !== null}
                             className="rounded-lg bg-danger px-3 py-1.5 text-xs font-medium text-surface disabled:opacity-50"
                           >

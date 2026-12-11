@@ -45,12 +45,20 @@ export function keyHash(key: string): string {
   return new Bun.CryptoHasher("sha256").update(key).digest("hex");
 }
 
-/** The key in an `Authorization: Bearer adk_…` header, or null when there is none. */
-export function bearerKey(request: Request): string | null {
+/**
+ * The bearer credential a request carries: null when it sends none, else the
+ * key, or null as `key` when the header names the Bearer scheme but is not
+ * one well-formed token (`Bearer`, `Bearer a b`).
+ *
+ * Only the Bearer scheme is read. Another scheme -- `Basic`, from a reverse
+ * proxy that does its own password check and forwards the header -- is not
+ * a credential for this API and must not stop the cookie from working.
+ */
+export function bearerCredential(request: Request): { key: string | null } | null {
   const header = request.headers.get("authorization");
-  if (!header) return null;
-  const match = /^Bearer\s+(\S+)\s*$/i.exec(header);
-  return match?.[1] ?? null;
+  if (!header || !/^\s*bearer(?:\s|$)/i.test(header)) return null;
+  const match = /^\s*bearer\s+(\S+)\s*$/i.exec(header);
+  return { key: match?.[1] ?? null };
 }
 
 /** The listed form of a row. */
@@ -80,18 +88,23 @@ export class ApiKeys {
    *
    * @param name Already validated (non-empty, at most {@link MAX_KEY_NAME}).
    * @param owner The current owner, so the key lapses if that changes.
+   * @param stillAuthorised Re-checks, inside the write transaction, that
+   *   whatever authorised the request still holds; the key is not written
+   *   (null) when it no longer does.
    */
-  static create(name: string, owner: string | null, now = Date.now()): ApiKeyView & { key: string } {
+  static create(
+    name: string,
+    owner: string,
+    now = Date.now(),
+    stillAuthorised: () => boolean = () => true
+  ): (ApiKeyView & { key: string }) | null {
     const random = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
     const key = `${KEY_TAG}${random}`;
-    const row = ApiKeyStore.create({
-      name,
-      keyHash: keyHash(key),
-      prefix: random.slice(0, PREFIX_LENGTH),
-      owner,
-      createdAt: now,
-    });
-    return { ...view(row), key };
+    const row = ApiKeyStore.createIf(
+      { name, keyHash: keyHash(key), prefix: random.slice(0, PREFIX_LENGTH), owner, createdAt: now },
+      stillAuthorised
+    );
+    return row ? { ...view(row), key } : null;
   }
 
   /** Every key, newest first, revoked ones included. */
@@ -116,6 +129,12 @@ export class ApiKeys {
   static find(presented: string): ApiKeyIdentity | null {
     if (!KEY_SHAPE.test(presented)) return null;
     const row = ApiKeyStore.findLive(keyHash(presented));
+    return row ? { id: row.id, name: row.name, owner: row.owner } : null;
+  }
+
+  /** The live (unrevoked) key with this id, or null. */
+  static byId(id: number): ApiKeyIdentity | null {
+    const row = ApiKeyStore.findLiveById(id);
     return row ? { id: row.id, name: row.name, owner: row.owner } : null;
   }
 

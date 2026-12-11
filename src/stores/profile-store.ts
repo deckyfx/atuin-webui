@@ -12,16 +12,32 @@ export class ProfileStore {
     return getAppDb().select().from(ownerProfile).where(eq(ownerProfile.id, PROFILE_ROW)).get();
   }
 
-  /** Saves the profile, creating the row on first save. */
-  static set(values: { displayName: string; email: string }, now = Date.now()): OwnerProfileRow {
-    const row = { id: PROFILE_ROW, ...values, updatedAt: now };
-    const saved = getAppDb()
-      .insert(ownerProfile)
-      .values(row)
-      .onConflictDoUpdate({ target: ownerProfile.id, set: { ...values, updatedAt: now } })
-      .returning()
-      .get();
-    if (!saved) throw new Error("Profile write returned no row.");
-    return saved;
+  /**
+   * Saves the profile, creating the row on first save, if `check` still
+   * passes -- read inside the same IMMEDIATE transaction, as
+   * ApiKeyStore.createIf does, so an owner hand-over cannot land between
+   * the check and the write.
+   *
+   * @returns The row, or null when `check` failed and nothing was written.
+   */
+  static setIf(
+    values: { displayName: string; email: string; owner: string },
+    check: () => boolean,
+    now = Date.now()
+  ): OwnerProfileRow | null {
+    return getAppDb().transaction(
+      (tx) => {
+        if (!check()) return null;
+        const saved = tx
+          .insert(ownerProfile)
+          .values({ id: PROFILE_ROW, ...values, updatedAt: now })
+          .onConflictDoUpdate({ target: ownerProfile.id, set: { ...values, updatedAt: now } })
+          .returning()
+          .get();
+        if (!saved) throw new Error("Profile write returned no row.");
+        return saved;
+      },
+      { behavior: "immediate" }
+    );
   }
 }

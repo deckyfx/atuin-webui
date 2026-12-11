@@ -118,6 +118,15 @@ export function atuinInstant(ns: bigint): string {
 }
 
 /**
+ * Which copies a set of history ids is, as one value: SHA-256 over the
+ * sorted ids. A count says how many copies; this says which, so a confirmed
+ * purge can tell "the two older copies previewed" from "two older copies".
+ */
+export function copiesFingerprint(ids: Iterable<string>): string {
+  return new Bun.CryptoHasher("sha256").update([...ids].sort().join("\0")).digest("hex");
+}
+
+/**
  * Deleting commands by their exact text, through the atuin CLI.
  *
  * One implementation for every caller (History's batch delete, the secret
@@ -208,6 +217,23 @@ export class ExactDelete {
   }
 
   /**
+   * {@link copiesFingerprint} of the live copies of `command` older than
+   * `beforeNs`: what "keep one per command" confirms it will delete.
+   */
+  static async olderCopies(command: string, beforeNs: bigint, db: HistoryDb = getHistoryDb()): Promise<string> {
+    return copiesFingerprint(await this.exactIds(command, db, beforeNs));
+  }
+
+  /** How many live copies of `command` carry exactly timestamp `ns`. */
+  private static async copiesAt(command: string, ns: bigint, db: HistoryDb = getHistoryDb()): Promise<number> {
+    const [row] = await db
+      .select({ n: sql<number>`count(*)` })
+      .from(clientHistory)
+      .where(and(isNull(clientHistory.deletedAt), eq(clientHistory.command, command), sql`${clientHistory.timestamp} = ${ns}`));
+    return row?.n ?? 0;
+  }
+
+  /**
    * The ids of the live entries whose command is exactly `command`, byte for
    * byte: the rows {@link scope} counts as `matched`.
    */
@@ -243,6 +269,11 @@ export class ExactDelete {
    * {@link atuinInstant}), so older copies in the newest one's second make
    * the sets differ and the command is refused, never deleted down to zero.
    *
+   * `everyCopy` is a SQL rule over rows (a category's copyPredicate) that
+   * every live exact copy must meet; checked before atuin is asked and again
+   * just before the delete, so a command that stopped qualifying since it
+   * was listed (the owner typed an agent-run command) is refused whole.
+   *
    * Never throws. A failure on one command is recorded and the batch goes on,
    * so the results always account for every delete that did complete — the
    * caller writes them to the audit log, and losing completed deletions from
@@ -265,7 +296,25 @@ export class ExactDelete {
    */
   static async run(
     commands: readonly string[],
-    options: { expected?: ReadonlyMap<string, number>; db?: HistoryDb; keepNewest?: boolean } = {}
+    options: {
+      expected?: ReadonlyMap<string, number>;
+      db?: HistoryDb;
+      keepNewest?: boolean;
+      /**
+       * With keepNewest: the newest copy's timestamp each command was
+       * confirmed with. A command whose newest copy is another now is
+       * skipped, so the purge stays the one previewed.
+       */
+      newest?: ReadonlyMap<string, bigint>;
+      /**
+       * With keepNewest: {@link copiesFingerprint} of the older copies each
+       * command was confirmed with. Same newest and same count can still be
+       * other copies (a sync tombstoned one and brought in another), so the
+       * copies about to go are compared by identity before the delete.
+       */
+      olderCopies?: ReadonlyMap<string, string>;
+      everyCopy?: string;
+    } = {}
   ): Promise<{ results: ExactDeleteResult[]; removedRows: number }> {
     const results: ExactDeleteResult[] = [];
     let removedRows = 0;
@@ -291,6 +340,35 @@ export class ExactDelete {
         }
         if (newest === null) {
           results.push({ command, ok: true, removed: 0 });
+          continue;
+        }
+        const confirmedNewest = options.newest?.get(command);
+        if (confirmedNewest !== undefined && confirmedNewest !== newest) {
+          results.push({
+            command,
+            ok: false,
+            removed: 0,
+            scopeChanged: true,
+            message: "Skipped: its newest copy is not the one previewed (a copy was added or removed). Preview again.",
+          });
+          continue;
+        }
+        let tied: number;
+        try {
+          tied = await this.copiesAt(command, newest, options.db);
+        } catch (err) {
+          results.push({ command, ok: false, removed: 0, message: `Skipped: could not establish scope. ${reasonOf(err, command)}` });
+          continue;
+        }
+        if (tied > 1) {
+          // `--before` the shared timestamp keeps all of them, so "already
+          // gone" would be untrue and nothing past it keeps just one.
+          results.push({
+            command,
+            ok: false,
+            removed: 0,
+            message: `Refusing: ${tied} copies share the newest timestamp, so none can be kept alone.`,
+          });
           continue;
         }
         before = newest;
@@ -342,6 +420,14 @@ export class ExactDelete {
         // checked, and possibly something that arrived since.
         results.push({ command, ok: true, removed: 0 });
         continue;
+      }
+
+      if (options.everyCopy !== undefined) {
+        const refusal = await this.copiesBreaking(command, options.everyCopy, options.db);
+        if (refusal) {
+          results.push({ command, ok: false, removed: 0, message: refusal });
+          continue;
+        }
       }
 
       const rule: SearchRule = {
@@ -413,6 +499,26 @@ export class ExactDelete {
           removed: 0,
           scopeChanged: true,
           message: "Skipped: its newest copy changed while being checked. Preview again.",
+        });
+        continue;
+      }
+      if (options.everyCopy !== undefined) {
+        // Again, as close to the delete as it gets: a copy the owner typed
+        // while atuin was previewing must still stop it.
+        const refusal = await this.copiesBreaking(command, options.everyCopy, options.db);
+        if (refusal) {
+          results.push({ command, ok: false, removed: 0, message: refusal });
+          continue;
+        }
+      }
+      const confirmedCopies = options.olderCopies?.get(command);
+      if (confirmedCopies !== undefined && copiesFingerprint(exactNow) !== confirmedCopies) {
+        results.push({
+          command,
+          ok: false,
+          removed: 0,
+          scopeChanged: true,
+          message: "Skipped: its older copies are not the ones previewed. Preview again.",
         });
         continue;
       }
@@ -530,6 +636,30 @@ export class ExactDelete {
     }
 
     return { results, removedRows };
+  }
+
+  /**
+   * Why `command` may not be deleted under `everyCopy`, or null when every
+   * live copy meets it. A failure to read is a refusal too.
+   */
+  private static async copiesBreaking(
+    command: string,
+    everyCopy: string,
+    db: HistoryDb = getHistoryDb()
+  ): Promise<string | null> {
+    try {
+      const [row] = db.all<{ n: number }>(
+        sql`select count(*) as n from history where deleted_at is null
+            and command = ${command} and not (${sql.raw(everyCopy)})`
+      );
+      const n = row?.n ?? 0;
+      return n === 0
+        ? null
+        : `Refusing: ${n} live ${n === 1 ? "copy is" : "copies are"} not agent-run (typed since it was listed), ` +
+            `and deleting the command would remove ${n === 1 ? "it" : "them"} too.`;
+    } catch (err) {
+      return `Skipped: could not check who ran it. ${reasonOf(err, command)}`;
+    }
   }
 
   /**

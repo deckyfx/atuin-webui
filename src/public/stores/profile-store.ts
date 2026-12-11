@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { getJson } from "../lib/http";
+import { errorMessage, getJson, SESSION_LOST_EVENT } from "../lib/http";
 
 /** The owner's profile, as GET /api/profile answers. */
 export interface OwnerProfile {
@@ -14,12 +14,24 @@ export interface OwnerProfile {
 
 interface ProfileState {
   profile: OwnerProfile | null;
-  /** Fetches the profile unless it is loaded or already being fetched. */
+  /** Why the last fetch failed; null while loading or once loaded. */
+  error: string | null;
+  /** Fetches the profile unless it is loaded, failed, or already being fetched. */
   ensure: () => void;
+  /** Fetches again after a failure. */
+  retry: () => void;
   /** Replaces the profile after a save, so every badge updates at once. */
   set: (profile: OwnerProfile) => void;
+  /** Forgets the profile: the session it was read under is over. */
+  reset: () => void;
 }
 
+/**
+ * Bumped by every reset. A fetch records the generation it started in and
+ * is dropped if it differs on arrival: a response read under the previous
+ * session must not refill the cache for the next one.
+ */
+let generation = 0;
 /** Whether a fetch is in flight, so the sidebar and drawer copies share one. */
 let fetching = false;
 
@@ -27,26 +39,51 @@ let fetching = false;
  * The owner's profile, shared by the sidebar, the drawer and the Profile page:
  * one fetch, and a save shows everywhere without a reload.
  */
-export const useProfileStore = create<ProfileState>((set, get) => ({
-  profile: null,
-  ensure: () => {
-    if (fetching || get().profile !== null) return;
+export const useProfileStore = create<ProfileState>((set, get) => {
+  const fetchProfile = () => {
+    if (fetching) return;
     fetching = true;
+    const mine = generation;
     getJson<OwnerProfile>("/api/profile")
       .then((profile) => {
         // A save that landed meanwhile is newer than this answer.
-        if (get().profile === null) set({ profile });
+        if (mine === generation && get().profile === null) set({ profile, error: null });
       })
-      .catch(() => {
-        // Cosmetic: the badge falls back to a generic label. A lost session
-        // is reported by the http helper's own event, not here.
+      .catch((err) => {
+        // The badge keeps its quiet fallback; the Profile page shows this
+        // with a retry. A lost session is reported by the http helper's own
+        // event, which resets the store.
+        if (mine === generation) set({ error: errorMessage(err, "Could not load the profile.") });
       })
       .finally(() => {
-        fetching = false;
+        if (mine === generation) fetching = false;
       });
-  },
-  set: (profile) => set({ profile }),
-}));
+  };
+  return {
+    profile: null,
+    error: null,
+    ensure: () => {
+      const { profile, error } = get();
+      if (profile === null && error === null) fetchProfile();
+    },
+    retry: () => {
+      set({ error: null });
+      fetchProfile();
+    },
+    set: (profile) => set({ profile, error: null }),
+    reset: () => {
+      generation += 1;
+      fetching = false;
+      set({ profile: null, error: null });
+    },
+  };
+});
+
+// The session ended (or changed hands): whoever signs in next may be another
+// owner, and must not be shown this one's name and picture.
+if (typeof window !== "undefined") {
+  window.addEventListener(SESSION_LOST_EVENT, () => useProfileStore.getState().reset());
+}
 
 /** The name to show for the owner: the display name, else the username. */
 export function shownName(profile: OwnerProfile | null): string {

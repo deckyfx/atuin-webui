@@ -198,14 +198,19 @@ command in your history (including any secret typed into one) and delete
 history on every synced machine. Give one only to an agent you would let run
 `atuin search --delete` in your shell, and one key per agent, so you can see
 which one did what: the Audit Log records every action as `owner` (a browser),
-`token` (the setup token) or `key:<name>`. Keys follow the same transport rule
+`token` (the setup token) or `key:<id>:<name>`. Keys follow the same transport rule
 as the token (TLS, or plain HTTP from a private network under
 `ALLOW_LOCAL_HTTP`). **Revoke** a key on the Profile page; it stops working at
 once and stays listed as revoked, with when it was last used (recorded to the
 minute). A key cannot create, list or revoke keys, so a leaked one cannot mint
-more or hide itself; only a browser sign-in or the setup token can. Logging
-the client in as a different account revokes every key, as it signs every
-browser out. The setup token stays what it was: the way in for first-run
+more or hide itself; only a browser sign-in or the setup token can. Creating
+a key also needs an owner the sync server can confirm, so none is issued
+during setup or a sync-server outage; listing and revoking work regardless,
+so a leaked key can be revoked during an outage too. A request with an `Authorization: Bearer`
+header is judged by that header alone: a wrong, revoked or malformed key is
+refused even if a signed-in browser's cookie comes with it. Logging the
+client in as a different account revokes every key, as it signs every
+browser out, and clears the saved profile. The setup token stays what it was: the way in for first-run
 setup and recovery.
 
 Images: `linux/amd64` and `linux/arm64`, distroless, non-root. Tags:
@@ -300,21 +305,29 @@ run in the same directory on the same machine, keeping the newest. *Keep one
 per command* goes further: every copy of a command older than its newest one
 goes, wherever and on whichever machine it ran, so the older copies'
 directory, machine and time are lost, and Insights' usage counts drop to one
-per command. It deletes one command at a time through `atuin search --delete
---before <newest copy>`, after checking that atuin's own list of the entries
-it would delete is exactly the older copies. atuin's `--before` counts whole
-seconds, so a command with an older copy in the same second as its newest is
-skipped rather than risk the newest one.
+per command. The preview lists exactly which commands it will thin and
+keeps each one's newest copy; the purge is held to that list, and a command
+whose copies changed since is skipped. It deletes one command at a time
+through `atuin search --delete --before <newest copy>`, after checking that
+atuin's own list of the entries it would delete is exactly the older copies.
+atuin's `--before` counts whole seconds, so a command with an older copy in
+the same second as its newest (or two tied for newest) is left out, as is one
+whose delete would also reach a longer command recorded before it; the
+preview says how many. One preview covers up to 500 commands; preview again
+for the rest.
 
 **Whole-command purges include the bare command.** Purging a verb such as
 `pwd` or `cd` removes it with arguments (`pwd -P`) and on its own (`pwd`),
 but leaves `pwdx` alone. When a longer command starts the same way, the bare
-copies stay, because atuin's delete would take that one too.
+copies stay, because atuin's delete would take that one too. Which bare
+copies go is decided before anything is deleted (from the preview, on Batch
+Prune), so purging `lsof` in the same batch does not free the bare `ls`.
 
 **Agent-run commands** (Analysis) are the commands atuin recorded as run by an
 AI agent, and only those no human ever typed: deleting removes every copy of
-a command, so one you also ran yourself is never offered. It needs an atuin
-recent enough to record authors, and is hidden otherwise.
+a command, so one you also ran yourself is never offered, and one you type
+while the purge runs is skipped. It needs an atuin recent enough to record
+authors, and is hidden otherwise.
 
 **The server database is metadata only.** Command text on the server is
 end-to-end encrypted, so the admin pages show accounts, sessions and record

@@ -51,6 +51,24 @@ describe("upgradeManagedAtuin", () => {
     expect(installed).toEqual([]);
   });
 
+  test("a prerelease pin matches only that prerelease", async () => {
+    Bun.env.ATUIN_VERSION = "18.25.0-beta.1";
+    fakeManaged("18.25.0-beta.1");
+    const installed: string[] = [];
+    expect(await upgradeManagedAtuin(async (v) => void installed.push(v))).toBe("current");
+    fakeManaged("18.25.0");
+    expect(await upgradeManagedAtuin(async (v) => void installed.push(v))).toBe("upgraded");
+    expect(installed).toEqual(["18.25.0-beta.1"]);
+  });
+
+  test("a stable pin is not satisfied by its prerelease", async () => {
+    Bun.env.ATUIN_VERSION = "18.25.0";
+    fakeManaged("18.25.0-beta.1");
+    const installed: string[] = [];
+    expect(await upgradeManagedAtuin(async (v) => void installed.push(v))).toBe("upgraded");
+    expect(installed).toEqual(["18.25.0"]);
+  });
+
   test("never touches an operator's atuin, nor installs when none is managed", async () => {
     Bun.env.ATUIN_BIN = "/opt/atuin";
     const installed: string[] = [];

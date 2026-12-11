@@ -2,7 +2,7 @@ import { sql } from "drizzle-orm";
 import { getServerDb, serverDbAvailable, type ServerDb } from "../db";
 import { users } from "../db/schema";
 import { ProfileStore } from "../stores/profile-store";
-import { Account } from "./account";
+import { Account, sameAccount, type Authentication } from "./account";
 
 /** The owner's profile as the API returns it. */
 export interface ProfileView {
@@ -92,7 +92,9 @@ export class Profile {
   static async get(serverDb: () => ServerDb | null = availableServerDb): Promise<ProfileView> {
     const username = await Account.owner();
     const saved = ProfileStore.get();
-    if (saved) {
+    // Only the owner's own: OwnerStore.set deletes a previous owner's row,
+    // and this also hides one while the owner cannot be resolved.
+    if (saved && saved.owner !== null && username !== null && sameAccount(saved.owner, username)) {
       return {
         displayName: saved.displayName,
         email: saved.email,
@@ -114,9 +116,24 @@ export class Profile {
     };
   }
 
-  /** Saves a profile that passed {@link check}. */
-  static save(value: { displayName: string; email: string }, now = Date.now()): void {
-    ProfileStore.set(value, now);
+  /**
+   * Saves a profile that passed {@link check}, as the owner `auth` speaks
+   * for. Refused while there is no owner (setup mode, or an outage hiding
+   * who it is: the profile would be nobody's), and when the request's
+   * authorisation no longer holds at the moment of writing -- an owner
+   * hand-over while the owner was being looked up must not file one owner's
+   * submission under the next.
+   */
+  static async save(
+    value: { displayName: string; email: string },
+    auth: Authentication,
+    now = Date.now()
+  ): Promise<{ ok: true } | { ok: false; reason: "setup" | "unresolved" | "revoked" }> {
+    const status = await Account.ownerStatus(now);
+    if (status.kind !== "owner") return { ok: false, reason: status.kind };
+    const owner = status.username;
+    const saved = ProfileStore.setIf({ ...value, owner }, () => Account.stillAuthorised(auth, owner, now), now);
+    return saved ? { ok: true } : { ok: false, reason: "revoked" };
   }
 
   /**

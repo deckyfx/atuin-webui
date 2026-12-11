@@ -1,6 +1,9 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { sql } from "drizzle-orm";
 import { HistoryStore } from "../history-store";
+import { AtuinCli } from "../../services/atuin-cli";
+import { ExactDelete } from "../../services/exact-delete";
+import { fakeAtuin } from "../../services/__tests__/fake-atuin";
 import { historyFixture, type FixtureRow } from "./history-fixture";
 import type { HistoryDb } from "../history-query";
 
@@ -104,5 +107,88 @@ describe("the Agent-run category", () => {
     expect(plan).toContain("LIST SUBQUERY");
     expect(plan).not.toContain("CORRELATED");
     expect(plan).toContain("idx_history_command_timestamp");
+  });
+});
+
+describe("deleting Agent-run commands", () => {
+  test("a command the owner typed after it was listed is refused at delete time, every copy kept", async () => {
+    const db = history();
+    const { commands } = await HistoryStore.commandsIn("agent-run", 100, db);
+    expect(commands).toContain("rg -n TODO src");
+    // Typed by the owner between the listing and the delete.
+    db.run(sql`insert into history (id, timestamp, duration, exit, command, cwd, session, hostname, author_kind)
+               values ('late', 99, 1, 0, 'rg -n TODO src', '/', 's', 'box:u', 1)`);
+    const deleteMatching = spyOn(AtuinCli, "deleteMatching");
+    const previewIds = spyOn(AtuinCli, "previewDeleteIds").mockResolvedValue([]);
+    try {
+      const { results } = await ExactDelete.run(["rg -n TODO src"], {
+        db,
+        everyCopy: HistoryStore.category("agent-run", db).copyPredicate,
+      });
+      expect(results[0]).toMatchObject({ ok: false });
+      expect(results[0]?.message).toMatch(/not agent-run|typed/i);
+      expect(deleteMatching).not.toHaveBeenCalled();
+    } finally {
+      deleteMatching.mockRestore();
+      previewIds.mockRestore();
+    }
+    const live = db.all<{ n: number }>(sql`select count(*) as n from history where deleted_at is null and command = 'rg -n TODO src'`);
+    expect(live[0]?.n).toBe(3);
+  });
+
+  test("the category carries the per-copy rule the delete checks", () => {
+    expect(HistoryStore.category("agent-run", history()).copyPredicate).toContain("author_kind");
+    expect(HistoryStore.category("multiline", history()).copyPredicate).toBeUndefined();
+  });
+});
+
+describe("review scenarios: everyCopy against the real delete", () => {
+  test("a human copy of B added while A is being deleted: A goes, B is refused and every copy stays", async () => {
+    const db = history([
+      { id: "a1", at: T0 + 1, command: "cmd-a", authorKind: AGENT, author: "claude-code" },
+      { id: "b1", at: T0 + 2, command: "cmd-b", authorKind: AGENT, author: "claude-code" },
+    ]);
+    const spies = fakeAtuin(db);
+    // atuin's prefix delete, and deleting A is when the owner types B.
+    const during = spyOn(AtuinCli, "deleteMatching").mockImplementation(async (rule) => {
+      db.run(sql`update history set deleted_at = 1 where deleted_at is null and command like ${`${rule.query}%`}`);
+      const res = { ok: true, stdout: "", stderr: "", exitCode: 0 };
+      if (rule.query === "cmd-a") {
+        db.run(sql`insert into history (id, timestamp, duration, exit, command, cwd, session, hostname, author_kind)
+                   values ('b-human', 99, 1, 0, 'cmd-b', '/', 's', 'box:u', 1)`);
+      }
+      return res;
+    });
+    try {
+      const { results } = await ExactDelete.run(["cmd-a", "cmd-b"], {
+        db,
+        everyCopy: HistoryStore.category("agent-run", db).copyPredicate,
+      });
+      expect(results[0]).toMatchObject({ command: "cmd-a", ok: true, removed: 1 });
+      expect(results[1]).toMatchObject({ command: "cmd-b", ok: false, removed: 0 });
+    } finally {
+      during.mockRestore();
+      for (const s of spies) s.mockRestore();
+    }
+    const left = db.all<{ id: string }>(sql`select id from history where deleted_at is null order by id`).map((r) => r.id);
+    expect(left).toEqual(["b-human", "b1"]);
+  });
+
+  test("a copy with NULL author_kind and no author counts as human, never NULL", async () => {
+    const db = history([
+      { id: "a1", at: T0 + 1, command: "cmd-a", authorKind: AGENT, author: "claude-code" },
+      { id: "a2", at: T0 + 2, command: "cmd-a", authorKind: null },
+    ]);
+    const rule = HistoryStore.category("agent-run", db).copyPredicate!;
+    const [row] = db.all<{ v: number | null }>(sql.raw(`select ${rule} as v from history where id = 'a2'`));
+    expect(row?.v).toBe(0);
+    expect((await HistoryStore.commandsIn("agent-run", 10, db)).commands).not.toContain("cmd-a");
+    const spies = fakeAtuin(db);
+    try {
+      const { results } = await ExactDelete.run(["cmd-a"], { db, everyCopy: rule });
+      expect(results[0]?.ok).toBe(false);
+    } finally {
+      for (const s of spies) s.mockRestore();
+    }
   });
 });

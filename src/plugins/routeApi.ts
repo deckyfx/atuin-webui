@@ -6,7 +6,7 @@ import { HistoryStore } from "../stores/history-store";
 import { AtuinCli } from "../services/atuin-cli";
 import { ExactDelete, MAX_COMMAND_BATCH } from "../services/exact-delete";
 import type { SearchRule } from "../services/atuin-cli";
-import { readClientMeta, historyAvailable, HistoryUnavailableError } from "../db/history";
+import { readClientMeta, historyAvailable, HistoryUnavailableError, getHistoryDb } from "../db/history";
 import { AuditStore, redactCommand } from "../stores/audit-store";
 import { SecretStore } from "../stores/secret-store";
 import { SyncHealthStore } from "../stores/sync-health-store";
@@ -461,6 +461,18 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
           };
         }
       }
+      // The category a purge round came from, when it came from one: its
+      // per-copy rule (Agent-run: every copy an agent's) is checked again
+      // right before each delete, since the listing can be stale by then.
+      let everyCopy: string | undefined;
+      if (body.category !== undefined) {
+        const category = HistoryStore.categories().find((c) => c.id === body.category);
+        if (!category) {
+          set.status = 404;
+          return { message: `Unknown category: ${body.category}` };
+        }
+        everyCopy = category.copyPredicate;
+      }
       // The counts the user confirmed, when the page sends them (History
       // does; the Analysis purges, which never show per-command counts, do
       // not). run() then skips a command whose scope moved since the preview,
@@ -468,9 +480,12 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       return await exactBatch(set, {
         actor: actorOf(auth),
         action: "delete-batch",
-        rule: { mode: "exact", requested: body.commands.length },
+        rule: { mode: "exact", requested: body.commands.length, ...(body.category ? { category: body.category } : {}) },
         commands: body.commands,
-        run: body.expected ? { expected: new Map(body.expected.map((e) => [e.command, e.total])) } : {},
+        run: {
+          ...(body.expected ? { expected: new Map(body.expected.map((e) => [e.command, e.total])) } : {}),
+          ...(everyCopy !== undefined ? { everyCopy } : {}),
+        },
       });
     },
     {
@@ -481,6 +496,8 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
             maxItems: MAX_COMMAND_BATCH,
           })
         ),
+        /** The Analysis category the commands were listed from, if any. */
+        category: t.Optional(t.String({ minLength: 1, maxLength: 64 })),
       }),
     }
   )
@@ -571,25 +588,41 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   // "Keep one per command": dedup's broader sibling. Every copy of a
   // repeated command but its newest goes, whatever directory or machine it
   // ran on; ExactDelete keeps the newest (see its `keepNewest`).
-  .get("/history/keep-newest/preview", async () => await HistoryStore.keepNewestPreview(10))
-  .get(
-    "/history/keep-newest/commands",
-    async ({ query }) => await HistoryStore.keepNewestCommands(query.limit ?? MAX_COMMAND_BATCH),
-    { query: t.Object({ limit: t.Optional(t.Integer({ minimum: 1, maximum: MAX_COMMAND_BATCH })) }) }
-  )
+  .get("/history/keep-newest/preview", async () => await HistoryStore.keepNewestPlan())
   .post(
     "/history/keep-newest",
     async ({ body, set, auth }) =>
+      // Each command carries the newest copy and older count it was
+      // previewed with (the plan), and ExactDelete skips one that moved: the
+      // purge removes what was confirmed, never a command that became
+      // repeated after the preview.
       await exactBatch(set, {
         actor: actorOf(auth),
         action: "keep-newest",
         rule: { mode: "exact", keep: "newest", requested: body.commands.length },
-        commands: body.commands,
-        run: { keepNewest: true },
+        commands: body.commands.map((c) => c.command),
+        run: {
+          keepNewest: true,
+          newest: new Map(body.commands.map((c) => [c.command, BigInt(c.newest)])),
+          // Older copies only: with keepNewest, ExactDelete counts the copies
+          // before the newest, which is what the plan's `older` is.
+          expected: new Map(body.commands.map((c) => [c.command, c.older])),
+          olderCopies: new Map(body.commands.map((c) => [c.command, c.olderCopies])),
+        },
       }),
     {
       body: t.Object({
-        commands: t.Array(t.String({ minLength: 1 }), { minItems: 1, maxItems: MAX_COMMAND_BATCH }),
+        commands: t.Array(
+          t.Object({
+            command: t.String({ minLength: 1 }),
+            // atuin's nanosecond timestamp, as text: past 2^53, a JSON
+            // number would arrive rounded.
+            newest: t.String({ pattern: "^-?[0-9]{1,19}$" }),
+            older: t.Integer({ minimum: 1 }),
+            olderCopies: t.String({ pattern: "^[0-9a-f]{64}$" }),
+          }),
+          { minItems: 1, maxItems: MAX_COMMAND_BATCH }
+        ),
       }),
     }
   )
@@ -690,17 +723,35 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .post(
     "/prune/execute-verbs",
     async ({ body, set, auth }) => {
+      // The bare half of each verb is decided before anything is deleted:
+      // as the preview the caller confirmed said (Batch Prune sends it),
+      // else as it stands now for the whole batch (Analysis). Either way an
+      // earlier verb's delete cannot widen a later one; see VerbPurge.plan.
+      let bare: Map<string, number>;
+      if (body.expected) {
+        bare = new Map(body.expected.map((e) => [e.verb.trim(), e.bare]));
+        const uncounted = body.verbs.filter((v) => !bare.has(v.trim())).length;
+        if (uncounted > 0) {
+          set.status = 422;
+          return { message: `${uncounted} of the verbs have no previewed count. Preview again before purging.` };
+        }
+        // Opened before the audit row, so a missing history.db is a 503
+        // with nothing left pending in the log.
+        getHistoryDb();
+      } else {
+        bare = await VerbPurge.plan(body.verbs);
+      }
+
       // Sequential: each delete appends to the record store, and concurrent
       // writers would contend on the same sqlite file.
       const auditId = await AuditStore.begin({
         action: "purge-verbs",
         profile: envConfig.PROFILE,
         actor: actorOf(auth),
-        rule: { verbs: body.verbs, mode: "verb-prefix+bare" },
+        rule: { verbs: body.verbs, mode: "verb-prefix+bare", bare: Object.fromEntries(bare) },
       });
 
-      const results = [];
-      for (const verb of body.verbs) results.push(await VerbPurge.run(verb));
+      const results = await VerbPurge.runAll(body.verbs, { bare });
 
       const removed = results.reduce((n, r) => n + r.removed, 0);
       const kept = results.filter((r) => r.bareKept > 0);
@@ -720,7 +771,16 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       }
       return { removed, results };
     },
-    { body: verbListSchema }
+    {
+      body: t.Object({
+        ...verbListSchema.properties,
+        // What the confirmed preview said each verb's bare half removes
+        // (its perVerb `bare`; 0 keeps them).
+        expected: t.Optional(
+          t.Array(t.Object({ verb: t.String({ minLength: 1 }), bare: t.Integer({ minimum: 0 }) }), { maxItems: 50 })
+        ),
+      }),
+    }
   )
   .get("/dedup/preview", async () => {
     const preview = await HistoryStore.duplicatePreview(20);
@@ -779,13 +839,24 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .get("/profile", async () => await Profile.get())
   .put(
     "/profile",
-    async ({ body, set }) => {
+    async ({ body, set, auth }) => {
       const checked = Profile.check(body);
       if (!checked.ok) {
         set.status = 422;
         return { message: "The profile was not saved: check the marked fields.", errors: checked.errors };
       }
-      Profile.save(checked.value);
+      const saved = await Profile.save(checked.value, auth);
+      if (!saved.ok) {
+        const refusal = {
+          setup: [409, "There is no owner to save a profile for yet: finish setup first."],
+          unresolved: [503, "The sync server could not confirm who owns this dashboard. Try again shortly."],
+          revoked: [401, "Your sign-in ended before the profile was saved (the client changed accounts). Sign in again."],
+        } as const;
+        const [status, message] = refusal[saved.reason];
+        set.status = status;
+        if (saved.reason === "unresolved") set.headers["retry-after"] = "60";
+        return { message };
+      }
       return await Profile.get();
     },
     {
@@ -823,7 +894,20 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         actor: actorOf(auth),
         rule: { name },
       });
-      const created = ApiKeys.create(name, await Account.owner());
+      const issued = await Account.issueKey(auth, name);
+      if (!issued.ok) {
+        const refusal = {
+          setup: [409, "Finish setup first: a key made before there is an owner would stop working once there is one."],
+          unresolved: [503, "The sync server could not confirm who owns this dashboard. Try again shortly."],
+          revoked: [401, "Your sign-in ended before the key was made (the client changed accounts). Sign in again."],
+        } as const;
+        const [status, message] = refusal[issued.reason];
+        await AuditStore.complete(auditId, { succeeded: false, output: `No key created: ${message}` });
+        set.status = status;
+        if (issued.reason === "unresolved") set.headers["retry-after"] = "60";
+        return { message };
+      }
+      const created = issued.key;
       await AuditStore.complete(auditId, { succeeded: true, output: `Key ${created.id} (${created.prefix}…) created.` });
       // The one response that carries the key: keep it out of every cache.
       set.headers["cache-control"] = "no-store";

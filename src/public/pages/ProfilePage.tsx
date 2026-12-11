@@ -71,13 +71,16 @@ function ProfileForm({ profile }: { profile: OwnerProfile }) {
   return (
     <form onSubmit={save} noValidate className="space-y-4">
       <div className="flex items-center gap-4">
-        <Avatar email={email} name={displayName.trim() || fallback} size={56} />
+        {/* The saved address, not the draft: every keystroke would otherwise
+            send the hash of a half-typed address to gravatar.com. */}
+        <Avatar email={profile.email} name={profile.displayName.trim() || fallback} size={56} />
         <p className="text-xs text-ink-subtle">
           The picture is your{" "}
           <a href="https://gravatar.com" target="_blank" rel="noreferrer" className="underline hover:text-ink">
             Gravatar
           </a>
-          , looked up by a hash of the email; without one, a generated pattern or your initial.
+          , looked up by a hash of the saved email (it changes when you save); without one, a
+          generated pattern or your initial.
         </p>
       </div>
 
@@ -321,7 +324,10 @@ function ApiKeys() {
         </button>
       </form>
 
-      {created && <NewKey name={created.name} keyText={created.key} onDone={() => setCreated(null)} />}
+      {/* Keyed by the key, so "Copied" never carries over to the next one. */}
+      {created && (
+        <NewKey key={created.key} name={created.name} keyText={created.key} onDone={() => setCreated(null)} />
+      )}
 
       {loadError && (
         <p role="alert" className="text-danger text-sm bg-danger-soft border border-danger/30 rounded-lg px-3 py-2">
@@ -378,7 +384,9 @@ function ApiKeys() {
 /** The owner's profile and the API keys agents use. */
 export function ProfilePage() {
   const profile = useProfileStore((s) => s.profile);
+  const loadError = useProfileStore((s) => s.error);
   const ensure = useProfileStore((s) => s.ensure);
+  const retry = useProfileStore((s) => s.retry);
   useEffect(ensure, [ensure]);
 
   return (
@@ -393,7 +401,22 @@ export function ProfilePage() {
 
       <Card title="Profile">
         {/* Keyed by save time, so the form starts over from what was saved. */}
-        {profile ? <ProfileForm key={profile.updatedAt ?? "unsaved"} profile={profile} /> : <Skeleton height={160} />}
+        {profile ? (
+          <ProfileForm key={profile.updatedAt ?? "unsaved"} profile={profile} />
+        ) : loadError ? (
+          <div role="alert" className="text-sm text-danger bg-danger-soft border border-danger/30 rounded-lg px-3 py-2 flex items-center justify-between gap-3">
+            <span>Could not load the profile: {loadError}</span>
+            <button
+              type="button"
+              onClick={retry}
+              className="shrink-0 rounded-lg border border-line px-2.5 py-1 text-xs text-ink-muted hover:text-ink hover:bg-hover"
+            >
+              Retry
+            </button>
+          </div>
+        ) : (
+          <Skeleton height={160} />
+        )}
       </Card>
 
       <Card title="API keys" sub="For agents and scripts">

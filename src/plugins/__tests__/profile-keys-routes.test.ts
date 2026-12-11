@@ -3,6 +3,7 @@ import { Elysia } from "elysia";
 import { apiPlugin } from "../routeApi";
 import { appPlugin } from "../routeApp";
 import { getAppDb } from "../../db/app";
+import * as historyDb from "../../db/history";
 import { apiKeys, dashboardOwner, dashboardSessions, ownerProfile, pruneAudit } from "../../db/app-schema";
 import { Account, LoginThrottle } from "../../services/account";
 import { keyHash, LAST_USED_RESOLUTION_MS } from "../../services/api-keys";
@@ -102,6 +103,53 @@ describe("profile", () => {
     expect(got).toMatchObject({ displayName: "Alice A.", saved: true });
   });
 
+  test("a profile saved by one owner is not shown to the next", async () => {
+    await call("PUT", "/api/profile", TOKEN(), { displayName: "Alice A.", email: "alice@example.com" });
+    fx.sync.sessions["tok-bob"] = "bob";
+    fx.setClientSession("tok-bob");
+    const res = await call("GET", "/api/profile", TOKEN());
+    expect(await res.json()).toMatchObject({ displayName: "", email: "", username: "bob", saved: false });
+    // Cleared at the hand-over, not merely hidden.
+    expect(getAppDb().select().from(ownerProfile).all()).toEqual([]);
+  });
+
+  test("a refresh for the same owner keeps the saved profile", async () => {
+    await call("PUT", "/api/profile", TOKEN(), { displayName: "Alice A.", email: "" });
+    OwnerStore.set("alice", "a-new-client-session");
+    expect(await (await call("GET", "/api/profile", TOKEN())).json()).toMatchObject({ displayName: "Alice A.", saved: true });
+  });
+
+  test("a save is not written for the next owner on a sign-in the owner changed under", async () => {
+    const cookie = await signedIn();
+    const real = Account.owner.bind(Account);
+    let calls = 0;
+    const owner = spyOn(Account, "owner").mockImplementation(async (now?: number) => {
+      calls += 1;
+      if (calls === 2) {
+        OwnerStore.set("bob", "bob-session-hash");
+        return "bob";
+      }
+      return real(now);
+    });
+    try {
+      const res = await call("PUT", "/api/profile", cookie, { displayName: "Alice A.", email: "" });
+      expect(res.status).toBe(401);
+    } finally {
+      owner.mockRestore();
+    }
+    expect(getAppDb().select().from(ownerProfile).all()).toEqual([]);
+  });
+
+  test("a save during setup or an owner-lookup outage is refused", async () => {
+    fx.sync.down = true;
+    Account.forget();
+    fx.setClientSession("tok-unknown");
+    expect((await call("PUT", "/api/profile", TOKEN(), { displayName: "x", email: "" })).status).toBe(503);
+    fx.setClientSession(null);
+    expect((await call("PUT", "/api/profile", TOKEN(), { displayName: "x", email: "" })).status).toBe(409);
+    expect(getAppDb().select().from(ownerProfile).all()).toEqual([]);
+  });
+
   test("an empty email is allowed", async () => {
     expect((await call("PUT", "/api/profile", TOKEN(), { displayName: "", email: "" })).status).toBe(200);
   });
@@ -178,6 +226,70 @@ describe("API keys", () => {
     expect((await call("GET", "/api/audit", { ...cookie, ...bearer(`adk_${"B".repeat(43)}`) })).status).toBe(401);
   });
 
+  test("a malformed Bearer header is refused even beside a valid session cookie", async () => {
+    const cookie = await signedIn();
+    const { key } = await createKey();
+    expect((await call("GET", "/api/audit", { ...cookie, authorization: `Bearer ${key} extra` })).status).toBe(401);
+    expect((await call("GET", "/api/audit", { ...cookie, authorization: "Bearer" })).status).toBe(401);
+    expect((await call("GET", "/api/audit", { ...cookie, authorization: "bearer   " })).status).toBe(401);
+  });
+
+  test("another Authorization scheme (a basic-auth proxy in front) leaves the cookie in charge", async () => {
+    const cookie = await signedIn();
+    expect((await call("GET", "/api/audit", { ...cookie, authorization: "Basic dXNlcjpwYXNz" })).status).toBe(200);
+    expect((await call("GET", "/api/audit", { authorization: "Basic dXNlcjpwYXNz" })).status).toBe(401);
+  });
+
+  test("no key is issued in setup mode", async () => {
+    fx.setClientSession(null);
+    const res = await call("POST", "/api/keys", TOKEN(), { name: "early" });
+    expect(res.status).toBe(409);
+    expect(getAppDb().select().from(apiKeys).all()).toEqual([]);
+  });
+
+  test("no ownerless key is issued when the owner cannot be resolved", async () => {
+    fx.sync.down = true;
+    const res = await call("POST", "/api/keys", TOKEN(), { name: "during-outage" });
+    expect(res.status).toBe(503);
+    expect(getAppDb().select().from(apiKeys).all()).toEqual([]);
+    expect((await AuditStore.recent(1))[0]?.status).toBe("failed");
+  });
+
+  test("a key is not issued on a sign-in the owner changed under", async () => {
+    const cookie = await signedIn();
+    // The guard admits Alice's cookie; then, before the key is written, the
+    // client is handed to Bob (which signs Alice out and revokes her keys).
+    const real = Account.owner.bind(Account);
+    let calls = 0;
+    const owner = spyOn(Account, "owner").mockImplementation(async (now?: number) => {
+      calls += 1;
+      if (calls === 2) {
+        OwnerStore.set("bob", "bob-session-hash");
+        return "bob";
+      }
+      return real(now);
+    });
+    try {
+      const res = await call("POST", "/api/keys", cookie, { name: "raced" });
+      expect(res.status).toBe(401);
+    } finally {
+      owner.mockRestore();
+    }
+    expect(getAppDb().select().from(apiKeys).all()).toEqual([]);
+    expect((await AuditStore.recent(1))[0]?.status).toBe("failed");
+  });
+
+  test("listing and revoking need no resolved owner: a leaked key can be revoked during an outage", async () => {
+    const { id } = await createKey();
+    fx.sync.down = true;
+    fx.setClientSession("tok-unknown");
+    Account.forget();
+    expect((await call("GET", "/api/keys", TOKEN())).status).toBe(200);
+    expect((await call("DELETE", `/api/keys/${id}`, TOKEN())).status).toBe(200);
+    fx.setClientSession(null);
+    expect((await call("GET", "/api/keys", TOKEN())).status).toBe(200);
+  });
+
   test("revoking an unknown id is 404", async () => {
     expect((await call("DELETE", "/api/keys/999", TOKEN())).status).toBe(404);
   });
@@ -247,7 +359,10 @@ describe("the audit log records who acted", () => {
 
   test("an API key is named", async () => {
     const { key } = await createKey("ci-bot");
-    expect(await audited(bearer(key))).toBe("key:ci-bot");
+    const { id: other } = await createKey("ci-bot");
+    // Two keys can share a name; the id tells them apart.
+    expect(await audited(bearer(key))).toMatch(/^key:\d+:ci-bot$/);
+    expect(await audited(bearer(key))).not.toBe(`key:${other}:ci-bot`);
   });
 
   test("key management is audited with its actor", async () => {
@@ -258,5 +373,24 @@ describe("the audit log records who acted", () => {
       ["api-key-revoke", "token"],
       ["api-key-create", "token"],
     ]);
+  });
+});
+
+describe("a verb purge on a machine without history.db", () => {
+  test("answers 503 and leaves no pending audit entry", async () => {
+    // Replaced rather than relied on: the handle is cached per process, and
+    // another test file may already have opened one.
+    const missing = spyOn(historyDb, "getHistoryDb").mockImplementation(() => {
+      throw new historyDb.HistoryUnavailableError("/nowhere/history.db");
+    });
+    try {
+      for (const body of [{ verbs: ["pwd"] }, { verbs: ["pwd"], expected: [{ verb: "pwd", bare: 1 }] }]) {
+        const res = await call("POST", "/api/prune/execute-verbs", TOKEN(), body);
+        expect(res.status).toBe(503);
+      }
+    } finally {
+      missing.mockRestore();
+    }
+    expect(await AuditStore.recent(10)).toEqual([]);
   });
 });
