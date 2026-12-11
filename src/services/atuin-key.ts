@@ -1,5 +1,6 @@
 import { readClientMeta } from "../db/history";
 import { AtuinCli } from "./atuin-cli";
+import { binaryVersion, resolveAtuinBin } from "./atuin-binary";
 import { blake2b } from "../lib/blake2b";
 import { compareVersions, versionIn } from "../lib/semver";
 
@@ -85,7 +86,10 @@ export function paserkLocalId(key: Uint8Array): string {
  */
 export const KEY_READ_ONLY_SINCE = "18.20.0";
 
-/** Whether the binary's reported version is one whose `atuin key` never writes. */
+/**
+ * Whether the binary's reported version is one whose `atuin key` never writes.
+ * A version that cannot be read counts as older.
+ */
 async function keyIsReadOnly(version: () => Promise<string | null>): Promise<boolean> {
   const release = versionIn((await version()) ?? "");
   return release !== null && compareVersions(release, KEY_READ_ONLY_SINCE) >= 0;
@@ -103,11 +107,13 @@ async function keyIsReadOnly(version: () => Promise<string | null>): Promise<boo
  * in memory for the hash and is never returned or logged.
  *
  * @param read Where the key comes from; injectable for tests.
- * @param version The binary's `--version` line; injectable for tests.
+ * @param version The binary's release or `--version` line; injectable for
+ *   tests. By default the bounded {@link binaryVersion} probe, so a hung
+ *   binary costs Doctor 10 seconds, not the CLI's two-minute timeout.
  */
 export async function clientKeyId(
   read: () => Promise<string | null> = () => AtuinCli.keyBase64(),
-  version: () => Promise<string | null> = () => AtuinCli.version()
+  version: () => Promise<string | null> = async () => binaryVersion(await resolveAtuinBin())
 ): Promise<string | null> {
   try {
     if (!readClientMeta().loggedIn && !(await keyIsReadOnly(version))) return null;
