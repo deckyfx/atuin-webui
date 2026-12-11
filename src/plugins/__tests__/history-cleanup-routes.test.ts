@@ -221,13 +221,37 @@ describe("/prune/execute-verbs holds each verb to the previewed bare count", () 
       await app.handle(
         new Request(
           "http://localhost/api/prune/execute-verbs",
-          json("POST", { verbs: ["lsof", "ls"], expected: [{ verb: "lsof", bare: 1 }, { verb: "ls", bare: 0 }] })
+          json("POST", {
+            verbs: ["lsof", "ls"],
+            expected: [{ verb: "lsof", bare: 1, bareCopies: "a".repeat(64) }, { verb: "ls", bare: 0 }],
+          })
         )
       );
-      expect(runAll.mock.calls[0]?.[1]?.bare).toEqual(new Map([["lsof", 1], ["ls", 0]]));
+      expect(runAll.mock.calls[0]?.[1]?.bare).toEqual(
+        new Map([
+          ["lsof", { count: 1, copies: "a".repeat(64) }],
+          ["ls", { count: 0 }],
+        ])
+      );
       expect(plan).not.toHaveBeenCalled();
     } finally {
       for (const s of [...spies, plan, runAll]) s.mockRestore();
+    }
+  });
+});
+
+describe("/prune/execute-verbs needs the previewed copies, not only their count", () => {
+  test("a confirmed bare count above 0 without its fingerprint is refused", async () => {
+    const spies = [spyOn(auth, "isAuthorised").mockReturnValue(true)];
+    const runAll = spyOn(VerbPurge, "runAll").mockResolvedValue([]);
+    try {
+      const res = await app.handle(
+        new Request("http://localhost/api/prune/execute-verbs", json("POST", { verbs: ["pwd"], expected: [{ verb: "pwd", bare: 1 }] }))
+      );
+      expect(res.status).toBe(422);
+      expect(runAll).not.toHaveBeenCalled();
+    } finally {
+      for (const s of [...spies, runAll]) s.mockRestore();
     }
   });
 });

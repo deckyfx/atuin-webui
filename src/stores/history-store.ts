@@ -71,6 +71,17 @@ function deletableCommand(command: SQL): SQL {
  */
 export const KEEP_NEWEST_PLAN_MAX = 500;
 
+/**
+ * Most repeated commands one preview examines at all, refused by the cheap
+ * checks or not. Those checks are index lookups on atuin's own history.db,
+ * but a copy without its command index (the demo database) scans per
+ * command, so they are bounded as well.
+ */
+export const KEEP_NEWEST_EXAMINE_MAX = 5_000;
+
+/** Repeated commands read per query while building a plan. */
+const KEEP_NEWEST_PAGE = 200;
+
 /** See HistoryStore.keepNewestPlan. */
 export interface KeepNewestPlan {
   /**
@@ -84,8 +95,13 @@ export interface KeepNewestPlan {
   removable: number;
   /** Repeated commands the delete would refuse, by reason, with their older copies. */
   excluded: Record<"sameSecond" | "overmatch", { commands: number; copies: number }>;
-  /** Eligible commands past the plan's cap, for a later run. */
-  remaining: number;
+  /**
+   * Where the next preview continues (pass as `after`): the last command this
+   * one dealt with, or null when it reached the end.
+   */
+  next: string | null;
+  /** Repeated commands after `next`, not yet checked: candidates, not known to be removable. */
+  unchecked: number;
 }
 
 /** Reads over the atuin client's plaintext history. Read-only by design. */
@@ -381,17 +397,95 @@ export class HistoryStore {
    *   reach and blocks nothing.
    *
    * The overmatch check reads the whole table per command (no index serves
-   * atuin's LIKE), so at most `max` commands get it, planned or refused; the
-   * rest are counted in `remaining` for a later run.
+   * atuin's LIKE), so at most `max` commands get it, planned or refused, and
+   * at most `examine` repeated commands are looked at in all. A preview that
+   * stops early says where (`next`) and how many are left (`unchecked`); the
+   * next one continues from there with `after`, in command order, so it
+   * moves past commands already refused rather than checking them again.
    */
   static async keepNewestPlan(
     db: HistoryDb = getHistoryDb(),
-    max = KEEP_NEWEST_PLAN_MAX
+    options: { after?: string; max?: number; examine?: number } = {}
   ): Promise<KeepNewestPlan> {
-    // One row per repeated command, with the two checks an index answers:
-    // whether the newest copy has its second to itself, and whether a
-    // longer command extends this one byte for byte before it.
-    const groups = db.all<{ command: string; newest: string; older: number; separable: number; extended: number }>(sql`
+    const max = options.max ?? KEEP_NEWEST_PLAN_MAX;
+    const examine = options.examine ?? KEEP_NEWEST_EXAMINE_MAX;
+    const excluded = { sameSecond: { commands: 0, copies: 0 }, overmatch: { commands: 0, copies: 0 } };
+    const exclude = (why: keyof typeof excluded, older: number) => {
+      excluded[why].commands += 1;
+      excluded[why].copies += older;
+    };
+    const plan: KeepNewestPlan["plan"] = [];
+    // Scope checks made, accepted or not: refused ones (a case variant the
+    // cheap check cannot see) cost as much as accepted ones.
+    let checked = 0;
+    let examined = 0;
+    // The last command dealt with, in command order: where the next preview
+    // picks up, so a run of refused commands is passed once, not re-checked
+    // by every preview.
+    let cursor: string | null = options.after ?? null;
+    let stopped = false;
+
+    pages: for (;;) {
+      const page = this.repeatedPage(db, cursor, Math.min(KEEP_NEWEST_PAGE, examine - examined));
+      if (page.length === 0) break;
+      for (const g of page) {
+        if (examined >= examine) {
+          stopped = true;
+          break pages;
+        }
+        if (g.separable && !g.extended && checked >= max) {
+          stopped = true;
+          break pages;
+        }
+        examined += 1;
+        if (!g.separable) exclude("sameSecond", g.older);
+        else if (g.extended) exclude("overmatch", g.older);
+        else {
+          checked += 1;
+          const newest = BigInt(g.newest);
+          const scope = await ExactDelete.scope(g.command, db, newest);
+          if (scope.overmatches > 0) exclude("overmatch", g.older);
+          else
+            plan.push({
+              command: g.command,
+              newest: g.newest,
+              older: scope.matched,
+              olderCopies: await ExactDelete.olderCopies(g.command, newest, db),
+            });
+        }
+        cursor = g.command;
+      }
+      if (examined >= examine) {
+        stopped = this.repeatedAfter(db, cursor) > 0;
+        break;
+      }
+    }
+
+    const unchecked = stopped ? this.repeatedAfter(db, cursor) : 0;
+    return {
+      plan,
+      commands: plan.length,
+      removable: plan.reduce((n, p) => n + p.older, 0),
+      excluded,
+      next: unchecked > 0 ? cursor : null,
+      unchecked,
+    };
+  }
+
+  /**
+   * The next `limit` repeated commands after `after`, in command order, with
+   * the two checks an index answers: whether the newest copy has its second
+   * to itself, and whether a longer command extends this one byte for byte
+   * before it. Limited inside the grouping, so the correlated checks run for
+   * this page only, never the whole history.
+   */
+  private static repeatedPage(
+    db: HistoryDb,
+    after: string | null,
+    limit: number
+  ): Array<{ command: string; newest: string; older: number; separable: number; extended: number }> {
+    if (limit <= 0) return [];
+    return db.all(sql`
       select d.command as command, cast(d.newest as text) as newest, d.copies - 1 as older,
         (select count(*) from history s
           where s.command = d.command and s.deleted_at is null
@@ -401,47 +495,24 @@ export class HistoryStore {
             and ext.deleted_at is null and ext.timestamp < d.newest) as extended
       from (
         select command, max(timestamp) as newest, count(*) as copies
-        from history where deleted_at is null
+        from history where deleted_at is null ${after === null ? sql`` : sql`and command > ${after}`}
         group by command having count(*) > 1
+        order by command
+        limit ${limit}
       ) d
+      order by d.command
     `);
+  }
 
-    const excluded = { sameSecond: { commands: 0, copies: 0 }, overmatch: { commands: 0, copies: 0 } };
-    const exclude = (why: keyof typeof excluded, older: number) => {
-      excluded[why].commands += 1;
-      excluded[why].copies += older;
-    };
-    const plan: KeepNewestPlan["plan"] = [];
-    let remaining = 0;
-    // Scope checks made, accepted or not: the cap bounds the work, and
-    // commands refused by the full check (a case variant the cheap one
-    // cannot see) cost as much as accepted ones.
-    let checked = 0;
-    for (const g of groups) {
-      if (!g.separable) exclude("sameSecond", g.older);
-      else if (g.extended) exclude("overmatch", g.older);
-      else if (checked >= max) remaining += 1;
-      else {
-        checked += 1;
-        const newest = BigInt(g.newest);
-        const scope = await ExactDelete.scope(g.command, db, newest);
-        if (scope.overmatches > 0) exclude("overmatch", g.older);
-        else
-          plan.push({
-            command: g.command,
-            newest: g.newest,
-            older: scope.matched,
-            olderCopies: await ExactDelete.olderCopies(g.command, newest, db),
-          });
-      }
-    }
-    return {
-      plan,
-      commands: plan.length,
-      removable: plan.reduce((n, p) => n + p.older, 0),
-      excluded,
-      remaining,
-    };
+  /** How many repeated commands come after `after` in command order. */
+  private static repeatedAfter(db: HistoryDb, after: string | null): number {
+    const [row] = db.all<{ n: number }>(sql`
+      select count(*) as n from (
+        select 1 from history where deleted_at is null ${after === null ? sql`` : sql`and command > ${after}`}
+        group by command having count(*) > 1
+      )
+    `);
+    return row?.n ?? 0;
   }
 
   /** A few examples of what a category holds, so a purge can be inspected. */

@@ -33,7 +33,10 @@ interface KeepNewestPreview {
   removable: number;
   commands: number;
   excluded: Record<"sameSecond" | "overmatch", { commands: number; copies: number }>;
-  remaining: number;
+  /** Where the next preview continues; null when this one reached the end. */
+  next: string | null;
+  /** Repeated commands past `next`, not yet checked. */
+  unchecked: number;
 }
 
 /** Commands per keep-newest request: progress shows between requests. */
@@ -146,7 +149,14 @@ export function AnalysisPage() {
   const [confirming, setConfirming] = useState<{ id: string; count: number } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [progress, setProgress] = useState<string | null>(null);
-  const [keepNewest, setKeepNewest] = useState<KeepNewestPreview | null>(null);
+  /** The armed preview, and the `after` it was taken from (to step back to). */
+  const [keepNewest, setKeepNewest] = useState<(KeepNewestPreview & { from: string | null }) | null>(null);
+  /** Where "keep one per command" continues: the last preview's `next`. */
+  const [keepNewestNext, setKeepNewestNext] = useState<string | null>(null);
+  /** A keep-newest preview is in flight: one at a time, see previewKeepNewest. */
+  const [keepNewestPreviewing, setKeepNewestPreviewing] = useState(false);
+  /** Only the newest preview request may arm the plan or move the cursor. */
+  const keepNewestSeq = useRef(0);
   const push = useToastStore((s) => s.push);
   const seq = useRef(0);
   const cancelRef = useRef(false);
@@ -274,17 +284,34 @@ export function AnalysisPage() {
     }
   }
 
-  /** Previews "keep one per command", which arms its confirmation. */
-  async function previewKeepNewest() {
+  /**
+   * Previews "keep one per command", which arms its confirmation. With
+   * `after` (a previous preview's `next`) it continues past the commands
+   * already checked, so a stretch of refused ones is never checked twice.
+   */
+  async function previewKeepNewest(after: string | null = keepNewestNext) {
+    // One preview at a time, and a superseded one never lands: a second
+    // answer read after a purge had begun would replace the cursor with one
+    // past commands that purge never processed, and the next preview would
+    // skip them.
+    if (keepNewestPreviewing) return;
+    const mine = ++keepNewestSeq.current;
+    setKeepNewestPreviewing(true);
     setKeepNewest(null);
     try {
-      setKeepNewest(
-        await getJson<KeepNewestPreview>("/api/history/keep-newest/preview", {
-          expect: (v) => hasNumber("removable", "commands", "remaining")(v) && Array.isArray((v as KeepNewestPreview).plan),
-        })
-      );
+      const expect = (v: unknown) =>
+        hasNumber("removable", "commands", "unchecked")(v) && Array.isArray((v as KeepNewestPreview).plan);
+      const preview =
+        after === null
+          ? await getJson<KeepNewestPreview>("/api/history/keep-newest/preview", { expect })
+          : await postJson<KeepNewestPreview>("/api/history/keep-newest/preview", { after }, { expect });
+      if (mine !== keepNewestSeq.current) return;
+      setKeepNewest({ ...preview, from: after });
+      setKeepNewestNext(preview.next);
     } catch (err) {
-      push("error", errorMessage(err, "Could not preview."));
+      if (mine === keepNewestSeq.current) push("error", errorMessage(err, "Could not preview."));
+    } finally {
+      if (mine === keepNewestSeq.current) setKeepNewestPreviewing(false);
     }
   }
 
@@ -294,7 +321,7 @@ export function AnalysisPage() {
    * skips any that moved. Refusals and skips are counted, not fatal: the
    * plan is finite, so there is no batch to loop on.
    */
-  async function purgeKeepNewest(preview: KeepNewestPreview) {
+  async function purgeKeepNewest(preview: KeepNewestPreview & { from: string | null }) {
     setBusy("keep-newest");
     setProgress(null);
     cancelRef.current = false;
@@ -338,6 +365,10 @@ export function AnalysisPage() {
       if (refused > 0) parts.push(`${refused.toLocaleString()} refused (see the Audit Log)`);
       const text = `${stopped ? `${stopped}: ` : ""}${parts.join("; ")}.`;
       push(stopped || refused > 0 ? "error" : changed > 0 ? "info" : "success", text.charAt(0).toUpperCase() + text.slice(1));
+      // A run that did not get through its plan, or left commands that
+      // changed under it, is previewed again from where it started, so
+      // nothing it planned is skipped by the continuation.
+      if (stopped || changed > 0) setKeepNewestNext(preview.from);
       setKeepNewest(null);
       load();
     } catch (err) {
@@ -637,7 +668,8 @@ export function AnalysisPage() {
                     {!keepNewest && (
                       <button
                         onClick={() => void previewKeepNewest()}
-                        disabled={busy !== null}
+                        title={keepNewestNext ? "Continues after the commands already checked" : undefined}
+                        disabled={busy !== null || keepNewestPreviewing}
                         className="shrink-0 inline-flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1.5 text-xs text-ink-muted hover:text-ink hover:bg-hover disabled:opacity-50"
                       >
                         <Eye size={13} />
@@ -667,10 +699,21 @@ export function AnalysisPage() {
                           .
                         </p>
                       )}
-                      {keepNewest.remaining > 0 && (
+                      {keepNewest.next !== null && (
                         <p className="text-xs text-ink-muted mt-1.5">
-                          {keepNewest.remaining.toLocaleString()} more commands after these: preview again once this
-                          run is done.
+                          {keepNewest.unchecked.toLocaleString()} more repeated commands not checked yet.{" "}
+                          {keepNewest.removable > 0
+                            ? "Preview again after this run to continue with them."
+                            : null}
+                          {keepNewest.removable === 0 && busy === null && (
+                            <button
+                              type="button"
+                              onClick={() => void previewKeepNewest(keepNewest.next)}
+                              className="underline hover:text-ink"
+                            >
+                              Check the next ones
+                            </button>
+                          )}
                         </p>
                       )}
                       {keepNewest.removable > 0 && (
@@ -695,7 +738,11 @@ export function AnalysisPage() {
                         <button
                           onClick={() => {
                             if (busy === "keep-newest") cancelRef.current = true;
-                            else setKeepNewest(null);
+                            else {
+                              // Not run: the next preview starts where this one did.
+                              setKeepNewestNext(keepNewest.from);
+                              setKeepNewest(null);
+                            }
                           }}
                           className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs text-ink-muted hover:text-ink"
                         >

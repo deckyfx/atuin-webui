@@ -204,9 +204,12 @@ as the token (TLS, or plain HTTP from a private network under
 once and stays listed as revoked, with when it was last used (recorded to the
 minute). A key cannot create, list or revoke keys, so a leaked one cannot mint
 more or hide itself; only a browser sign-in or the setup token can. Creating
-a key also needs an owner the sync server can confirm, so none is issued
-during setup or a sync-server outage; listing and revoking work regardless,
-so a leaked key can be revoked during an outage too. A request with an `Authorization: Bearer`
+a key also needs a known owner: none is issued during setup, or while the
+owner cannot be established (the client was logged in again and the sync
+server cannot be reached to say as whom). A sync-server outage alone does
+not block it when the owner is already recorded for the client's current
+login. Listing and revoking work regardless, so a leaked key can always be
+revoked. A request with an `Authorization: Bearer`
 header is judged by that header alone: a wrong, revoked or malformed key is
 refused even if a signed-in browser's cookie comes with it. Logging the
 client in as a different account revokes every key, as it signs every
@@ -325,9 +328,16 @@ Prune), so purging `lsof` in the same batch does not free the bare `ls`.
 
 **Agent-run commands** (Analysis) are the commands atuin recorded as run by an
 AI agent, and only those no human ever typed: deleting removes every copy of
-a command, so one you also ran yourself is never offered, and one you type
-while the purge runs is skipped. It needs an atuin recent enough to record
-authors, and is hidden otherwise.
+a command, so one you also ran yourself is never offered. Right before each
+command is deleted the dashboard checks again that no live copy is a
+person's, and skips the command if one is. That check and atuin's delete are
+separate steps, so it narrows the window rather than closing it; what closes
+it is that the delete itself asks atuin for agent copies only
+(`atuin search --author '$all-agent' --delete`), so a copy you type even
+while atuin is deleting is outside its reach and stays. It needs an atuin
+recent enough to record authors, and is hidden otherwise; an atuin whose
+`search` has no `--author` makes the purge refuse each command rather than
+delete without the filter.
 
 **The server database is metadata only.** Command text on the server is
 end-to-end encrypted, so the admin pages show accounts, sessions and record

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { sql } from "drizzle-orm";
-import { AtuinCli } from "../atuin-cli";
+import { AtuinCli, type SearchRule } from "../atuin-cli";
 import { atuinInstant, copiesFingerprint, ExactDelete } from "../exact-delete";
 import { historyFixture, type FixtureRow } from "../../stores/__tests__/history-fixture";
 import { HistoryStore } from "../../stores/history-store";
@@ -256,7 +256,7 @@ describe("review scenarios: keep-newest confirmation", () => {
     keepNewest: true,
     newest: new Map(plan.map((p) => [p.command, BigInt(p.newest)])),
     expected: new Map(plan.map((p) => [p.command, p.older])),
-    olderCopies: new Map(plan.map((p) => [p.command, p.olderCopies])),
+    confirmedCopies: new Map(plan.map((p) => [p.command, p.olderCopies])),
   });
 
   test("an older copy swapped for another (A/B to B/D, same newest, same count) is not deleted", async () => {
@@ -301,13 +301,75 @@ describe("review scenarios: keep-newest confirmation", () => {
     const db = historyFixture(rows, true);
     const scope = spyOn(ExactDelete, "scope");
     try {
-      const plan = await HistoryStore.keepNewestPlan(db, 2);
+      const plan = await HistoryStore.keepNewestPlan(db, { max: 2 });
       expect(scope).toHaveBeenCalledTimes(2);
       expect(plan.plan).toEqual([]);
       expect(plan.excluded.overmatch.commands).toBe(2);
-      expect(plan.remaining).toBe(4);
+      expect(plan.unchecked).toBe(4);
+      expect(plan.next).toBe("cmd1");
     } finally {
       scope.mockRestore();
     }
+  });
+});
+
+describe("review round 2: keep-newest", () => {
+  test("a copy tied with the newest that arrives during atuin's preview refuses the command", async () => {
+    const db = history([
+      { id: "a", at: NOON - 60_000, command: "make" },
+      { id: "n", at: NOON, command: "make", cwd: "/one" },
+    ]);
+    const tie = spyOn(AtuinCli, "previewDeleteIds").mockImplementation(async (rule) => {
+      db.run(sql`insert into history (id, timestamp, duration, exit, command, cwd, session, hostname, author_kind)
+                 values ('t', ${BigInt(NOON) * 1_000_000n}, 1, 0, 'make', '/two', 's', 'box:u', 1)`);
+      return db
+        .all<{ id: string }>(sql`select id from history where deleted_at is null and command = 'make' and timestamp < ${atuinBeforeNs(rule.before!)}`)
+        .map((r) => r.id);
+    });
+    spies.push(tie);
+    const { results } = await ExactDelete.run(["make"], { db, keepNewest: true });
+    expect(results[0]?.ok).toBe(false);
+    expect(results[0]?.message).toMatch(/share the newest/);
+    expect(live(db)).toEqual(["a", "n", "t"]);
+  });
+});
+
+describe("review round 2: keep-newest previews advance", () => {
+  /** Repeated commands `cmd0..` each blocked by a case variant, then a deletable `z`. */
+  function blockedThenZ(blocked: number): HistoryDb {
+    const rows: FixtureRow[] = [];
+    for (let i = 0; i < blocked; i++) {
+      rows.push({ id: `o${i}`, at: NOON - 60_000, command: `cmd${i}` });
+      rows.push({ id: `n${i}`, at: NOON, command: `cmd${i}` });
+      rows.push({ id: `v${i}`, at: NOON - 30_000, command: `CMD${i} --x` });
+    }
+    rows.push({ id: "zo", at: NOON - 60_000, command: "z" }, { id: "zn", at: NOON, command: "z" });
+    return historyFixture(rows, true);
+  }
+
+  test("a preview stopped by the cap continues after the last command it checked", async () => {
+    const db = blockedThenZ(3);
+    const first = await HistoryStore.keepNewestPlan(db, { max: 2 });
+    expect(first.plan).toEqual([]);
+    expect(first.next).toBe("cmd1");
+    expect(first.unchecked).toBe(2);
+    const second = await HistoryStore.keepNewestPlan(db, { max: 2, after: first.next! });
+    expect(second.plan.map((p) => p.command)).toEqual(["z"]);
+    expect(second.next).toBeNull();
+    expect(second.unchecked).toBe(0);
+  });
+
+  test("the cheap checks are bounded too: a preview examines at most `examine` repeated commands", async () => {
+    const rows: FixtureRow[] = [];
+    for (let i = 0; i < 5; i++) {
+      // Each tied with its own newest: excluded by the cheap check alone.
+      rows.push({ id: `a${i}`, at: NOON, command: `c${i}`, cwd: "/one" });
+      rows.push({ id: `b${i}`, at: NOON, command: `c${i}`, cwd: "/two" });
+    }
+    const db = historyFixture(rows, true);
+    const plan = await HistoryStore.keepNewestPlan(db, { examine: 3 });
+    expect(plan.excluded.sameSecond.commands).toBe(3);
+    expect(plan.next).toBe("c2");
+    expect(plan.unchecked).toBe(2);
   });
 });

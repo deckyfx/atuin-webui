@@ -14,7 +14,7 @@ import { Doctor } from "../services/doctor";
 import { installAtuin } from "../services/atuin-binary";
 import { envConfig } from "../env-config";
 import { Account, actorOf, type Authentication } from "../services/account";
-import { VerbPurge } from "../services/verb-purge";
+import { VerbPurge, type BareDecision } from "../services/verb-purge";
 import { ApiKeys, MAX_KEY_NAME } from "../services/api-keys";
 import { MAX_DISPLAY_NAME, Profile } from "../services/profile";
 import { sessionPlugin } from "./routeSession";
@@ -465,6 +465,7 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       // per-copy rule (Agent-run: every copy an agent's) is checked again
       // right before each delete, since the listing can be stale by then.
       let everyCopy: string | undefined;
+      let atuinAuthor: string | undefined;
       if (body.category !== undefined) {
         const category = HistoryStore.categories().find((c) => c.id === body.category);
         if (!category) {
@@ -472,6 +473,7 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
           return { message: `Unknown category: ${body.category}` };
         }
         everyCopy = category.copyPredicate;
+        atuinAuthor = category.atuinAuthor;
       }
       // The counts the user confirmed, when the page sends them (History
       // does; the Analysis purges, which never show per-command counts, do
@@ -485,6 +487,7 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         run: {
           ...(body.expected ? { expected: new Map(body.expected.map((e) => [e.command, e.total])) } : {}),
           ...(everyCopy !== undefined ? { everyCopy } : {}),
+          ...(atuinAuthor !== undefined ? { atuinAuthor } : {}),
         },
       });
     },
@@ -589,6 +592,13 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   // repeated command but its newest goes, whatever directory or machine it
   // ran on; ExactDelete keeps the newest (see its `keepNewest`).
   .get("/history/keep-newest/preview", async () => await HistoryStore.keepNewestPlan())
+  // The continuation: `after` is the previous preview's `next`, a command,
+  // which may be a long multi-line script -- a body, not a query string.
+  .post(
+    "/history/keep-newest/preview",
+    async ({ body }) => await HistoryStore.keepNewestPlan(undefined, { after: body.after }),
+    { body: t.Object({ after: t.String({ minLength: 1 }) }) }
+  )
   .post(
     "/history/keep-newest",
     async ({ body, set, auth }) =>
@@ -607,7 +617,7 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
           // Older copies only: with keepNewest, ExactDelete counts the copies
           // before the newest, which is what the plan's `older` is.
           expected: new Map(body.commands.map((c) => [c.command, c.older])),
-          olderCopies: new Map(body.commands.map((c) => [c.command, c.olderCopies])),
+          confirmedCopies: new Map(body.commands.map((c) => [c.command, c.olderCopies])),
         },
       }),
     {
@@ -727,13 +737,18 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       // as the preview the caller confirmed said (Batch Prune sends it),
       // else as it stands now for the whole batch (Analysis). Either way an
       // earlier verb's delete cannot widen a later one; see VerbPurge.plan.
-      let bare: Map<string, number>;
+      let bare: Map<string, BareDecision>;
       if (body.expected) {
-        bare = new Map(body.expected.map((e) => [e.verb.trim(), e.bare]));
+        bare = new Map(
+          body.expected.map((e) => [e.verb.trim(), { count: e.bare, ...(e.bareCopies ? { copies: e.bareCopies } : {}) }])
+        );
         const uncounted = body.verbs.filter((v) => !bare.has(v.trim())).length;
-        if (uncounted > 0) {
+        // Which bare copies, not only how many: without the fingerprint a
+        // copy synced in for a previewed one would pass the count check.
+        const unbound = [...bare.values()].filter((d) => d.count > 0 && d.copies === undefined).length;
+        if (uncounted > 0 || unbound > 0) {
           set.status = 422;
-          return { message: `${uncounted} of the verbs have no previewed count. Preview again before purging.` };
+          return { message: `${uncounted + unbound} of the verbs have no previewed scope. Preview again before purging.` };
         }
         // Opened before the audit row, so a missing history.db is a 503
         // with nothing left pending in the log.
@@ -754,13 +769,16 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       const results = await VerbPurge.runAll(body.verbs, { bare });
 
       const removed = results.reduce((n, r) => n + r.removed, 0);
-      const kept = results.filter((r) => r.bareKept > 0);
+      const kept = results.filter((r) => r.bareKept !== null && r.bareKept > 0);
+      // Kept on purpose but not countable: said, rather than left out.
+      const uncounted = results.filter((r) => r.ok && r.bareKept === null);
       await AuditStore.complete(auditId, {
         succeeded: results.every((r) => r.ok),
         matchedCount: removed,
         output: [
           ...results.filter((r) => !r.ok).map((r) => `${r.verb}: ${r.message}`),
           ...kept.map((r) => `${r.verb}: ${r.bareKept} bare kept (a longer command starts the same way).`),
+          ...uncounted.map((r) => `${r.verb}: ${r.message ?? "bare copies kept; count unknown."}`),
         ].join("\n"),
       });
 
@@ -777,7 +795,15 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         // What the confirmed preview said each verb's bare half removes
         // (its perVerb `bare`; 0 keeps them).
         expected: t.Optional(
-          t.Array(t.Object({ verb: t.String({ minLength: 1 }), bare: t.Integer({ minimum: 0 }) }), { maxItems: 50 })
+          t.Array(
+            t.Object({
+              verb: t.String({ minLength: 1 }),
+              bare: t.Integer({ minimum: 0 }),
+              // The preview's `bareCopies`; required when `bare` is not 0.
+              bareCopies: t.Optional(t.String({ pattern: "^[0-9a-f]{64}$" })),
+            }),
+            { maxItems: 50 }
+          )
         ),
       }),
     }

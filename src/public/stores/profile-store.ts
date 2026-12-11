@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { errorMessage, getJson, SESSION_LOST_EVENT } from "../lib/http";
+import { errorMessage, getJson } from "../lib/http";
 
 /** The owner's profile, as GET /api/profile answers. */
 export interface OwnerProfile {
@@ -22,7 +22,20 @@ interface ProfileState {
   retry: () => void;
   /** Replaces the profile after a save, so every badge updates at once. */
   set: (profile: OwnerProfile) => void;
-  /** Forgets the profile: the session it was read under is over. */
+  /** A token for the current session, taken when a save starts. */
+  session: () => number;
+  /**
+   * Applies a save's answer, unless the store was reset (the session ended,
+   * someone signed in) since `token` was taken: that answer is the previous
+   * session's and must not replace the new owner's profile.
+   */
+  applySave: (token: number, profile: OwnerProfile) => void;
+  /**
+   * Forgets the profile: the session it was read under is over. Called by
+   * SetupGate when the server confirms there is no session, and after a
+   * sign-in -- not on every "session lost" signal, which a failed sign-out
+   * request also raises while the session is still live.
+   */
   reset: () => void;
 }
 
@@ -51,8 +64,8 @@ export const useProfileStore = create<ProfileState>((set, get) => {
       })
       .catch((err) => {
         // The badge keeps its quiet fallback; the Profile page shows this
-        // with a retry. A lost session is reported by the http helper's own
-        // event, which resets the store.
+        // with a retry. A lost session is handled by SetupGate, which resets
+        // the store once the server confirms it.
         if (mine === generation) set({ error: errorMessage(err, "Could not load the profile.") });
       })
       .finally(() => {
@@ -71,6 +84,10 @@ export const useProfileStore = create<ProfileState>((set, get) => {
       fetchProfile();
     },
     set: (profile) => set({ profile, error: null }),
+    session: () => generation,
+    applySave: (token, profile) => {
+      if (token === generation) set({ profile, error: null });
+    },
     reset: () => {
       generation += 1;
       fetching = false;
@@ -78,12 +95,6 @@ export const useProfileStore = create<ProfileState>((set, get) => {
     },
   };
 });
-
-// The session ended (or changed hands): whoever signs in next may be another
-// owner, and must not be shown this one's name and picture.
-if (typeof window !== "undefined") {
-  window.addEventListener(SESSION_LOST_EVENT, () => useProfileStore.getState().reset());
-}
 
 /** The name to show for the owner: the display name, else the username. */
 export function shownName(profile: OwnerProfile | null): string {

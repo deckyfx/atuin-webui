@@ -71,6 +71,8 @@ export function SetupGate({ children }: { children: React.ReactNode }) {
       if (seq !== requestSeq.current) return;
       setSession(s);
       if (!s.authenticated) {
+        // Confirmed signed out: whoever signs in next may be another owner.
+        useProfileStore.getState().reset();
         setStatus(null);
         setLoadError(null);
         return;

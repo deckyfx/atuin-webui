@@ -14,6 +14,21 @@ export interface VerbPreview extends PreviewResult {
    * `pwd`), which the exact delete refuses. Not in `total`.
    */
   bareKept: number;
+  /**
+   * Which bare copies go (ExactDelete's copiesFingerprint), when any do; null
+   * otherwise. Sent back with the purge so only those copies are deleted.
+   */
+  bareCopies: string | null;
+}
+
+/**
+ * What a purge does with one verb's bare copies, decided before anything is
+ * deleted: `count` copies go (0: they stay), and when any go, `copies`
+ * fingerprints which.
+ */
+export interface BareDecision {
+  count: number;
+  copies?: string;
 }
 
 /** What purging one verb did. */
@@ -24,9 +39,17 @@ export interface VerbPurgeResult {
   removed: number;
   /** Of `removed`, the bare invocations. */
   bareRemoved: number;
-  /** Bare invocations left because removing them would overmatch. */
-  bareKept: number;
+  /**
+   * Bare invocations left because removing them would overmatch (or the
+   * preview said they stay). Null when they could not be counted.
+   */
+  bareKept: number | null;
   message?: string;
+  /**
+   * atuin failed during the bare delete and may have removed some bare
+   * copies; `removed` counts only what is known. Preview before retrying.
+   */
+  outcomeUnknown?: boolean;
 }
 
 /**
@@ -54,6 +77,7 @@ export class VerbPurge {
       sample: removable > 0 ? [withArgs.verb, ...withArgs.sample] : withArgs.sample,
       bare: removable,
       bareKept: bare.matched - removable,
+      bareCopies: removable > 0 ? await ExactDelete.exactCopies(withArgs.verb, db) : null,
     };
   }
 
@@ -69,12 +93,13 @@ export class VerbPurge {
    *
    * @throws HistoryUnavailableError when history.db cannot be opened.
    */
-  static async plan(verbs: readonly string[], db: HistoryDb = getHistoryDb()): Promise<Map<string, number>> {
-    const plan = new Map<string, number>();
+  static async plan(verbs: readonly string[], db: HistoryDb = getHistoryDb()): Promise<Map<string, BareDecision>> {
+    const plan = new Map<string, BareDecision>();
     for (const verb of verbs) {
       const name = verb.trim();
       const bare = await ExactDelete.bareVerbScope(name, db);
-      plan.set(name, bare.overmatches === 0 ? bare.matched : 0);
+      const count = bare.overmatches === 0 ? bare.matched : 0;
+      plan.set(name, count > 0 ? { count, copies: await ExactDelete.exactCopies(name, db) } : { count: 0 });
     }
     return plan;
   }
@@ -86,9 +111,9 @@ export class VerbPurge {
    */
   static async runAll(
     verbs: readonly string[],
-    options: { db?: HistoryDb; bare?: ReadonlyMap<string, number> } = {}
+    options: { db?: HistoryDb; bare?: ReadonlyMap<string, BareDecision> } = {}
   ): Promise<VerbPurgeResult[]> {
-    let plan: ReadonlyMap<string, number>;
+    let plan: ReadonlyMap<string, BareDecision>;
     try {
       plan = options.bare ?? (await this.plan(verbs, options.db ?? getHistoryDb()));
     } catch (err) {
@@ -97,7 +122,7 @@ export class VerbPurge {
     }
     const results: VerbPurgeResult[] = [];
     for (const verb of verbs) {
-      results.push(await this.run(verb, plan.get(verb.trim()) ?? 0, options.db));
+      results.push(await this.run(verb, plan.get(verb.trim()) ?? { count: 0 }, options.db));
     }
     return results;
   }
@@ -111,7 +136,7 @@ export class VerbPurge {
    * so a bare copy that arrived since, or a neighbour that now blocks it,
    * refuses the bare half instead of widening or quietly shrinking it.
    */
-  static async run(verb: string, bare: number, db?: HistoryDb): Promise<VerbPurgeResult> {
+  static async run(verb: string, bare: BareDecision, db?: HistoryDb): Promise<VerbPurgeResult> {
     const failed = (message: string, removed = 0): VerbPurgeResult => ({
       verb,
       ok: false,
@@ -148,23 +173,51 @@ export class VerbPurge {
     if (!res.ok) return failed((res.stderr || "").trim() || `atuin exited ${res.exitCode}.`);
     const removedWithArgs = res.nothingMatched ? 0 : withArgs;
 
-    if (bare === 0) {
-      // Confirmed to stay. Counted for the report only; a failure to count
-      // is not a failure of the purge.
-      let kept = 0;
+    if (bare.count === 0) {
+      // Confirmed to stay. Counted for the report only: a failure to count
+      // is not a failure of the purge, but it is not "none kept" either.
       try {
-        kept = (await ExactDelete.scope(name, history)).matched;
-      } catch {
-        // Unknown; reported as 0 kept.
+        const kept = (await ExactDelete.scope(name, history)).matched;
+        return { verb: name, ok: true, removed: removedWithArgs, bareRemoved: 0, bareKept: kept };
+      } catch (err) {
+        return {
+          verb: name,
+          ok: true,
+          removed: removedWithArgs,
+          bareRemoved: 0,
+          bareKept: null,
+          message: `Bare copies kept as confirmed; could not count them. ${err instanceof Error ? err.message : ""}`.trim(),
+        };
       }
-      return { verb: name, ok: true, removed: removedWithArgs, bareRemoved: 0, bareKept: kept };
     }
 
+    // Bare copies only go with the fingerprint of the copies that were
+    // confirmed: without it a sync could swap one copy for another at the
+    // same count and the swapped-in copy would be deleted unseen.
+    if (bare.copies === undefined) {
+      return failed(
+        `Removed ${removedWithArgs} with arguments; bare copies kept: no confirmed copies to hold the delete to. Preview again.`,
+        removedWithArgs
+      );
+    }
     const { results, removedRows } = await ExactDelete.run([name], {
       db: history,
-      expected: new Map([[name, bare]]),
+      expected: new Map([[name, bare.count]]),
+      confirmedCopies: new Map([[name, bare.copies]]),
     });
     const outcome = results[0];
+    if (outcome?.outcomeUnknown) {
+      // atuin may have removed some bare copies before failing: neither
+      // "removed" nor "not removed" is known, so the result says so.
+      return {
+        ...failed(
+          `Removed ${removedWithArgs} with arguments; atuin failed during the bare delete and may have ` +
+            `removed some bare copies. Preview again before retrying. ${outcome.message ?? ""}`.trim(),
+          removedWithArgs
+        ),
+        outcomeUnknown: true,
+      };
+    }
     if (!outcome?.ok) {
       return failed(
         `Removed ${removedWithArgs} with arguments; the bare command was not removed. ${outcome?.message ?? ""}`.trim(),

@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { sql } from "drizzle-orm";
 import { AtuinCli } from "../atuin-cli";
-import { VerbPurge } from "../verb-purge";
+import { VerbPurge, type BareDecision } from "../verb-purge";
+import { copiesFingerprint, ExactDelete } from "../exact-delete";
 import { historyFixture } from "../../stores/__tests__/history-fixture";
 import type { HistoryDb } from "../../stores/history-query";
 import { fakeAtuin } from "./fake-atuin";
@@ -80,7 +81,7 @@ describe("a batch purges what was previewed, whatever order it runs in", () => {
     test(`["ls", "ls -l", "lsof"] with verbs ${JSON.stringify(verbs)} keeps the bare ls`, async () => {
       const db = history(["ls", "ls -l", "lsof"]);
       const plan = await VerbPurge.plan(verbs, db);
-      expect(plan.get("ls")).toBe(0);
+      expect(plan.get("ls")).toEqual({ count: 0 });
       const results = await VerbPurge.runAll(verbs, { db });
       expect(results.reduce((n, r) => n + r.removed, 0)).toBe(2);
       expect(live(db)).toEqual(["ls"]);
@@ -89,7 +90,7 @@ describe("a batch purges what was previewed, whatever order it runs in", () => {
 
   test("the bare counts a preview confirmed are held to: a bare copy that arrived since is refused", async () => {
     const db = history(["pwd", "pwd -P"]);
-    const confirmed = new Map([["pwd", 1]]);
+    const confirmed = new Map([["pwd", { count: 1, copies: copiesFingerprint(["r0"]) }]]);
     db.run(sql`insert into history (id, timestamp, duration, exit, command, cwd, session, hostname, author_kind) values ('late', 1, 1, 0, 'pwd', '/', 's', 'box:u', 1)`);
     const [result] = await VerbPurge.runAll(["pwd"], { db, bare: confirmed });
     expect(result).toMatchObject({ ok: false, removed: 1, bareRemoved: 0 });
@@ -99,7 +100,7 @@ describe("a batch purges what was previewed, whatever order it runs in", () => {
 
   test("a bare count confirmed as 0 stays, even once it would be deletable", async () => {
     const db = history(["pwd", "pwd -P"]);
-    const [result] = await VerbPurge.runAll(["pwd"], { db, bare: new Map([["pwd", 0]]) });
+    const [result] = await VerbPurge.runAll(["pwd"], { db, bare: new Map([["pwd", { count: 0 }]]) });
     expect(result).toMatchObject({ ok: true, removed: 1, bareRemoved: 0, bareKept: 1 });
     expect(live(db)).toEqual(["pwd"]);
   });
@@ -109,9 +110,12 @@ describe("review scenarios", () => {
   test("a confirmed 0 for bare `ls` holds after `lsof` is purged first in the same batch", async () => {
     const db = history(["ls", "ls -l", "lsof"]);
     // As Batch Prune sends it: the preview's own per-verb bare counts.
-    const preview = new Map<string, number>();
-    for (const verb of ["lsof", "ls"]) preview.set(verb, (await VerbPurge.preview(verb, db)).bare);
-    expect(preview.get("ls")).toBe(0);
+    const preview = new Map<string, BareDecision>();
+    for (const verb of ["lsof", "ls"]) {
+      const p = await VerbPurge.preview(verb, db);
+      preview.set(verb, { count: p.bare, ...(p.bareCopies ? { copies: p.bareCopies } : {}) });
+    }
+    expect(preview.get("ls")?.count).toBe(0);
     const results = await VerbPurge.runAll(["lsof", "ls"], { db, bare: preview });
     expect(results.map((r) => r.ok)).toEqual([true, true]);
     expect(live(db)).toEqual(["ls"]);
@@ -131,5 +135,49 @@ describe("review scenarios", () => {
     expect(results[0]).toMatchObject({ verb: "pwd", ok: true, removed: 2 });
     expect(results[1]).toMatchObject({ verb: "date", ok: false, removed: 0 });
     expect(results[1]?.message).toMatch(/spawn failed/);
+  });
+});
+
+describe("review round 2: the bare half", () => {
+  test("a bare copy swapped for another since the preview (same count) is not deleted", async () => {
+    const db = history(["pwd", "pwd -P"]);
+    const p = await VerbPurge.preview("pwd", db);
+    expect(p.bare).toBe(1);
+    // A sync tombstones the previewed copy and brings in another bare pwd.
+    db.run(sql`update history set deleted_at = 1 where id = 'r0'`);
+    db.run(sql`insert into history (id, timestamp, duration, exit, command, cwd, session, hostname, author_kind)
+               values ('r9', 9, 1, 0, 'pwd', '/', 's', 'box:u', 1)`);
+    const [result] = await VerbPurge.runAll(["pwd"], { db, bare: new Map([["pwd", { count: p.bare, copies: p.bareCopies! }]]) });
+    expect(result).toMatchObject({ ok: false, removed: 1, bareRemoved: 0 });
+    expect(live(db)).toEqual(["pwd"]);
+  });
+
+  test("bare copies confirmed without their fingerprint are kept, never deleted on the count alone", async () => {
+    const db = history(["pwd", "pwd -P"]);
+    const [result] = await VerbPurge.runAll(["pwd"], { db, bare: new Map([["pwd", { count: 1 }]]) });
+    expect(result).toMatchObject({ ok: false, removed: 1, bareRemoved: 0 });
+    expect(live(db)).toEqual(["pwd"]);
+  });
+
+  test("an unknown bare outcome is reported as unknown, never as 'not removed'", async () => {
+    const db = history(["pwd", "pwd -P"]);
+    const run = spyOn(ExactDelete, "run").mockResolvedValue({
+      results: [{ command: "pwd", ok: false, removed: 0, outcomeUnknown: true, message: "Outcome unknown: atuin exited 1." }],
+      removedRows: 0,
+    });
+    spies.push(run);
+    const [result] = await VerbPurge.runAll(["pwd"], { db });
+    expect(result).toMatchObject({ ok: false, removed: 1, outcomeUnknown: true });
+    expect(result?.message).toMatch(/may have removed/);
+    expect(result?.message).not.toMatch(/was not removed/);
+  });
+
+  test("a kept bare count that cannot be read is unknown (null), and the purge still succeeds", async () => {
+    const db = history(["pwd", "pwd -P"]);
+    const scope = spyOn(ExactDelete, "scope").mockRejectedValue(new Error("busy"));
+    spies.push(scope);
+    const [result] = await VerbPurge.runAll(["pwd"], { db, bare: new Map([["pwd", { count: 0 }]]) });
+    expect(result).toMatchObject({ ok: true, removed: 1, bareKept: null });
+    expect(result?.message).toMatch(/could not count/i);
   });
 });

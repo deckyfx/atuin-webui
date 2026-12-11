@@ -3,6 +3,7 @@ import { sql } from "drizzle-orm";
 import { AtuinCli, type SearchRule } from "../atuin-cli";
 import { atuinPrefixPattern } from "../exact-delete";
 import type { HistoryDb } from "../../stores/history-query";
+import { agentPredicate } from "../../stores/insights-store";
 
 /**
  * atuin's `--before` as v18.25.1 applies it: parsed to the second, the
@@ -18,10 +19,12 @@ export function atuinBeforeNs(before: string): bigint {
 /** The ids atuin's prefix search for `rule` reaches in `db`. */
 function matches(db: HistoryDb, rule: SearchRule): string[] {
   const bound = rule.before === undefined ? sql`` : sql`and timestamp < ${atuinBeforeNs(rule.before)}`;
+  // `--author '$all-agent'` as atuin applies it, which agentPredicate mirrors.
+  const author = rule.author?.includes("$all-agent") ? sql`and ${sql.raw(agentPredicate("kind"))}` : sql``;
   return db
     .all<{ id: string }>(
       sql`select id from history where deleted_at is null
-          and command like ${atuinPrefixPattern(rule.query)} ${bound}`
+          and command like ${atuinPrefixPattern(rule.query)} ${bound} ${author}`
     )
     .map((r) => r.id);
 }

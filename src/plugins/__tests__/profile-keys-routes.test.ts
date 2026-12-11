@@ -384,7 +384,7 @@ describe("a verb purge on a machine without history.db", () => {
       throw new historyDb.HistoryUnavailableError("/nowhere/history.db");
     });
     try {
-      for (const body of [{ verbs: ["pwd"] }, { verbs: ["pwd"], expected: [{ verb: "pwd", bare: 1 }] }]) {
+      for (const body of [{ verbs: ["pwd"] }, { verbs: ["pwd"], expected: [{ verb: "pwd", bare: 1, bareCopies: "a".repeat(64) }] }]) {
         const res = await call("POST", "/api/prune/execute-verbs", TOKEN(), body);
         expect(res.status).toBe(503);
       }

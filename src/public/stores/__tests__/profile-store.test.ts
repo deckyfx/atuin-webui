@@ -57,3 +57,18 @@ describe("profile store", () => {
     }
   });
 });
+
+describe("review round 2: profile store", () => {
+  test("a save answered after a reset (another sign-in) is discarded", () => {
+    const token = useProfileStore.getState().session();
+    useProfileStore.getState().reset();
+    useProfileStore.getState().applySave(token, ALICE);
+    expect(useProfileStore.getState().profile).toBeNull();
+  });
+
+  test("a save answered in the same session is applied", () => {
+    const token = useProfileStore.getState().session();
+    useProfileStore.getState().applySave(token, ALICE);
+    expect(useProfileStore.getState().profile).toEqual(ALICE);
+  });
+});

@@ -221,6 +221,14 @@ export class ExactDelete {
    * `beforeNs`: what "keep one per command" confirms it will delete.
    */
   static async olderCopies(command: string, beforeNs: bigint, db: HistoryDb = getHistoryDb()): Promise<string> {
+    return this.exactCopies(command, db, beforeNs);
+  }
+
+  /**
+   * {@link copiesFingerprint} of every live exact copy of `command` (older
+   * than `beforeNs` when given): what a preview confirms a delete removes.
+   */
+  static async exactCopies(command: string, db: HistoryDb = getHistoryDb(), beforeNs?: bigint): Promise<string> {
     return copiesFingerprint(await this.exactIds(command, db, beforeNs));
   }
 
@@ -273,6 +281,11 @@ export class ExactDelete {
    * every live exact copy must meet; checked before atuin is asked and again
    * just before the delete, so a command that stopped qualifying since it
    * was listed (the owner typed an agent-run command) is refused whole.
+   * Those checks and atuin's delete are separate steps, so they narrow the
+   * window without closing it; `atuinAuthor` closes it for authorship, by
+   * having atuin's preview and delete (every pass of it) match only the
+   * copies that rule allows. A copy recorded after the last check is then
+   * left alone rather than deleted uncounted.
    *
    * Never throws. A failure on one command is recorded and the batch goes on,
    * so the results always account for every delete that did complete — the
@@ -307,13 +320,22 @@ export class ExactDelete {
        */
       newest?: ReadonlyMap<string, bigint>;
       /**
-       * With keepNewest: {@link copiesFingerprint} of the older copies each
-       * command was confirmed with. Same newest and same count can still be
-       * other copies (a sync tombstoned one and brought in another), so the
-       * copies about to go are compared by identity before the delete.
+       * {@link copiesFingerprint} of the copies each command was confirmed
+       * with: the older copies for keepNewest, every copy otherwise (a bare
+       * verb). Same count can still be other copies (a sync tombstoned one
+       * and brought in another), so the copies about to go are compared by
+       * identity right before the delete.
        */
-      olderCopies?: ReadonlyMap<string, string>;
+      confirmedCopies?: ReadonlyMap<string, string>;
       everyCopy?: string;
+      /**
+       * An `--author` filter for atuin's own preview and delete, matching
+       * `everyCopy` (Agent-run: `$all-agent`). The dashboard's re-checks of
+       * `everyCopy` cannot cover a copy recorded while atuin is deleting --
+       * atuin searches again after each pass -- but atuin's filter does: a
+       * person's copy typed then is outside what the delete reaches.
+       */
+      atuinAuthor?: string;
     } = {}
   ): Promise<{ results: ExactDeleteResult[]; removedRows: number }> {
     const results: ExactDeleteResult[] = [];
@@ -435,6 +457,7 @@ export class ExactDelete {
         searchMode: "prefix",
         filterMode: "global",
         ...(before === undefined ? {} : { before: atuinInstant(before) }),
+        ...(options.atuinAuthor === undefined ? {} : { author: [options.atuinAuthor] }),
       };
 
       // The SQL scope is only what atuin will delete if atuin searches the way
@@ -511,14 +534,39 @@ export class ExactDelete {
           continue;
         }
       }
-      const confirmedCopies = options.olderCopies?.get(command);
+      if (before !== undefined) {
+        // The tie check above ran before atuin's preview; a copy synced in at
+        // the newest timestamp meanwhile leaves the older set and the bound
+        // unchanged, and would leave two "newest" copies after the delete.
+        let tiedNow: number;
+        try {
+          tiedNow = await this.copiesAt(command, before, options.db);
+        } catch (err) {
+          results.push({ command, ok: false, removed: 0, message: `Skipped: could not re-read history.db. ${reasonOf(err, command)}` });
+          continue;
+        }
+        if (tiedNow !== 1) {
+          results.push({
+            command,
+            ok: false,
+            removed: 0,
+            scopeChanged: tiedNow === 0 || undefined,
+            message:
+              tiedNow === 0
+                ? "Skipped: its newest copy is gone. Preview again."
+                : `Refusing: ${tiedNow} copies share the newest timestamp, so none can be kept alone.`,
+          });
+          continue;
+        }
+      }
+      const confirmedCopies = options.confirmedCopies?.get(command);
       if (confirmedCopies !== undefined && copiesFingerprint(exactNow) !== confirmedCopies) {
         results.push({
           command,
           ok: false,
           removed: 0,
           scopeChanged: true,
-          message: "Skipped: its older copies are not the ones previewed. Preview again.",
+          message: "Skipped: the copies it would delete are not the ones previewed. Preview again.",
         });
         continue;
       }

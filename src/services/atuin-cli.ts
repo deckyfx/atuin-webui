@@ -82,6 +82,14 @@ export interface SearchRule {
   cwd?: string;
   /** Restrict to an exit code. */
   exit?: number;
+  /**
+   * `--author`, each value one flag: `$all-agent`, `$all-user` or a name.
+   * atuin applies it to every search pass of a `--delete` too (verified
+   * against v18.25.1), so it bounds what a delete can reach, not just what
+   * a preview shows. A binary without the flag rejects it, so a caller
+   * relying on it fails closed.
+   */
+  author?: string[];
   /** Natural-language dates, e.g. "30 days ago". */
   before?: string;
   after?: string;
@@ -395,6 +403,7 @@ export class AtuinCli {
     ];
     if (rule.cwd) args.push("--cwd", rule.cwd);
     if (rule.exit !== undefined) args.push("--exit", String(rule.exit));
+    for (const author of rule.author ?? []) args.push("--author", author);
     if (rule.before) args.push("--before", rule.before);
     if (rule.after) args.push("--after", rule.after);
     if (rule.limit !== undefined) args.push("--limit", String(rule.limit));

@@ -39,7 +39,8 @@ const labelClass = "block text-xs uppercase tracking-wider text-ink-subtle mb-1.
 
 /** Display name and email, with the avatar they produce. */
 function ProfileForm({ profile }: { profile: OwnerProfile }) {
-  const setProfile = useProfileStore((s) => s.set);
+  const applySave = useProfileStore((s) => s.applySave);
+  const sessionToken = useProfileStore((s) => s.session);
   const push = useToastStore((s) => s.push);
   const [displayName, setDisplayName] = useState(profile.displayName);
   const [email, setEmail] = useState(profile.email);
@@ -53,10 +54,13 @@ function ProfileForm({ profile }: { profile: OwnerProfile }) {
     setBusy(true);
     setErrors({});
     setError(null);
+    // Taken before the request: an answer that lands after the session
+    // changed is the previous owner's and is dropped by applySave.
+    const token = sessionToken();
     try {
       const saved = await putJson<OwnerProfile>("/api/profile", { displayName, email });
       // Remounts this form (keyed by save time) with the normalised values.
-      setProfile(saved);
+      applySave(token, saved);
       push("success", "Profile saved.");
     } catch (err) {
       const fields = fieldErrors(err);

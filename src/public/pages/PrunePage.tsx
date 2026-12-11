@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Search, Trash2, X, CopyMinus, RefreshCw, Scissors, AlertTriangle, Sparkles, Check } from "lucide-react";
 import { NOISE_VERBS } from "../lib/noise";
+import { describeVerbPurge, isVerbPurgeAnswer, type VerbPurgeAnswer } from "../lib/verb-purge-result";
 import { getJson, postJson, errorMessage, hasNumber, isArray, HttpError } from "../lib/http";
 
 interface VerbCount {
@@ -73,7 +74,7 @@ export function PrunePage() {
     unique: number;
     bare: number;
     bareKept: number;
-    perVerb: Array<{ verb: string; bare: number }>;
+    perVerb: Array<{ verb: string; bare: number; bareCopies: string | null }>;
   } | null>(null);
   const [verbConfirming, setVerbConfirming] = useState(false);
   const [dedupConfirming, setDedupConfirming] = useState(false);
@@ -191,7 +192,7 @@ export function PrunePage() {
         unique: number;
         bare: number;
         bareKept: number;
-        perVerb: Array<{ verb: string; bare: number }>;
+        perVerb: Array<{ verb: string; bare: number; bareCopies: string | null }>;
       }>(
         "/api/prune/preview-verbs",
         { verbs: taken },
@@ -217,25 +218,32 @@ export function PrunePage() {
     setMutating(true);
     try {
       if (previewedVerbs.length === 0) return;
-      const body = await postJson<{
-        removed: number;
-        results?: Array<{ ok: boolean }>;
-      }>("/api/prune/execute-verbs", {
-        verbs: previewedVerbs,
-        // The bare copies the confirmation counted, per verb: the server
-        // deletes those and no more, and refuses a verb whose count moved.
-        expected: (verbPreview?.perVerb ?? []).map((p) => ({ verb: p.verb, bare: p.bare })),
-      });
-      const failed = (body.results ?? []).filter((r: { ok: boolean }) => !r.ok);
-      setResult(
-        failed.length
-          ? `Purged ${body.removed?.toLocaleString() ?? 0} entries; ${failed.length} command(s) refused.`
-          : `Purged ${body.removed?.toLocaleString() ?? 0} entries.`
-      );
+      let answer: VerbPurgeAnswer;
+      try {
+        answer = await postJson<VerbPurgeAnswer>("/api/prune/execute-verbs", {
+          verbs: previewedVerbs,
+          // The bare copies the confirmation counted, per verb: the server
+          // deletes those and no more, and refuses a verb whose count moved.
+          expected: (verbPreview?.perVerb ?? []).map((p) => ({
+            verb: p.verb,
+            bare: p.bare,
+            ...(p.bareCopies ? { bareCopies: p.bareCopies } : {}),
+          })),
+        });
+      } catch (err) {
+        // Every verb refused is a 500 carrying the same per-verb answers:
+        // reported like any other outcome. Anything else is a real failure.
+        if (err instanceof HttpError && isVerbPurgeAnswer(err.body)) answer = err.body;
+        else throw err;
+      }
+      // Whatever happened, the preview it was confirmed against is stale now
+      // (some of it ran, or a count moved): drop it and the confirmation, so
+      // the next step is a fresh preview rather than resending the old counts.
+      setResult(describeVerbPurge(answer));
       changePicked(new Set());
       loadVerbs();
     } catch (err) {
-      // Covers both a rejected request and a non-2xx: a purge that did not
+      // A rejected request or an unexpected answer: a purge that did not
       // happen must never read as one that did.
       setResult(`Purge failed: ${errorMessage(err)}`);
     } finally {

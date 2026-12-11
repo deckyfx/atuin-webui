@@ -54,6 +54,12 @@ export interface Category {
    */
   copyPredicate?: (shape: HistoryShape) => string | null;
   /**
+   * The same rule as atuin's own `--author` filter, passed to its preview
+   * and delete so that what atuin deletes is bounded by it too, including
+   * copies recorded while it deletes (see ExactDelete.run's `atuinAuthor`).
+   */
+  atuinAuthor?: string;
+  /**
    * A second, broader way to purge the same kind of noise, offered beside
    * the main one with its own preview and cost.
    */
@@ -140,6 +146,9 @@ export const CATEGORIES: Category[] = [
       "counted there, not here, but purging this removes them too.",
     predicate: ({ agentBasis }) => (agentBasis === null ? null : agentOnlyPredicate(agentBasis)),
     copyPredicate: ({ agentBasis }) => (agentBasis === null ? null : agentPredicate(agentBasis)),
+    // agentPredicate mirrors atuin's apply_author_filter, which `$all-agent`
+    // runs: the dashboard's check and atuin's filter classify alike.
+    atuinAuthor: "$all-agent",
     purge: { kind: "exact" },
   },
   {
