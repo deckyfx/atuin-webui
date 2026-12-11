@@ -238,7 +238,9 @@ class EnvConfig {
   }
 
   /**
-   * atuin release to fetch when no binary is present.
+   * atuin release to fetch when no binary is present, and the minimum a
+   * downloaded one is raised to at startup (never a downgrade; see
+   * upgradeManagedAtuin).
    *
    * Read at runtime rather than compiled in, so upgrading atuin is an env
    * change and a restart — not a dashboard image rebuild.

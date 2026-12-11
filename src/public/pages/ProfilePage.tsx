@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useState } from "react";
-import { UserRound, KeyRound, Copy, Check, Trash2, AlertTriangle, Plus, X } from "lucide-react";
+import { UserRound, KeyRound, Copy, Check, Trash2, AlertTriangle, Plus, X, Eye, ShieldAlert } from "lucide-react";
 import { Card, Skeleton } from "../components/Card";
 import { Avatar } from "../components/Avatar";
 import { deleteJson, errorMessage, getJson, HttpError, isArray, postJson, putJson } from "../lib/http";
@@ -385,6 +385,191 @@ function ApiKeys() {
   );
 }
 
+/** How long revealed key words stay on screen. */
+const REVEAL_MS = 60_000;
+
+/**
+ * The atuin key's public ID, and the key itself as BIP39 words behind the
+ * owner's password.
+ *
+ * The words live only in this component's state: they are dropped after
+ * {@link REVEAL_MS}, on "Hide", and when the page is left (unmount), and are
+ * never put in a store.
+ */
+function AtuinKey() {
+  /** undefined: loading; null: no key yet; "error": could not be loaded. */
+  const [keyId, setKeyId] = useState<string | null | undefined | "error">(undefined);
+  const [prompting, setPrompting] = useState(false);
+  const [password, setPassword] = useState("");
+  const [words, setWords] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const id = useId();
+
+  useEffect(() => {
+    getJson<{ id: string | null }>("/api/atuin-key")
+      .then((body) => setKeyId(body.id))
+      .catch(() => setKeyId("error"));
+  }, []);
+
+  // The timer restarts per reveal and is cleared with the words.
+  useEffect(() => {
+    if (!words) return;
+    const timer = setTimeout(() => setWords(null), REVEAL_MS);
+    return () => clearTimeout(timer);
+  }, [words]);
+
+  async function reveal(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    if (!password) {
+      setError("Enter your atuin password.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const body = await postJson<{ words: string }>("/api/atuin-key/reveal", { password }, {
+        expect: (v) => typeof (v as { words?: unknown })?.words === "string",
+      });
+      setWords(body.words);
+      setCopied(false);
+      setPrompting(false);
+    } catch (err) {
+      setError(errorMessage(err, "Could not show the key."));
+    } finally {
+      // Never kept once used, right or wrong.
+      setPassword("");
+      setBusy(false);
+    }
+  }
+
+  async function copy() {
+    if (!words) return;
+    try {
+      await navigator.clipboard.writeText(words);
+      setCopied(true);
+    } catch {
+      // Refused clipboard: the words stay selectable for a manual copy.
+    }
+  }
+
+  return (
+    <div className="space-y-4">
+      <p className="text-xs text-ink-muted">
+        The key encrypts your history before it is synced. Anyone with it{" "}
+        <strong className="text-ink">and your password</strong> can read all of it, so keep it like a
+        password. Compare machines by Key ID instead: it is a one-way hash, the same{" "}
+        <code className="font-mono">k4.lid.…</code> atuin prints when a record was written under another
+        key.
+      </p>
+
+      <div>
+        <p className={labelClass}>Key ID</p>
+        <p className="font-mono text-xs text-ink break-all">
+          {keyId === undefined
+            ? "…"
+            : keyId === "error"
+              ? "Could not load the Key ID. Reload to try again."
+              : (keyId ?? "No key yet: the client has not logged in.")}
+        </p>
+      </div>
+
+      {words ? (
+        <div className="rounded-lg border border-warn/40 bg-warn-soft p-3 space-y-2">
+          <p className="text-xs text-warn inline-flex items-start gap-1.5" role="status">
+            <ShieldAlert size={13} className="shrink-0 mt-0.5" aria-hidden="true" />
+            Your atuin key. It hides itself after a minute.
+          </p>
+          <p
+            id={`${id}-words`}
+            className="font-mono text-sm text-ink bg-surface border border-line rounded-lg px-3 py-2 break-words select-all"
+          >
+            {words}
+          </p>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => void copy()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-xs text-ink-muted hover:text-ink hover:bg-hover"
+            >
+              {copied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+              {copied ? "Copied" : "Copy"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setWords(null)}
+              className="inline-flex items-center gap-1 rounded-lg px-2 text-xs text-ink-muted hover:text-ink"
+            >
+              <X size={13} aria-hidden="true" />
+              Hide
+            </button>
+          </div>
+        </div>
+      ) : prompting ? (
+        <form onSubmit={reveal} noValidate className="flex flex-wrap items-start gap-2">
+          <div className="flex-1 min-w-48">
+            <label htmlFor={`${id}-password`} className={labelClass}>
+              atuin password
+            </label>
+            <input
+              id={`${id}-password`}
+              name="password"
+              type="password"
+              autoComplete="current-password"
+              autoFocus
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              aria-invalid={error ? true : undefined}
+              aria-describedby={error ? `${id}-password-error` : `${id}-password-hint`}
+              className={inputClass}
+            />
+            {error ? (
+              <p id={`${id}-password-error`} role="alert" className="text-xs text-danger mt-1">
+                {error}
+              </p>
+            ) : (
+              <p id={`${id}-password-hint`} className="text-xs text-ink-subtle mt-1">
+                Checked by your sync server, as at sign-in.
+              </p>
+            )}
+          </div>
+          <button
+            type="submit"
+            disabled={busy}
+            className="mt-6 inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-brand-soft border border-brand/40 text-brand text-sm font-medium disabled:opacity-40 hover:brightness-110"
+          >
+            {busy ? "Checking…" : "Show key"}
+          </button>
+          <button
+            type="button"
+            // Not while the reveal is in flight: its answer would still show
+            // the key after the user had cancelled.
+            disabled={busy}
+            onClick={() => {
+              setPrompting(false);
+              setPassword("");
+              setError(null);
+            }}
+            className="mt-6 px-2 py-2 text-xs text-ink-muted hover:text-ink disabled:opacity-40"
+          >
+            Cancel
+          </button>
+        </form>
+      ) : (
+        <button
+          type="button"
+          onClick={() => setPrompting(true)}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-xs text-ink-muted hover:text-ink hover:bg-hover"
+        >
+          <Eye size={13} aria-hidden="true" />
+          Show atuin key
+        </button>
+      )}
+    </div>
+  );
+}
+
 /** The owner's profile and the API keys agents use. */
 export function ProfilePage() {
   const profile = useProfileStore((s) => s.profile);
@@ -421,6 +606,10 @@ export function ProfilePage() {
         ) : (
           <Skeleton height={160} />
         )}
+      </Card>
+
+      <Card title="atuin key" sub="What encrypts your synced history">
+        <AtuinKey />
       </Card>
 
       <Card title="API keys" sub="For agents and scripts">

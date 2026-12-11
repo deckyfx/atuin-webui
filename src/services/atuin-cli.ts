@@ -707,6 +707,34 @@ export class AtuinCli {
   }
 
   /**
+   * The client's encryption key as its BIP39 words, from `atuin key`, or
+   * null when atuin could not print it (no key yet, an unreadable file).
+   *
+   * The caller gates this (Account.confirmPassword) and must neither log nor
+   * persist the answer. stdout is returned only when it has the shape of a
+   * mnemonic, so an unexpected format (a base64 key, an error on stdout)
+   * cannot reach the browser either.
+   */
+  /**
+   * The client's key as atuin prints it with `--base64`, for its ID only;
+   * null unless the whole output was read. Never logged or returned to a
+   * client by the caller.
+   */
+  static async keyBase64(): Promise<string | null> {
+    const res = await this.run(["key", "--base64"]);
+    const text = res.stdout.trim();
+    return res.ok && res.stdoutComplete !== false && text ? text : null;
+  }
+
+  static async keyWords(): Promise<string | null> {
+    const res = await this.run(["key"]);
+    const words = res.stdout.trim();
+    // A truncated read could still be 12+ words of a 24-word phrase: only
+    // complete output is a key.
+    return res.ok && res.stdoutComplete !== false && /^[a-z]+(?: [a-z]+){11,23}$/.test(words) ? words : null;
+  }
+
+  /**
    * One-time bootstrap for a client that has never logged in.
    *
    * Both secrets go through argv, and are therefore briefly readable in

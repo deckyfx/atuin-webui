@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { Stethoscope, CheckCircle2, AlertTriangle, XCircle, Download } from "lucide-react";
+import { Stethoscope, CheckCircle2, AlertTriangle, XCircle, Download, ArrowUpCircle } from "lucide-react";
 import { Skeleton } from "../components/Card";
 import { getJson, postJson, errorMessage, isArray } from "../lib/http";
 import { useToastStore } from "../stores/toast-store";
@@ -14,10 +14,115 @@ interface Check {
   remedy?: "install-atuin" | "login";
 }
 
+/** Mirrors AtuinVersions in services/doctor. */
+interface AtuinVersions {
+  client: {
+    installed: string | null;
+    source: "env" | "system" | "managed" | "missing";
+    floor: string;
+    latest: string | null;
+    newerAvailable: boolean;
+    updatable: boolean;
+  };
+  server: string | null;
+  clientBehindServer: boolean;
+  keyId: string | null;
+}
+
 interface DoctorReport {
   healthy: boolean;
   profile: string;
   checks: Check[];
+  /** Absent from an older server. */
+  atuin?: AtuinVersions;
+}
+
+const SOURCE: Record<AtuinVersions["client"]["source"], string> = {
+  managed: "downloaded by the dashboard",
+  env: "from ATUIN_BIN",
+  system: "from PATH",
+  missing: "not installed",
+};
+
+/**
+ * The atuin versions in play and the key's public ID, with "Update to X"
+ * when the dashboard owns the binary and a newer release exists.
+ */
+function AtuinVersionsCard({
+  versions,
+  updating,
+  onUpdate,
+}: {
+  versions: AtuinVersions;
+  updating: boolean;
+  onUpdate: (version: string) => void;
+}) {
+  const { client, server, clientBehindServer, keyId } = versions;
+  const row = "flex flex-wrap gap-x-3 py-1.5";
+  const term = "w-40 shrink-0 text-xs text-ink-subtle";
+  const value = "text-sm text-ink min-w-0 break-words";
+  return (
+    <section className="rounded-xl border border-line bg-raised px-4 py-3 space-y-3" aria-labelledby="doctor-atuin">
+      <h2 id="doctor-atuin" className="text-sm font-semibold text-ink">
+        atuin
+      </h2>
+      <dl className="divide-y divide-line">
+        <div className={row}>
+          <dt className={term}>Client</dt>
+          <dd className={value}>
+            {client.installed ?? "unknown"} <span className="text-ink-muted">— {SOURCE[client.source]}</span>
+          </dd>
+        </div>
+        <div className={row}>
+          <dt className={term}>
+            <code className="font-mono">ATUIN_VERSION</code>
+          </dt>
+          <dd className={value}>
+            {client.floor}{" "}
+            <span className="text-ink-muted">— the minimum; raised at startup, never downgraded</span>
+          </dd>
+        </div>
+        <div className={row}>
+          <dt className={term}>Latest release</dt>
+          <dd className={value}>{client.latest ?? "unknown"}</dd>
+        </div>
+        <div className={row}>
+          <dt className={term}>Sync server</dt>
+          <dd className={value}>{server ?? "unknown"}</dd>
+        </div>
+        <div className={row}>
+          <dt className={term}>Key ID</dt>
+          <dd className={`${value} font-mono text-xs`}>{keyId ?? "no key yet"}</dd>
+        </div>
+      </dl>
+
+      {clientBehindServer && (
+        <p className="text-xs text-ink-muted bg-hover rounded-lg px-3 py-2">
+          This client is older than the sync server. Records written by newer clients may be
+          unreadable to it, and atuin reports that as a wrong key.
+        </p>
+      )}
+
+      {client.updatable && client.latest ? (
+        <button
+          type="button"
+          onClick={() => onUpdate(client.latest!)}
+          disabled={updating}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-brand/40 bg-brand-soft px-3 py-1.5 text-xs font-medium text-brand disabled:opacity-50 hover:brightness-110"
+        >
+          <ArrowUpCircle size={13} aria-hidden="true" />
+          {updating ? "Updating…" : `Update to ${client.latest}`}
+        </button>
+      ) : (
+        client.newerAvailable &&
+        (client.source === "env" || client.source === "system") && (
+          <p className="text-xs text-ink-subtle">
+            {client.latest} is available. This atuin is managed outside the dashboard; update it there.
+          </p>
+        )
+      )}
+    </section>
+  );
 }
 
 const ICON: Record<CheckStatus, { Icon: typeof CheckCircle2; cls: string }> = {
@@ -49,6 +154,21 @@ export function DoctorPage() {
   }, []);
 
   useEffect(load, [load]);
+
+  async function updateAtuin(version: string) {
+    setInstalling(true);
+    try {
+      const body = await postJson<{ version: string }>("/api/doctor/update-atuin", { version }, {
+        expect: (v) => typeof (v as { version?: unknown })?.version === "string",
+      });
+      push("success", `Updated atuin to ${body.version}`);
+      load();
+    } catch (err) {
+      push("error", errorMessage(err, "Update failed."));
+    } finally {
+      setInstalling(false);
+    }
+  }
 
   async function installAtuin() {
     setInstalling(true);
@@ -121,9 +241,13 @@ export function DoctorPage() {
         })}
       </div>
 
+      {report?.atuin && (
+        <AtuinVersionsCard versions={report.atuin} updating={installing} onUpdate={(v) => void updateAtuin(v)} />
+      )}
+
       <p className="text-ink-subtle text-xs">
         The download is fetched from GitHub Releases and its published sha256 is verified
-        before the binary is made executable. Pin a different release with{" "}
+        before the binary is made executable. Set the minimum release with{" "}
         <code className="font-mono">ATUIN_VERSION</code>, or point at an existing binary with{" "}
         <code className="font-mono">ATUIN_BIN</code>.
       </p>

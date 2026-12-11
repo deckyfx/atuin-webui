@@ -248,7 +248,7 @@ them with comments. Boolean flags accept `1` or `true`.
 | `ATUIN_CLIENT_DATA_DIR` | live: `~/.local/share/atuin` | The client's `history.db`, `meta.db`, `records.db` and `key`. Must end in `atuin`: the CLI is handed its parent as `XDG_DATA_HOME`. |
 | `ATUIN_CLIENT_CONFIG_DIR` | live: `~/.config/atuin` | The client's `config.toml`, handed to the CLI as `ATUIN_CONFIG_DIR`. |
 | `ATUIN_BIN` | unset | An atuin binary to use. Otherwise `atuin` on `PATH`, then one the dashboard downloaded. |
-| `ATUIN_VERSION` | `18.25.1` | The atuin release the dashboard downloads for its own client. Changing it and restarting replaces that download (the client's history, login and key are kept); an atuin given through `ATUIN_BIN` or `PATH` is left alone. Keep it at or above your other clients' version: an older client cannot read records a newer one wrote, and reports that as a wrong encryption key. |
+| `ATUIN_VERSION` | `18.25.1` | The minimum atuin release for the dashboard's own downloaded client. Bump it and restart to upgrade: an older download is replaced (the client's history, login and key are kept). It never downgrades, so a newer release installed from Doctor (*Update to …*) survives restarts. An atuin given through `ATUIN_BIN` or `PATH` is left alone. Keep it at or above your other clients' version: an older client cannot read records a newer one wrote, and reports that as a wrong encryption key. |
 
 **Sync-server admin pages (optional).** `ATUIN_SERVER_DB_PATH` (or
 `ATUIN_DB_PATH`), when set, wins outright. Otherwise, when
@@ -334,6 +334,18 @@ counts, never commands. The file is opened read-write but never created:
 SQLite in WAL mode writes its `-shm` file even to read, and the admin pages
 can revoke sessions and delete users.
 
+**The atuin key** encrypts your history before it leaves a machine; the
+sync server only ever holds ciphertext. Anyone with the key *and* your atuin
+password can download and read all of it, so treat it like the password.
+Doctor shows its **Key ID** (`k4.lid.…`), a one-way PASERK hash of the key
+that reveals nothing about it: compare it between machines to see whether
+they share a key. atuin prints the same ID when it meets a record encrypted
+under a key it does not hold. The key itself is on the Profile page: *Show
+atuin key* asks for your atuin password again (checked by the sync server,
+under the sign-in lockout), works only in a signed-in browser (never with the
+token or an API key), shows the words for a minute, and writes each attempt,
+never the key, to the audit log.
+
 **Access needs a sign-in or the token.** On first start the dashboard writes
 a random token to `<DASHBOARD_CONFIG_DIR>/api-token` (mode 0600). A browser
 gets in one of two ways, both ending in an `HttpOnly`, `SameSite=Strict`
@@ -371,6 +383,13 @@ Open **Doctor** first. It names what is missing and, where it can, fixes it:
 - **atuin binary not found**: *Download* fetches the release named by
   `ATUIN_VERSION` from GitHub and checks its published sha256 before making it
   executable. Or install atuin yourself, or set `ATUIN_BIN`.
+- **atuin versions**: the client's version and where it came from,
+  `ATUIN_VERSION`, the latest release on GitHub (looked up at most hourly;
+  "unknown" offline) and the sync server's version, with a note when the
+  client is older than the server. *Update to …* installs the latest release
+  the same checksum-verified way, but only over the copy the dashboard
+  downloaded; an atuin from `ATUIN_BIN` or `PATH` is updated wherever it was
+  installed. Each update is in the audit log.
 - **No session token in meta.db**: the client has never logged in. The setup
   screen runs `atuin login` once with the credentials you type; the dashboard
   does not store them.

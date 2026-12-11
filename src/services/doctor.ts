@@ -1,5 +1,8 @@
 import { AtuinCli } from "./atuin-cli";
-import { findAtuinBin, managedBinPath, resolveTarget } from "./atuin-binary";
+import { binaryVersion, defaultAtuinVersion, findAtuinBin, managedBinPath, resolveTarget, type BinSource } from "./atuin-binary";
+import { latestAtuinRelease, syncServerVersion } from "./atuin-versions";
+import { clientKeyId } from "./atuin-key";
+import { compareVersions } from "../lib/semver";
 import { historyAvailable, readClientMeta } from "../db/history";
 import { getServerDb } from "../db";
 import { describeLocation } from "../lib/server-db-location";
@@ -16,11 +19,73 @@ export interface Check {
   remedy?: "install-atuin" | "login";
 }
 
+/** The atuin versions in play, and the client key's public ID. */
+export interface AtuinVersions {
+  /** The dashboard's client: what runs, where it came from. */
+  client: {
+    /** `binaryVersion` of the binary in use; null when absent or unreadable. */
+    installed: string | null;
+    source: BinSource;
+    /** ATUIN_VERSION: the floor a managed client is raised to at startup. */
+    floor: string;
+    /** Newest release on GitHub; null when unknown. */
+    latest: string | null;
+    /** The latest release is newer than the installed one. */
+    newerAvailable: boolean;
+    /** Whether Doctor may offer "Update to {latest}": newer, and the binary is managed. */
+    updatable: boolean;
+  };
+  /** The sync server's version; null when unknown. */
+  server: string | null;
+  /**
+   * The client is older than the server. Informational: records a newer
+   * client wrote may be unreadable to this one, which atuin reports as a
+   * wrong key.
+   */
+  clientBehindServer: boolean;
+  /** PASERK `k4.lid.…` ID of the client's key; null when there is none. */
+  keyId: string | null;
+}
+
 export interface DoctorReport {
   /** False when something required is missing; the UI blocks on this. */
   healthy: boolean;
   profile: string;
   checks: Check[];
+  atuin: AtuinVersions;
+}
+
+/** `a` is strictly older than `b`; false when either is unknown. */
+function olderThan(a: string | null, b: string | null): boolean {
+  return a !== null && b !== null && compareVersions(a, b) < 0;
+}
+
+/**
+ * Gathers {@link AtuinVersions}. The two network lookups run in parallel and
+ * each settles to null on its own failure, so neither can fail Doctor.
+ */
+export async function atuinVersions(bin?: Awaited<ReturnType<typeof findAtuinBin>>): Promise<AtuinVersions> {
+  const resolved = bin ?? (await findAtuinBin());
+  const [installed, latest, server, keyId] = await Promise.all([
+    resolved.source === "missing" ? Promise.resolve(null) : binaryVersion(resolved.path),
+    latestAtuinRelease(),
+    syncServerVersion(),
+    clientKeyId(),
+  ]);
+  const newerAvailable = olderThan(installed, latest);
+  return {
+    client: {
+      installed,
+      source: resolved.source,
+      floor: defaultAtuinVersion(),
+      latest,
+      newerAvailable,
+      updatable: resolved.source === "managed" && newerAvailable,
+    },
+    server,
+    clientBehindServer: olderThan(installed, server),
+    keyId,
+  };
 }
 
 /**
@@ -36,6 +101,8 @@ export class Doctor {
 
     // ── atuin binary ────────────────────────────────────────────────────────
     const bin = await findAtuinBin();
+    // Started now, awaited last: two of these are network calls.
+    const versions = atuinVersions(bin);
     const version = await AtuinCli.version();
     if (version) {
       checks.push({
@@ -140,6 +207,6 @@ export class Doctor {
     // optional, so its failure is reported but never locks the operator out
     // of the client-side pages, which do not depend on it.
     const healthy = !checks.some((c) => c.status === "fail" && c.id !== "server-db");
-    return { healthy, profile: envConfig.PROFILE, checks };
+    return { healthy, profile: envConfig.PROFILE, checks, atuin: await versions };
   }
 }

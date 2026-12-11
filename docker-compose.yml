@@ -58,8 +58,9 @@ services:
       # set TRUST_PROXY_HEADERS: "1" when a TLS proxy is in front instead.
       ALLOW_LOCAL_HTTP: "1"
       ATUIN_PROFILE: live
-      # The client release the dashboard downloads. Bump and restart to
-      # upgrade -- no image rebuild.
+      # The minimum client release the dashboard downloads. Bump and restart
+      # to upgrade -- no image rebuild. Never downgrades; update in Doctor
+      # for a newer release.
       ATUIN_VERSION: "18.25.1"
       # Where the dashboard's own atuin client syncs to: the service above,
       # over the compose network, never crossing the host.

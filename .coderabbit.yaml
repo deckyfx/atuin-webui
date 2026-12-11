@@ -26,16 +26,22 @@ reviews:
     - "!docs/**"
 
   path_instructions:
-    - path: "src/services/atuin-cli.ts"
+    - path: "src/services/{atuin-cli,exact-delete,verb-purge}.ts"
       instructions: |
-        This wraps the `atuin` binary and is the only path that mutates history.
-        Flag anything that would delete more than a preview showed: the preview
-        and the delete must run identical queries, and `--include-duplicates`
-        must be present on both or the preview undercounts.
-        `atuin search` exits 1 when nothing matched; treating that as an error,
-        or treating a real failure as "0 matches", are both bugs.
-        Verb queries must keep their trailing space — a bare `ls` prefix also
-        matches `lsof`.
+        These are the only paths that mutate history. atuin deletes by text
+        search (no per-entry delete), and every delete here is guarded:
+        preview → confirm (per-command deletes with expected counts and a
+        copy fingerprint, copiesFingerprint) → re-check right before the CLI
+        call → refuse on any mismatch.
+        Accepted and documented (README): a command recorded between that
+        last re-check and atuin's own delete can still be caught. Do not
+        flag that window or propose further re-checks for it.
+        Do flag: a delete whose scope was never previewed, a missing or
+        skipped re-check, a refusal that falls back to an unguarded delete,
+        or a preview and delete that run different queries (both carry
+        `--include-duplicates`; verb queries keep their trailing space).
+        `atuin search` exits 1 when nothing matched; treating that as an
+        error, or a real failure as "0 matches", are both bugs.
 
     - path: "src/db/**"
       instructions: |
