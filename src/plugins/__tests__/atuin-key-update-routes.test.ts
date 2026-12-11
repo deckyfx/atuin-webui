@@ -114,6 +114,22 @@ describe("POST /api/atuin-key/reveal", () => {
   });
 });
 
+describe("POST /api/atuin-key/reveal, client login changes", () => {
+  test("withholds the words when the client logs in as someone else during the check", async () => {
+    const cookie = await signedIn();
+    // `atuin login` as another account lands while the key is being read.
+    keyWords.mockImplementation(async () => {
+      fx.setClientSession("tok-bob");
+      return FAKE_WORDS;
+    });
+    const res = await reveal(cookie);
+    expect(res.status).toBe(409);
+    const text = await res.text();
+    expect(text).not.toContain(FAKE_WORDS);
+    expect(res.headers.get("cache-control")).toBe("no-store");
+  });
+});
+
 describe("GET /api/atuin-key", () => {
   test("is null when the client has no key, never the key itself", async () => {
     const res = await call("GET", "/api/atuin-key", TOKEN());

@@ -113,12 +113,29 @@ describe("review fixes", () => {
     expect(performance.now() - started).toBeLessThan(5_000);
   });
 
+  test("a version probe gives up even when a wrapper's child keeps stdout open", async () => {
+    const dir = join(root, "bin");
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, "atuin");
+    // No `exec`: killing the shell leaves `sleep` holding stdout open.
+    writeFileSync(path, "#!/bin/sh\n/bin/sleep 3\n");
+    chmodSync(path, 0o755);
+    const started = performance.now();
+    expect(await binaryVersion(path, 200)).toBeNull();
+    expect(performance.now() - started).toBeLessThan(1_500);
+  });
+
+  test("a floor install skipped in the queue is reported as current, not upgraded", async () => {
+    fakeManaged("18.23.0");
+    expect(await upgradeManagedAtuin(async () => ({ installed: false }))).toBe("current");
+  });
+
   test("a queued floor install does not downgrade a newer binary installed meanwhile", async () => {
     // Doctor installed 18.26.0 while the startup floor (18.25.1) waited in the
     // queue: compared inside the queue, the floor install does nothing.
     fakeManaged("18.26.0");
     const result = await installAtuin("18.25.1", () => {}, { onlyIfOlder: true });
-    expect(result.version).toBe("18.26.0");
+    expect(result).toMatchObject({ version: "18.26.0", installed: false });
     expect(await binaryVersion(join(root, "bin", "atuin"))).toBe("18.26.0");
   });
 });

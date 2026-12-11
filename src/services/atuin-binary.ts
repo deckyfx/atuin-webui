@@ -144,7 +144,7 @@ export function installAtuin(
   version: string = defaultAtuinVersion(),
   onProgress: (p: InstallProgress) => void = () => {},
   options: { onlyIfOlder?: boolean } = {}
-): Promise<{ path: string; version: string }> {
+): Promise<{ path: string; version: string; installed: boolean }> {
   // With `onlyIfOlder` the comparison runs inside the queue, against the
   // binary as it is once every earlier install has finished: compared before
   // queueing, a startup floor upgrade could land after a newer release
@@ -153,10 +153,10 @@ export function installAtuin(
     if (options.onlyIfOlder) {
       const installed = await binaryVersion(managedBinPath());
       if (installed !== null && compareVersions(installed, version) >= 0) {
-        return { path: managedBinPath(), version: installed };
+        return { path: managedBinPath(), version: installed, installed: false };
       }
     }
-    return performInstall(version, onProgress);
+    return { ...(await performInstall(version, onProgress)), installed: true };
   };
   const run = installChain.then(step, step);
   // The chain must not reject, or every later install inherits the failure.
@@ -285,15 +285,24 @@ export async function binaryVersion(path: string, timeoutMs = 10_000): Promise<s
   try {
     const proc = Bun.spawn([path, "--version"], { stdout: "pipe", stderr: "ignore" });
     // Bounded: Doctor awaits this, and a binary that never exits (a wrong
-    // file, a hung wrapper) would otherwise hold the whole health report.
-    const timer = setTimeout(() => proc.kill(), timeoutMs);
-    let text: string;
-    let code: number;
-    try {
-      [text, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
-    } finally {
-      clearTimeout(timer);
+    // file, a hung wrapper) would otherwise hold the whole health report. The
+    // deadline settles the probe itself: killing a wrapper that started a
+    // child without `exec` leaves the child holding stdout open, so waiting
+    // for EOF after the kill would still overrun.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<null>((done) => {
+      timer = setTimeout(() => done(null), timeoutMs);
+    });
+    const read = Promise.all([new Response(proc.stdout).text(), proc.exited]);
+    const outcome = await Promise.race([read, deadline]);
+    clearTimeout(timer);
+    if (outcome === null) {
+      proc.kill();
+      void proc.stdout.cancel().catch(() => undefined);
+      read.catch(() => undefined);
+      return null;
     }
+    const [text, code] = outcome;
     if (code !== 0) return null;
     // The same shape performInstall accepts for a pin, ended by whitespace.
     return /(?:^|\s)v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?=\s|$)/m.exec(text)?.[1] ?? null;
@@ -321,7 +330,8 @@ export async function binaryVersion(path: string, timeoutMs = 10_000): Promise<s
  * @param install Injectable for tests.
  */
 export async function upgradeManagedAtuin(
-  install: (version: string) => Promise<unknown> = (version) => installAtuin(version, () => {}, { onlyIfOlder: true })
+  install: (version: string) => Promise<{ installed?: boolean } | void> = (version) =>
+    installAtuin(version, () => {}, { onlyIfOlder: true })
 ): Promise<ManagedUpgrade> {
   const bin = await findAtuinBin();
   if (bin.source !== "managed") return "skipped";
@@ -329,8 +339,9 @@ export async function upgradeManagedAtuin(
   const installed = await binaryVersion(bin.path);
   try {
     if (installed !== null && compareVersions(installed, floor) >= 0) return "current";
-    await install(floor);
-    return "upgraded";
+    // Skipped inside the queue: a newer binary landed first (see installAtuin).
+    const result = await install(floor);
+    return result && result.installed === false ? "current" : "upgraded";
   } catch (err) {
     console.warn(
       `Could not replace the managed atuin with ${floor}: ${err instanceof Error ? err.message : String(err)}`

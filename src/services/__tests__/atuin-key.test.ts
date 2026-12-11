@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { clientKeyId, decodeKeyFile, keyFilePath, paserkLocalId } from "../atuin-key";
 
@@ -79,12 +79,22 @@ describe("clientKeyId", () => {
     expect(await clientKeyId(bad)).toBeNull();
   });
 
-  test("follows key_path in config.toml, and only an absolute one", async () => {
+  test("follows key_path in config.toml, a relative one from the config's folder", async () => {
     const config = join(root, "config.toml");
     writeFileSync(config, `key_path = "/elsewhere/key"\n`);
     expect(await keyFilePath(config)).toBe("/elsewhere/key");
+    // atuin resolves a relative key_path against the folder holding config.toml.
     writeFileSync(config, `key_path = "relative/key"\n`);
-    expect(await keyFilePath(config)).toMatch(/\/key$/);
-    expect(await keyFilePath(config)).not.toBe("relative/key");
+    expect(await keyFilePath(config)).toBe(join(root, "relative/key"));
+    // `~` and environment variables expand first, as atuin does.
+    writeFileSync(config, `key_path = "~/.local/share/atuin/key"\n`);
+    expect(await keyFilePath(config)).toBe(join(homedir(), ".local/share/atuin/key"));
+    Bun.env.KEYFIX_TEST_DIR = "/srv/keys";
+    writeFileSync(config, `key_path = "\${KEYFIX_TEST_DIR}/key"\n`);
+    expect(await keyFilePath(config)).toBe("/srv/keys/key");
+    delete Bun.env.KEYFIX_TEST_DIR;
+    // `..` is kept as written: collapsing it changes the file behind a symlink.
+    writeFileSync(config, `key_path = "/cfg/link/../key"\n`);
+    expect(await keyFilePath(config)).toBe("/cfg/link/../key");
   });
 });

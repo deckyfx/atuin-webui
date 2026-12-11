@@ -1,4 +1,5 @@
-import { join } from "node:path";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join } from "node:path";
 import { blake2b } from "../lib/blake2b";
 import { envConfig } from "../env-config";
 
@@ -74,17 +75,32 @@ export function paserkLocalId(key: Uint8Array): string {
   return h + base64url(blake2b(new TextEncoder().encode(h + p), 33));
 }
 
+/** `~` at the start and `$VAR` / `${VAR}` expanded; an unset variable stays as written. */
+function expandPath(value: string): string {
+  const home = value === "~" || value.startsWith("~/") ? homedir() + value.slice(1) : value;
+  return home.replace(/\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g, (whole, braced, bare) => {
+    const v = Bun.env[(braced ?? bare) as string];
+    return v === undefined ? whole : v;
+  });
+}
+
 /**
- * The key file atuin would load: `key_path` from the client's config.toml
- * when it names an absolute path, else `key` in the client's data folder
- * (atuin's default, settings.rs).
+ * The key file atuin would load: `key_path` from the client's config.toml,
+ * else `key` in the client's data folder (atuin's default). As atuin reads it
+ * (`RelativeTo<ConfigDir>` in settings.rs): a leading `~` and `$VAR` /
+ * `${VAR}` are expanded first, then a relative path is anchored at the folder
+ * holding that config.toml. The path is joined as written, not normalised,
+ * because `..` after a symlinked folder means something else once collapsed.
  */
 export async function keyFilePath(
   configPath: string = join(envConfig.CLIENT_CONFIG_DIR, "config.toml")
 ): Promise<string> {
   try {
     const value = (Bun.TOML.parse(await Bun.file(configPath).text()) as Record<string, unknown>).key_path;
-    if (typeof value === "string" && value.startsWith("/")) return value;
+    if (typeof value === "string" && value.trim()) {
+      const expanded = expandPath(value.trim());
+      return isAbsolute(expanded) ? expanded : `${dirname(configPath)}/${expanded}`;
+    }
   } catch {
     // No config, or not readable: atuin falls back to the default too.
   }

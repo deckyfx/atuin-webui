@@ -6,7 +6,7 @@ import { HistoryStore } from "../stores/history-store";
 import { AtuinCli } from "../services/atuin-cli";
 import { ExactDelete, MAX_COMMAND_BATCH } from "../services/exact-delete";
 import type { SearchRule } from "../services/atuin-cli";
-import { readClientMeta, historyAvailable, HistoryUnavailableError, getHistoryDb } from "../db/history";
+import { readClientMeta, historyAvailable, HistoryUnavailableError, getHistoryDb, readClientSession } from "../db/history";
 import { AuditStore, redactCommand } from "../stores/audit-store";
 import { SecretStore } from "../stores/secret-store";
 import { SyncHealthStore } from "../stores/sync-health-store";
@@ -355,7 +355,15 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
 
       const steps: string[] = [];
       try {
-        const result = await installAtuin(latest, (p) => steps.push(p.detail ? `${p.step}: ${p.detail}` : p.step));
+        // `onlyIfOlder`: compared again inside the install queue, so an
+        // install already running (the startup floor upgrade) that leaves a
+        // binary at or past `latest` is not overwritten by this one.
+        const result = await installAtuin(latest, (p) => steps.push(p.detail ? `${p.step}: ${p.detail}` : p.step), {
+          onlyIfOlder: true,
+        });
+        if (!result.installed) {
+          return refuse(409, `atuin ${result.version} is already at or past ${latest}.`);
+        }
         // The cached "is it installed" probe described the old binary.
         AtuinCli.forgetInstalled();
         await AuditStore.complete(auditId, {
@@ -388,6 +396,10 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         profile: envConfig.PROFILE,
         actor: actorOf(auth),
       });
+      // The client's login as the password was checked against it. If it
+      // changes before the words are read (an `atuin login` as someone else
+      // meanwhile), the words would be the other account's key.
+      const clientBefore = readClientSession();
       const confirmed = await Account.confirmPassword(
         request,
         server?.requestIP(request)?.address,
@@ -411,6 +423,12 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         return { message };
       }
       const words = await AtuinCli.keyWords();
+      if (readClientSession() !== clientBefore) {
+        await AuditStore.complete(auditId, { succeeded: false, output: "Not shown: the client's login changed during the check." });
+        set.status = 409;
+        set.headers["cache-control"] = "no-store";
+        return { message: "The client's atuin login changed while checking. Try again." };
+      }
       // The outcome only: the words never reach the audit log.
       await AuditStore.complete(auditId, {
         succeeded: words !== null,
