@@ -119,8 +119,8 @@ async function finishSetup(
 
 /**
  * Deletes a batch of commands by exact match through ExactDelete, audited,
- * and answers as /history/delete-batch does. Shared with the "keep one per
- * command" purge, which differs only in what it asks ExactDelete to keep.
+ * and answers with what was deleted, already gone and refused. Kept apart
+ * from the route so the audit bracketing and the answer read as one unit.
  */
 async function exactBatch(
   set: Context["set"],
@@ -522,7 +522,6 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         purgeable: c.purge.kind !== "none",
         why: c.purge.kind === "none" ? c.purge.because : undefined,
         mechanism: c.purge.kind,
-        alternative: c.alternative,
       })),
     };
   })
@@ -587,54 +586,6 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       commands: await HistoryStore.nearDuplicateRemovals(query.threshold ?? 0.9, MAX_COMMAND_BATCH),
     }),
     { query: t.Object({ threshold: t.Optional(t.Numeric({ minimum: 0.5, maximum: 1 })) }) }
-  )
-  // "Keep one per command": dedup's broader sibling. Every copy of a
-  // repeated command but its newest goes, whatever directory or machine it
-  // ran on; ExactDelete keeps the newest (see its `keepNewest`).
-  .get("/history/keep-newest/preview", async () => await HistoryStore.keepNewestPlan())
-  // The continuation: `after` is the previous preview's `next`, a command,
-  // which may be a long multi-line script -- a body, not a query string.
-  .post(
-    "/history/keep-newest/preview",
-    async ({ body }) => await HistoryStore.keepNewestPlan(undefined, { after: body.after }),
-    { body: t.Object({ after: t.String({ minLength: 1 }) }) }
-  )
-  .post(
-    "/history/keep-newest",
-    async ({ body, set, auth }) =>
-      // Each command carries the newest copy and older count it was
-      // previewed with (the plan), and ExactDelete skips one that moved: the
-      // purge removes what was confirmed, never a command that became
-      // repeated after the preview.
-      await exactBatch(set, {
-        actor: actorOf(auth),
-        action: "keep-newest",
-        rule: { mode: "exact", keep: "newest", requested: body.commands.length },
-        commands: body.commands.map((c) => c.command),
-        run: {
-          keepNewest: true,
-          newest: new Map(body.commands.map((c) => [c.command, BigInt(c.newest)])),
-          // Older copies only: with keepNewest, ExactDelete counts the copies
-          // before the newest, which is what the plan's `older` is.
-          expected: new Map(body.commands.map((c) => [c.command, c.older])),
-          confirmedCopies: new Map(body.commands.map((c) => [c.command, c.olderCopies])),
-        },
-      }),
-    {
-      body: t.Object({
-        commands: t.Array(
-          t.Object({
-            command: t.String({ minLength: 1 }),
-            // atuin's nanosecond timestamp, as text: past 2^53, a JSON
-            // number would arrive rounded.
-            newest: t.String({ pattern: "^-?[0-9]{1,19}$" }),
-            older: t.Integer({ minimum: 1 }),
-            olderCopies: t.String({ pattern: "^[0-9a-f]{64}$" }),
-          }),
-          { minItems: 1, maxItems: MAX_COMMAND_BATCH }
-        ),
-      }),
-    }
   )
   .get("/history/hosts", async () => await HistoryStore.byHost())
   .get("/history/verbs", async () => await HistoryStore.topVerbs(20))

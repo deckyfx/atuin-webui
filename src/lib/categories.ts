@@ -59,16 +59,6 @@ export interface Category {
    * copies recorded while it deletes (see ExactDelete.run's `atuinAuthor`).
    */
   atuinAuthor?: string;
-  /**
-   * A second, broader way to purge the same kind of noise, offered beside
-   * the main one with its own preview and cost.
-   */
-  alternative?: {
-    /** "keep-newest": every copy of a command but its newest, by exact delete. */
-    kind: "keep-newest";
-    label: string;
-    cost: string;
-  };
 }
 
 /** What a category's predicate may depend on in the history.db at hand. */
@@ -171,14 +161,6 @@ export const CATEGORIES: Category[] = [
     predicate:
       "rowid not in (select min(rowid) from history where deleted_at is null group by command, cwd, hostname)",
     purge: { kind: "dedup" },
-    alternative: {
-      kind: "keep-newest",
-      label: "Keep one per command (across directories and machines)",
-      cost:
-        "More: every copy but the newest goes, so the directory, machine and time " +
-        "of the older ones are lost, and Insights' usage counts drop to one per " +
-        "command. Removed one command at a time, like the multi-line purge.",
-    },
   },
   {
     id: "trivial",

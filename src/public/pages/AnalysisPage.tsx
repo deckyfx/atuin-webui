@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ChartPie, Trash2, Eye, AlertTriangle, X, Info } from "lucide-react";
 import { Card, Skeleton } from "../components/Card";
-import { getJson, postJson, errorMessage, hasNumber, HttpError } from "../lib/http";
+import { getJson, postJson, errorMessage, hasNumber } from "../lib/http";
 import { useToastStore, type ToastKind } from "../stores/toast-store";
 
 interface Category {
@@ -13,34 +13,7 @@ interface Category {
   purgeable: boolean;
   why?: string;
   mechanism: "rule" | "verbs" | "dedup" | "exact" | "none";
-  /** A broader second purge offered on the same card (duplicates: keep one per command). */
-  alternative?: { kind: "keep-newest"; label: string; cost: string };
 }
-
-/** One planned command of "keep one per command": its newest copy and how many older ones go. */
-interface KeepNewestEntry {
-  command: string;
-  /** atuin's nanosecond timestamp, as text. */
-  newest: string;
-  older: number;
-  /** Which older copies go, fingerprinted; sent back so only those do. */
-  olderCopies: string;
-}
-
-/** The plan GET /api/history/keep-newest/preview answers, which the purge is held to. */
-interface KeepNewestPreview {
-  plan: KeepNewestEntry[];
-  removable: number;
-  commands: number;
-  excluded: Record<"sameSecond" | "overmatch", { commands: number; copies: number }>;
-  /** Where the next preview continues; null when this one reached the end. */
-  next: string | null;
-  /** Repeated commands past `next`, not yet checked. */
-  unchecked: number;
-}
-
-/** Commands per keep-newest request: progress shows between requests. */
-const KEEP_NEWEST_BATCH = 50;
 
 interface FuzzyResult {
   threshold: number;
@@ -149,14 +122,6 @@ export function AnalysisPage() {
   const [confirming, setConfirming] = useState<{ id: string; count: number } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [progress, setProgress] = useState<string | null>(null);
-  /** The armed preview, and the `after` it was taken from (to step back to). */
-  const [keepNewest, setKeepNewest] = useState<(KeepNewestPreview & { from: string | null }) | null>(null);
-  /** Where "keep one per command" continues: the last preview's `next`. */
-  const [keepNewestNext, setKeepNewestNext] = useState<string | null>(null);
-  /** A keep-newest preview is in flight: one at a time, see previewKeepNewest. */
-  const [keepNewestPreviewing, setKeepNewestPreviewing] = useState(false);
-  /** Only the newest preview request may arm the plan or move the cursor. */
-  const keepNewestSeq = useRef(0);
   const push = useToastStore((s) => s.push);
   const seq = useRef(0);
   const cancelRef = useRef(false);
@@ -281,101 +246,6 @@ export function AnalysisPage() {
         return { removed, halted: true };
       }
       previous = batch.commands;
-    }
-  }
-
-  /**
-   * Previews "keep one per command", which arms its confirmation. With
-   * `after` (a previous preview's `next`) it continues past the commands
-   * already checked, so a stretch of refused ones is never checked twice.
-   */
-  async function previewKeepNewest(after: string | null = keepNewestNext) {
-    // One preview at a time, and a superseded one never lands: a second
-    // answer read after a purge had begun would replace the cursor with one
-    // past commands that purge never processed, and the next preview would
-    // skip them.
-    if (keepNewestPreviewing) return;
-    const mine = ++keepNewestSeq.current;
-    setKeepNewestPreviewing(true);
-    setKeepNewest(null);
-    try {
-      const expect = (v: unknown) =>
-        hasNumber("removable", "commands", "unchecked")(v) && Array.isArray((v as KeepNewestPreview).plan);
-      const preview =
-        after === null
-          ? await getJson<KeepNewestPreview>("/api/history/keep-newest/preview", { expect })
-          : await postJson<KeepNewestPreview>("/api/history/keep-newest/preview", { after }, { expect });
-      if (mine !== keepNewestSeq.current) return;
-      setKeepNewest({ ...preview, from: after });
-      setKeepNewestNext(preview.next);
-    } catch (err) {
-      if (mine === keepNewestSeq.current) push("error", errorMessage(err, "Could not preview."));
-    } finally {
-      if (mine === keepNewestSeq.current) setKeepNewestPreviewing(false);
-    }
-  }
-
-  /**
-   * Runs "keep one per command" over the previewed plan, and only it: each
-   * batch carries its entries' newest copy and older count, and the server
-   * skips any that moved. Refusals and skips are counted, not fatal: the
-   * plan is finite, so there is no batch to loop on.
-   */
-  async function purgeKeepNewest(preview: KeepNewestPreview & { from: string | null }) {
-    setBusy("keep-newest");
-    setProgress(null);
-    cancelRef.current = false;
-    let thinned = 0;
-    let gone = 0;
-    let refused = 0;
-    let changed = 0;
-    let stopped: string | null = null;
-    try {
-      for (let i = 0; i < preview.plan.length; i += KEEP_NEWEST_BATCH) {
-        if (cancelRef.current) {
-          stopped = "Stopped";
-          break;
-        }
-        setProgress(`${i.toLocaleString()} of ${preview.plan.length.toLocaleString()} commands done`);
-        const batch = preview.plan.slice(i, i + KEEP_NEWEST_BATCH);
-        let body: BatchBody;
-        try {
-          body = await postJson<BatchBody>("/api/history/keep-newest", { commands: batch });
-        } catch (err) {
-          // Every command in the batch refused is a 500 carrying the same
-          // per-command answers: counted like any other batch.
-          if (err instanceof HttpError && err.status === 500 && Array.isArray((err.body as BatchBody | undefined)?.refused)) {
-            body = err.body as BatchBody;
-          } else {
-            throw err;
-          }
-        }
-        thinned += body.deleted ?? 0;
-        gone += body.alreadyGone ?? 0;
-        changed += (body.refused ?? []).filter((r) => r.scopeChanged).length;
-        refused += (body.refused ?? []).filter((r) => !r.scopeChanged).length;
-        if (body.outcomeUnknown || (body.refused ?? []).some((r) => r.outcomeUnknown)) {
-          stopped = "Stopped: atuin failed partway through a delete and may have removed more";
-          break;
-        }
-      }
-      const parts = [`kept the newest copy of ${thinned.toLocaleString()} commands`];
-      if (gone > 0) parts.push(`${gone.toLocaleString()} already down to one`);
-      if (changed > 0) parts.push(`${changed.toLocaleString()} changed since the preview and were left alone`);
-      if (refused > 0) parts.push(`${refused.toLocaleString()} refused (see the Audit Log)`);
-      const text = `${stopped ? `${stopped}: ` : ""}${parts.join("; ")}.`;
-      push(stopped || refused > 0 ? "error" : changed > 0 ? "info" : "success", text.charAt(0).toUpperCase() + text.slice(1));
-      // A run that did not get through its plan, or left commands that
-      // changed under it, is previewed again from where it started, so
-      // nothing it planned is skipped by the continuation.
-      if (stopped || changed > 0) setKeepNewestNext(preview.from);
-      setKeepNewest(null);
-      load();
-    } catch (err) {
-      push("error", errorMessage(err, "Purge failed."));
-    } finally {
-      setBusy(null);
-      setProgress(null);
     }
   }
 
@@ -651,109 +521,6 @@ export function AnalysisPage() {
                   )}
                 </div>
               </div>
-
-              {c.alternative?.kind === "keep-newest" && (
-                <div className="mt-4 pt-3 border-t border-line">
-                  <div className="flex items-start justify-between gap-4">
-                    <div className="min-w-0">
-                      <h3 className="text-xs font-semibold text-ink">{c.alternative.label}</h3>
-                      <p className="text-xs text-ink-muted mt-1">
-                        The dedup above only merges copies run in the same directory on the same
-                        machine. This keeps just the newest copy of each command, wherever it ran.
-                      </p>
-                      <p className="text-xs text-ink-subtle mt-1.5">
-                        <span className="font-medium">What you lose:</span> {c.alternative.cost}
-                      </p>
-                    </div>
-                    {!keepNewest && (
-                      <button
-                        onClick={() => void previewKeepNewest()}
-                        title={keepNewestNext ? "Continues after the commands already checked" : undefined}
-                        disabled={busy !== null || keepNewestPreviewing}
-                        className="shrink-0 inline-flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1.5 text-xs text-ink-muted hover:text-ink hover:bg-hover disabled:opacity-50"
-                      >
-                        <Eye size={13} />
-                        Preview
-                      </button>
-                    )}
-                  </div>
-                  {keepNewest && (
-                    <div className="mt-3 rounded-lg border border-danger/40 bg-danger-soft p-3">
-                      <p className="text-xs text-danger inline-flex items-center gap-1.5">
-                        <AlertTriangle size={13} />
-                        {keepNewest.removable > 0
-                          ? `Removes ${keepNewest.removable.toLocaleString()} older copies of ${keepNewest.commands.toLocaleString()} commands on every synced machine. There is no undo.`
-                          : "Nothing to remove here."}
-                      </p>
-                      {(keepNewest.excluded.sameSecond.commands > 0 || keepNewest.excluded.overmatch.commands > 0) && (
-                        <p className="text-xs text-ink-muted mt-1.5">
-                          Left out, because atuin cannot delete them without taking more:{" "}
-                          {[
-                            keepNewest.excluded.sameSecond.commands > 0 &&
-                              `${keepNewest.excluded.sameSecond.commands.toLocaleString()} commands (${keepNewest.excluded.sameSecond.copies.toLocaleString()} copies) with an older copy in the same second as the newest`,
-                            keepNewest.excluded.overmatch.commands > 0 &&
-                              `${keepNewest.excluded.overmatch.commands.toLocaleString()} commands (${keepNewest.excluded.overmatch.copies.toLocaleString()} copies) that a longer command starts with`,
-                          ]
-                            .filter(Boolean)
-                            .join("; ")}
-                          .
-                        </p>
-                      )}
-                      {keepNewest.next !== null && (
-                        <p className="text-xs text-ink-muted mt-1.5">
-                          {keepNewest.unchecked.toLocaleString()} more repeated commands not checked yet.{" "}
-                          {keepNewest.removable > 0
-                            ? "Preview again after this run to continue with them."
-                            : null}
-                          {keepNewest.removable === 0 && busy === null && (
-                            <button
-                              type="button"
-                              onClick={() => void previewKeepNewest(keepNewest.next)}
-                              className="underline hover:text-ink"
-                            >
-                              Check the next ones
-                            </button>
-                          )}
-                        </p>
-                      )}
-                      {keepNewest.removable > 0 && (
-                        <p className="text-xs text-warn mt-1.5 inline-flex items-start gap-1.5">
-                          <Info size={13} className="shrink-0 mt-0.5" />
-                          Removed one command at a time. Roughly {estimateMinutes(keepNewest.commands)} min.
-                        </p>
-                      )}
-                      {busy === "keep-newest" && progress && (
-                        <p className="text-xs text-ink-muted mt-2">{progress}</p>
-                      )}
-                      <div className="flex items-center gap-2 mt-3">
-                        {keepNewest.removable > 0 && (
-                          <button
-                            onClick={() => void purgeKeepNewest(keepNewest)}
-                            disabled={busy !== null}
-                            className="rounded-lg bg-danger px-3 py-1.5 text-xs font-medium text-surface disabled:opacity-50"
-                          >
-                            {busy === "keep-newest" ? "Removing…" : "Yes, keep only the newest"}
-                          </button>
-                        )}
-                        <button
-                          onClick={() => {
-                            if (busy === "keep-newest") cancelRef.current = true;
-                            else {
-                              // Not run: the next preview starts where this one did.
-                              setKeepNewestNext(keepNewest.from);
-                              setKeepNewest(null);
-                            }
-                          }}
-                          className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs text-ink-muted hover:text-ink"
-                        >
-                          <X size={13} />
-                          {busy === "keep-newest" ? "Stop" : "Cancel"}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
 
               {sample?.id === c.id && (
                 <div className="mt-3 max-h-48 overflow-y-auto rounded-lg bg-surface border border-line p-2.5">

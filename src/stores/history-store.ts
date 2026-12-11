@@ -8,7 +8,6 @@ import { categoriesFor, type ResolvedCategory } from "../lib/categories";
 import { InsightsStore } from "./insights-store";
 import type { HistoryDb } from "./history-query";
 import { clusterNearDuplicates } from "../lib/similarity";
-import { ExactDelete } from "../services/exact-delete";
 
 export type { HistoryQuery, HistoryListPage as HistoryPage } from "./history-query";
 
@@ -60,48 +59,6 @@ function deletableCommand(command: SQL): SQL {
         and ext.command like replace(${command}, '*', '%') || '%'
         and ext.command != ${command}
     )`;
-}
-
-/**
- * Most commands one "keep one per command" plan checks and lists. Each costs
- * a full-table read (ExactDelete.scope): ~25ms on a 100,000-row history.db,
- * so 500 keeps a preview near ten seconds there and about one on a typical
- * one. Deleting them takes several minutes anyway; a larger cleanup is a
- * second run.
- */
-export const KEEP_NEWEST_PLAN_MAX = 500;
-
-/**
- * Most repeated commands one preview examines at all, refused by the cheap
- * checks or not. Those checks are index lookups on atuin's own history.db,
- * but a copy without its command index (the demo database) scans per
- * command, so they are bounded as well.
- */
-export const KEEP_NEWEST_EXAMINE_MAX = 5_000;
-
-/** Repeated commands read per query while building a plan. */
-const KEEP_NEWEST_PAGE = 200;
-
-/** See HistoryStore.keepNewestPlan. */
-export interface KeepNewestPlan {
-  /**
-   * In command order. `newest` is atuin's nanosecond timestamp, as text;
-   * `olderCopies` fingerprints which copies go (ExactDelete's copiesFingerprint).
-   */
-  plan: Array<{ command: string; newest: string; older: number; olderCopies: string }>;
-  /** Commands in the plan. */
-  commands: number;
-  /** Older copies the plan removes. */
-  removable: number;
-  /** Repeated commands the delete would refuse, by reason, with their older copies. */
-  excluded: Record<"sameSecond" | "overmatch", { commands: number; copies: number }>;
-  /**
-   * Where the next preview continues (pass as `after`): the last command this
-   * one dealt with, or null when it reached the end.
-   */
-  next: string | null;
-  /** Repeated commands after `next`, not yet checked: candidates, not known to be removable. */
-  unchecked: number;
 }
 
 /** Reads over the atuin client's plaintext history. Read-only by design. */
@@ -371,148 +328,6 @@ export class HistoryStore {
     // caller needs; how many were excluded is reported once by the analysis
     // endpoint instead of on every page.
     return { commands: rows.map((r) => r.command), distinct: totals?.distinct ?? 0 };
-  }
-
-  /**
-   * The plan for "keep one per command": for each repeated command, the
-   * newest live copy to keep and how many older copies go. Every copy of a
-   * command older than its newest one, wherever and on whichever machine it
-   * ran -- unlike dedup, which only merges copies sharing a directory and
-   * host.
-   *
-   * The plan is what the purge is confirmed against and then held to: the
-   * page sends each entry back with its batch, and ExactDelete skips a
-   * command whose newest copy or older count moved since. So nothing
-   * outside the plan is ever deleted, however history changes meanwhile.
-   *
-   * Left out, and counted, are the commands the delete would refuse:
-   * - `sameSecond`: an older copy in the newest copy's second, or tied with
-   *   it. atuin's `--before` counts whole seconds (see atuinInstant), so it
-   *   cannot keep the newest alone.
-   * - `overmatch`: atuin's prefix delete, bounded to before the newest copy,
-   *   would also reach a longer command (or a case or wildcard variant)
-   *   recorded before it. Checked with ExactDelete.scope itself, the check
-   *   the delete repeats, so the plan and the delete cannot disagree. A
-   *   longer command recorded after the newest copy is out of the delete's
-   *   reach and blocks nothing.
-   *
-   * The overmatch check reads the whole table per command (no index serves
-   * atuin's LIKE), so at most `max` commands get it, planned or refused, and
-   * at most `examine` repeated commands are looked at in all. A preview that
-   * stops early says where (`next`) and how many are left (`unchecked`); the
-   * next one continues from there with `after`, in command order, so it
-   * moves past commands already refused rather than checking them again.
-   */
-  static async keepNewestPlan(
-    db: HistoryDb = getHistoryDb(),
-    options: { after?: string; max?: number; examine?: number } = {}
-  ): Promise<KeepNewestPlan> {
-    const max = options.max ?? KEEP_NEWEST_PLAN_MAX;
-    const examine = options.examine ?? KEEP_NEWEST_EXAMINE_MAX;
-    const excluded = { sameSecond: { commands: 0, copies: 0 }, overmatch: { commands: 0, copies: 0 } };
-    const exclude = (why: keyof typeof excluded, older: number) => {
-      excluded[why].commands += 1;
-      excluded[why].copies += older;
-    };
-    const plan: KeepNewestPlan["plan"] = [];
-    // Scope checks made, accepted or not: refused ones (a case variant the
-    // cheap check cannot see) cost as much as accepted ones.
-    let checked = 0;
-    let examined = 0;
-    // The last command dealt with, in command order: where the next preview
-    // picks up, so a run of refused commands is passed once, not re-checked
-    // by every preview.
-    let cursor: string | null = options.after ?? null;
-    let stopped = false;
-
-    pages: for (;;) {
-      const page = this.repeatedPage(db, cursor, Math.min(KEEP_NEWEST_PAGE, examine - examined));
-      if (page.length === 0) break;
-      for (const g of page) {
-        if (examined >= examine) {
-          stopped = true;
-          break pages;
-        }
-        if (g.separable && !g.extended && checked >= max) {
-          stopped = true;
-          break pages;
-        }
-        examined += 1;
-        if (!g.separable) exclude("sameSecond", g.older);
-        else if (g.extended) exclude("overmatch", g.older);
-        else {
-          checked += 1;
-          const newest = BigInt(g.newest);
-          const scope = await ExactDelete.scope(g.command, db, newest);
-          if (scope.overmatches > 0) exclude("overmatch", g.older);
-          else
-            plan.push({
-              command: g.command,
-              newest: g.newest,
-              older: scope.matched,
-              olderCopies: await ExactDelete.olderCopies(g.command, newest, db),
-            });
-        }
-        cursor = g.command;
-      }
-      if (examined >= examine) {
-        stopped = this.repeatedAfter(db, cursor) > 0;
-        break;
-      }
-    }
-
-    const unchecked = stopped ? this.repeatedAfter(db, cursor) : 0;
-    return {
-      plan,
-      commands: plan.length,
-      removable: plan.reduce((n, p) => n + p.older, 0),
-      excluded,
-      next: unchecked > 0 ? cursor : null,
-      unchecked,
-    };
-  }
-
-  /**
-   * The next `limit` repeated commands after `after`, in command order, with
-   * the two checks an index answers: whether the newest copy has its second
-   * to itself, and whether a longer command extends this one byte for byte
-   * before it. Limited inside the grouping, so the correlated checks run for
-   * this page only, never the whole history.
-   */
-  private static repeatedPage(
-    db: HistoryDb,
-    after: string | null,
-    limit: number
-  ): Array<{ command: string; newest: string; older: number; separable: number; extended: number }> {
-    if (limit <= 0) return [];
-    return db.all(sql`
-      select d.command as command, cast(d.newest as text) as newest, d.copies - 1 as older,
-        (select count(*) from history s
-          where s.command = d.command and s.deleted_at is null
-            and s.timestamp >= d.newest - d.newest % 1000000000) = 1 as separable,
-        exists (select 1 from history ext
-          where ext.command > d.command and ext.command < d.command || cast(x'ff' as text)
-            and ext.deleted_at is null and ext.timestamp < d.newest) as extended
-      from (
-        select command, max(timestamp) as newest, count(*) as copies
-        from history where deleted_at is null ${after === null ? sql`` : sql`and command > ${after}`}
-        group by command having count(*) > 1
-        order by command
-        limit ${limit}
-      ) d
-      order by d.command
-    `);
-  }
-
-  /** How many repeated commands come after `after` in command order. */
-  private static repeatedAfter(db: HistoryDb, after: string | null): number {
-    const [row] = db.all<{ n: number }>(sql`
-      select count(*) as n from (
-        select 1 from history where deleted_at is null ${after === null ? sql`` : sql`and command > ${after}`}
-        group by command having count(*) > 1
-      )
-    `);
-    return row?.n ?? 0;
   }
 
   /** A few examples of what a category holds, so a purge can be inspected. */

@@ -302,22 +302,11 @@ change goes through the `atuin` binary (`atuin search --delete`,
 syncs to your other machines and survives `atuin store rebuild`. Each
 history deletion shows its scope first and is recorded in the audit log.
 
-**Two ways to remove duplicates.** Analysis' "Exact duplicates" card offers
-both. *Dedup* runs `atuin history dedup`, which only merges copies of a command
-run in the same directory on the same machine, keeping the newest. *Keep one
-per command* goes further: every copy of a command older than its newest one
-goes, wherever and on whichever machine it ran, so the older copies'
-directory, machine and time are lost, and Insights' usage counts drop to one
-per command. The preview lists exactly which commands it will thin and
-keeps each one's newest copy; the purge is held to that list, and a command
-whose copies changed since is skipped. It deletes one command at a time
-through `atuin search --delete --before <newest copy>`, after checking that
-atuin's own list of the entries it would delete is exactly the older copies.
-atuin's `--before` counts whole seconds, so a command with an older copy in
-the same second as its newest (or two tied for newest) is left out, as is one
-whose delete would also reach a longer command recorded before it; the
-preview says how many. One preview covers up to 500 commands; preview again
-for the rest.
+**Exact duplicates** (Analysis) are removed by atuin's own
+`atuin history dedup`, which merges copies of a command run in the same
+directory on the same machine and keeps the newest. Copies of a command run
+in different directories or on different machines are not duplicates to it,
+and stay.
 
 **Whole-command purges include the bare command.** Purging a verb such as
 `pwd` or `cd` removes it with arguments (`pwd -P`) and on its own (`pwd`),
