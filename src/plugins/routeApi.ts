@@ -21,6 +21,8 @@ import { VerbPurge, type BareDecision } from "../services/verb-purge";
 import { ApiKeys, MAX_KEY_NAME } from "../services/api-keys";
 import { MAX_DISPLAY_NAME, Profile } from "../services/profile";
 import { sessionPlugin } from "./routeSession";
+import { oidcStatus } from "./routeOidc";
+import { OidcLinkStore } from "../stores/oidc-link-store";
 import { APP_VERSION } from "../version";
 import { InsightsStore } from "../stores/insights-store";
 import { insightsGuard, insightsQuerySchema, topCommandsQuerySchema } from "./insights-params";
@@ -975,6 +977,36 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       }),
     }
   )
+
+  // ─── Sign-in with OIDC ──────────────────────────────────────────────────
+  // Linking starts at /auth/oidc/link (routeOidc), from a browser with the
+  // atuin password. Status and unlinking are here, and like API keys not
+  // for an API key: a leaked key must not change how the owner signs in.
+  .get("/oidc", async ({ auth, set }) => {
+    if (auth.ok && auth.via === "key") {
+      set.status = 403;
+      return { message: "Sign-in settings are for a signed-in browser or the setup token, not an API key." };
+    }
+    return await oidcStatus();
+  })
+  .delete("/oidc/link", async ({ auth, set }) => {
+    if (auth.ok && auth.via === "key") {
+      set.status = 403;
+      return { message: "Sign-in settings are for a signed-in browser or the setup token, not an API key." };
+    }
+    const auditId = await AuditStore.begin({ action: "oidc-unlink", profile: envConfig.PROFILE, actor: actorOf(auth) });
+    // Never the last way in: the owner's atuin password always signs in.
+    const removed = OidcLinkStore.unlink();
+    await AuditStore.complete(auditId, {
+      succeeded: removed,
+      output: removed ? "Unlinked the OIDC identity." : "Nothing was linked.",
+    });
+    if (!removed) {
+      set.status = 404;
+      return { message: "No identity is linked." };
+    }
+    return { unlinked: true };
+  })
 
   // ─── API keys ───────────────────────────────────────────────────────────
   // Managed only from a browser session or with the setup token. A key has

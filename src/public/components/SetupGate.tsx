@@ -20,6 +20,8 @@ interface SessionState {
   authenticated: boolean;
   /** "setup": no owner yet, only the token gets in. "login": the owner's password does. */
   mode: "setup" | "login";
+  /** The OIDC sign-in button, while one is linked; null otherwise. */
+  oidc?: { buttonText: string } | null;
 }
 
 /**
@@ -182,6 +184,7 @@ export function SetupGate({ children }: { children: React.ReactNode }) {
   if (session && !session.authenticated && session.mode === "login" && !loadError) {
     return (
       <SignInForm
+        oidc={session.oidc ?? null}
         onSignedIn={() => {
           // A new sign-in may be a new owner: nothing cached from before it counts.
           useProfileStore.getState().reset();

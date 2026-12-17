@@ -38,6 +38,11 @@ export interface FakeSync {
   calls: string[];
   /** Runs as each request arrives, before it is answered: for races. */
   onRequest?: (path: string) => void;
+  /**
+   * Origins whose requests go to the real fetch rather than failing: a fake
+   * provider a test runs on loopback, such as FakeOidcProvider.
+   */
+  passthrough: Set<string>;
 }
 
 /** Scratch state for one test file: an app database, a client, a sync server. */
@@ -84,12 +89,14 @@ export function useAccountFixture(): AccountFixture {
   Account.forget();
   LoginThrottle.reset();
 
-  const sync: FakeSync = { users: {}, sessions: {}, down: false, calls: [] };
+  const sync: FakeSync = { users: {}, sessions: {}, down: false, calls: [], passthrough: new Set() };
+  const realFetch = globalThis.fetch;
   const fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async (
     input: string | URL | Request,
     init?: RequestInit
   ) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
+    if (sync.passthrough.has(url.origin)) return realFetch(input, init);
     // Recorded before the origin check, so a request to any other server
     // (atuin's hosted one included) shows up in `calls` even though it fails.
     sync.calls.push(url.origin === SYNC ? url.pathname : url.href);

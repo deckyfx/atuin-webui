@@ -216,6 +216,37 @@ client in as a different account revokes every key, as it signs every
 browser out, and clears the saved profile. The setup token stays what it was: the way in for first-run
 setup and recovery.
 
+**Sign-in with OIDC (Pocket ID).** Beside the atuin password, the dashboard
+can sign you in with an OpenID Connect provider such as
+[Pocket ID](https://pocket-id.org). Only one identity there can sign in: the
+one you link on the Profile page, matched by the provider's issuer and
+subject, never by email. To set it up:
+
+1. In Pocket ID, create an OIDC client. Its callback URL is
+   `<PUBLIC_URL>/auth/oidc/callback`, e.g.
+   `http://atuin.home.lan/auth/oidc/callback` (the Profile page and the
+   startup log show the exact one). PKCE can stay on. A new client is limited
+   to user groups: under **Allowed User Groups**, choose **Unrestrict** (or add
+   your group), or the sign-in fails there with "You're not allowed to access
+   this service". Unrestricting is safe here, since only the linked identity
+   gets in.
+2. Set `OIDC_ENABLED=1`, `OIDC_ISSUER` (e.g. `https://id.decky.win`),
+   `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` and `PUBLIC_URL`, and restart.
+   `OIDC_BUTTON_TEXT` changes the button (default *Login with OIDC*).
+3. Sign in with your atuin password, open **Profile → Sign-in with OIDC**,
+   choose **Link an identity**, enter your atuin password again, and sign in
+   at the provider. The sign-in screen then offers the button.
+
+Open the dashboard at `PUBLIC_URL` to use it: the sign-in starts and ends
+there, and starting at another address is refused. The callback follows the
+same transport rule as the password (TLS, or plain HTTP from a private
+network under `ALLOW_LOCAL_HTTP`). An identity that is not linked counts as a
+failed sign-in toward the lockout. **Unlink** on the Profile page turns it
+off for you; the atuin password always keeps working. Logging the client in
+as a different account removes the link, as it signs every browser out. The
+first-run setup still needs the atuin login: it is what gives the dashboard
+its client and key.
+
 Images: `linux/amd64` and `linux/arm64`, distroless, non-root. Tags:
 `<version>`, `<major>.<minor>`, `latest`, and `edge` for the tip of `main`.
 
@@ -278,6 +309,17 @@ cannot be read.
 | `TRUST_PROXY_HEADERS` | off | A trusted reverse proxy is in front: honour `X-Forwarded-Proto` for TLS, and take the client address from the `X-Forwarded-For` entry the proxy appended. |
 | `TRUST_PROXY_HOPS` | `1` | How many trusted proxies are chained in front. The client is the `X-Forwarded-For` entry this many places from the end. Must match the real chain exactly: a higher value lets a client's own forged entry be judged. |
 | `ATUIN_SYNC_ADDRESS` | unset | The sync server the dashboard's atuin client uses, forwarded to every CLI call (atuin applies it over `config.toml`'s `sync_address`). |
+
+**Sign-in with OIDC (optional)**
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `OIDC_ENABLED` | off | Offer sign-in with an OpenID Connect provider beside the atuin password. The variables below are then required, and a malformed one stops the server at startup. |
+| `OIDC_ISSUER` | unset | The provider's issuer URL, exactly as its discovery document names it, e.g. `https://id.decky.win`. https only (plain http only to this machine). |
+| `OIDC_CLIENT_ID` | unset | The client ID the provider issued. |
+| `OIDC_CLIENT_SECRET` | unset | The client secret. Leave unset for a public client, which PKCE alone protects. |
+| `OIDC_BUTTON_TEXT` | `Login with OIDC` | The sign-in button's text, up to 64 characters. |
+| `PUBLIC_URL` | unset | Where browsers open the dashboard, scheme and host only, e.g. `http://atuin.home.lan`. The callback URL is `<PUBLIC_URL>/auth/oidc/callback`. |
 
 **Dashboard state**
 

@@ -183,3 +183,32 @@ export const apiKeys = sqliteTable(
 );
 
 export type ApiKeyRow = typeof apiKeys.$inferSelect;
+
+/**
+ * The owner's identity at the OpenID Connect provider, once linked from the
+ * Profile page: the one identity that may sign in with it.
+ *
+ * Found by the ID token's issuer and subject, and nothing else: an email or
+ * username claim is never matched, so a provider account reaches the
+ * dashboard only if it is exactly the one the owner linked. Like a session,
+ * a link counts only while `owner` is still the owner, and a change of owner
+ * deletes it (OwnerStore.set).
+ */
+export const oidcLinks = sqliteTable(
+  "oidc_links",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    /** The owner who linked it. */
+    owner: text("owner").notNull(),
+    issuer: text("issuer").notNull(),
+    subject: text("subject").notNull(),
+    /** The provider's email or username at link time, for display only. */
+    label: text("label"),
+    /** Epoch milliseconds, like the one below. */
+    createdAt: integer("created_at").notNull(),
+    lastUsedAt: integer("last_used_at"),
+  },
+  (table) => [uniqueIndex("idx_oidc_links_identity").on(table.issuer, table.subject)]
+);
+
+export type OidcLinkRow = typeof oidcLinks.$inferSelect;
