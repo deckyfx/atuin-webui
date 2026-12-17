@@ -71,12 +71,12 @@ function startProblem(request: Request, peer: string | null | undefined, setting
   return null;
 }
 
-/** The Set-Cookie for the browser-binding cookie; an empty value clears it. */
+/** The Set-Cookie for the browser-binding cookie, living as long as a flow. */
 function flowCookie(request: Request, value: string): string {
   // Lax, not Strict: it has to come back on the provider's cross-site
   // redirect to the callback. Secure only over TLS, as the session cookie.
   const secure = overTls(request) ? " Secure;" : "";
-  const maxAge = value ? Math.ceil(oidcFlows.ttlMs / 1000) : 0;
+  const maxAge = Math.ceil(oidcFlows.ttlMs / 1000);
   return `${FLOW_COOKIE}=${value}; HttpOnly;${secure} SameSite=Lax; Path=${FLOW_COOKIE_PATH}; Max-Age=${maxAge}`;
 }
 
@@ -222,32 +222,40 @@ export const oidcPlugin = new Elysia({ prefix: "/auth/oidc" })
     async ({ query, request, server }) => {
       const peer = server?.requestIP(request)?.address;
       const state = query.state ?? "";
-      const flow = state ? oidcFlows.take(state) : null;
+      // Bound to the browser that started it (see services/oidc-flows), and
+      // checked before the flow is spent: opened in the wrong browser first,
+      // it still finishes in the right one.
+      const binding = readFlowCookie(request);
+      const bindingHash = binding ? hashBinding(binding) : null;
+      let wrongBrowser = false;
+      const flow = state
+        ? oidcFlows.takeIf(state, (f) => {
+            wrongBrowser = f.browserHash !== bindingHash;
+            return !wrongBrowser;
+          })
+        : null;
       if (!flow) {
-        return callbackPage({
-          ok: false,
-          title: "This sign-in has expired",
-          message: "It took too long, or was already finished. Start again from the dashboard.",
-          ...BACK.login,
-        });
+        return wrongBrowser
+          ? callbackPage({
+              ok: false,
+              title: "This sign-in was started elsewhere",
+              message:
+                "It was started in another browser or at another address, or another one was started since " +
+                "in this browser. Start again from the dashboard.",
+              ...BACK.login,
+            })
+          : callbackPage({
+              ok: false,
+              title: "This sign-in has expired",
+              message: "It took too long, or was already finished. Start again from the dashboard.",
+              ...BACK.login,
+            });
       }
       const back = BACK[flow.intent];
-      // Bound to the browser that started it; see services/oidc-flows.
-      const binding = readFlowCookie(request);
-      if (!binding || hashBinding(binding) !== flow.browserHash) {
-        return callbackPage({
-          ok: false,
-          title: "This sign-in was started elsewhere",
-          message:
-            "It was started in another browser or at another address, or another one was started since " +
-            "in this browser. Start again from the dashboard.",
-          ...back,
-        });
-      }
-      // Spent, whatever happens next.
-      const cleared = flowCookie(request, "");
-      const fail = (title: string, message: string) =>
-        callbackPage({ ok: false, title, message, setCookies: [cleared], ...back });
+      // The binding cookie is left to expire rather than cleared: a sign-in
+      // started meanwhile in another tab holds the same cookie, and clearing
+      // it here would break that one. Spent states cannot be used again.
+      const fail = (title: string, message: string) => callbackPage({ ok: false, title, message, ...back });
 
       // The same rule every credential is held to: this sets a session cookie.
       if (!transportAllowed(request, peer)) {
@@ -266,8 +274,8 @@ export const oidcPlugin = new Elysia({ prefix: "/auth/oidc" })
       if (!query.code) return fail("No sign-in code", "The identity provider sent the browser back without a code.");
 
       return flow.intent === "login"
-        ? finishLogin(flow, query.code, settings, request, peer, cleared)
-        : finishLink(flow, query.code, settings, cleared);
+        ? finishLogin(flow, query.code, settings, request, peer)
+        : finishLink(flow, query.code, settings);
     },
     {
       query: t.Object(
@@ -297,11 +305,9 @@ async function finishLogin(
   code: string,
   settings: OidcSettings,
   request: Request,
-  peer: string | null | undefined,
-  cleared: string
+  peer: string | null | undefined
 ): Promise<Response> {
-  const fail = (title: string, message: string) =>
-    callbackPage({ ok: false, title, message, setCookies: [cleared], ...BACK.login });
+  const fail = (title: string, message: string) => callbackPage({ ok: false, title, message, ...BACK.login });
 
   const throttleKey = clientAddressOf(request, peer) ?? "unknown";
   const retryAfterS = LoginThrottle.retryAfterS(throttleKey);
@@ -346,14 +352,13 @@ async function finishLogin(
     title: "Signed in",
     message: "Taking you to the dashboard…",
     continueTo: DONE.login,
-    setCookies: [cleared, Account.startSession(request, owner)],
+    setCookies: [Account.startSession(request, owner)],
   });
 }
 
 /** Links the identity for the owner and session that started the flow. */
-async function finishLink(flow: OidcFlow, code: string, settings: OidcSettings, cleared: string): Promise<Response> {
-  const fail = (title: string, message: string) =>
-    callbackPage({ ok: false, title, message, setCookies: [cleared], ...BACK.link });
+async function finishLink(flow: OidcFlow, code: string, settings: OidcSettings): Promise<Response> {
+  const fail = (title: string, message: string) => callbackPage({ ok: false, title, message, ...BACK.link });
   const auth = linkAuth(flow);
   const owner = flow.owner;
   // The session that started it must still be live and the owner's: signed
@@ -394,7 +399,6 @@ async function finishLink(flow: OidcFlow, code: string, settings: OidcSettings, 
     title: "Linked",
     message: `${identity.label ?? "Your identity"} can now sign you in. Taking you back…`,
     continueTo: DONE.link,
-    setCookies: [cleared],
   });
 }
 

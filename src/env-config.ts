@@ -400,19 +400,21 @@ class EnvConfig {
       throw new Error(`OIDC_ENABLED is set, but ${missing.map(([name]) => name).join(", ")} is not.`);
     }
 
+    // The values are not echoed in these errors: a URL can carry a password.
     let issuerUrl: URL;
     try {
       issuerUrl = new URL(issuer);
     } catch {
-      throw new Error(`Invalid OIDC_ISSUER ${JSON.stringify(issuer)}: expected a URL such as https://id.example.com.`);
+      throw new Error("Invalid OIDC_ISSUER: expected a URL such as https://id.example.com.");
     }
     const secureIssuer =
       issuerUrl.protocol === "https:" ||
       (issuerUrl.protocol === "http:" && isLoopbackHostname(issuerUrl.hostname));
-    if (!secureIssuer || issuerUrl.search || issuerUrl.hash || issuerUrl.username || issuerUrl.password) {
+    // "?" and "#" are tested on the text: an empty query or fragment parses
+    // to "", yet the issuer must still match the provider's name exactly.
+    if (!secureIssuer || /[?#]/.test(issuer) || issuerUrl.username || issuerUrl.password) {
       throw new Error(
-        `Invalid OIDC_ISSUER ${JSON.stringify(issuer)}: it must be https (http only to this machine), ` +
-          "with no query, fragment or user name."
+        "Invalid OIDC_ISSUER: it must be https (http only to this machine), with no query, fragment or user name."
       );
     }
 
@@ -420,15 +422,17 @@ class EnvConfig {
     try {
       publicOrigin = new URL(publicUrl);
     } catch {
-      throw new Error(`Invalid PUBLIC_URL ${JSON.stringify(publicUrl)}: expected an origin such as http://atuin.home.lan.`);
+      throw new Error("Invalid PUBLIC_URL: expected an origin such as http://atuin.home.lan.");
     }
     if (
       (publicOrigin.protocol !== "http:" && publicOrigin.protocol !== "https:") ||
-      publicOrigin.origin !== publicUrl
+      publicOrigin.username ||
+      publicOrigin.password ||
+      publicOrigin.pathname !== "/" ||
+      /[?#]/.test(publicUrl)
     ) {
       throw new Error(
-        `Invalid PUBLIC_URL ${JSON.stringify(publicUrl)}: expected only a scheme and host, ` +
-          `such as http://atuin.home.lan, with no path.`
+        "Invalid PUBLIC_URL: expected only a scheme and host, such as http://atuin.home.lan, with no path."
       );
     }
 
@@ -442,7 +446,9 @@ class EnvConfig {
       clientId,
       clientSecret: Bun.env.OIDC_CLIENT_SECRET ?? "",
       buttonText,
-      publicUrl,
+      // The parsed origin, so a default port written out (:443) or a
+      // trailing slash matches the Origin header browsers send.
+      publicUrl: publicOrigin.origin,
     };
   }
 

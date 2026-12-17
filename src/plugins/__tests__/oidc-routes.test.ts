@@ -125,6 +125,8 @@ async function link(jar: Record<string, string>): Promise<Response> {
 async function oidcSignIn(): Promise<Response> {
   const start = await call("POST", "/auth/oidc/login", { origin: PUBLIC }, {});
   expect(start.status).toBe(200);
+  // Lax, or the browser would not send it on the provider's cross-site redirect back.
+  expect(start.headers.getSetCookie()).toEqual([expect.stringContaining("SameSite=Lax")]);
   const { url } = (await start.json()) as { url: string };
   return call("GET", await atProvider(url), { cookie: cookieHeader(cookies(start)) });
 }
@@ -197,7 +199,7 @@ describe("signing in", () => {
     // A page that moves on by itself, not a redirect: see services/oidc-flows.
     expect(html).toContain('http-equiv="refresh"');
     const jar = cookies(res);
-    expect(jar.atuin_dashboard_oidc).toBe("");
+    expect(jar.atuin_dashboard_session).toBeString();
     const session = await call("GET", "/api/session", { cookie: cookieHeader(jar) });
     expect(await session.json()).toMatchObject({ authenticated: true, mode: "login" });
     expect(OidcLinkStore.get()?.lastUsedAt).toBeNumber();
@@ -210,7 +212,8 @@ describe("signing in", () => {
 
   test("refuses an identity other than the linked one, as a failed sign-in", async () => {
     await link(await signedIn());
-    idp.user = { sub: "someone-else", email: "eve@example.com", username: "eve" };
+    // The same email and username: only the subject differs, and it decides.
+    idp.user = { ...idp.user, sub: "someone-else" };
     const res = await oidcSignIn();
     expect(res.status).toBe(400);
     expect(await res.text()).toContain("not linked");
@@ -224,6 +227,17 @@ describe("signing in", () => {
     const res = await call("GET", await atProvider(url));
     expect(res.status).toBe(400);
     expect(await res.text()).toContain("started elsewhere");
+  });
+
+  test("still finishes in the right browser after the callback was opened in another one", async () => {
+    await link(await signedIn());
+    const start = await call("POST", "/auth/oidc/login", { origin: PUBLIC }, {});
+    const { url } = (await start.json()) as { url: string };
+    const callback = await atProvider(url);
+    expect((await call("GET", callback)).status).toBe(400);
+    const res = await call("GET", callback, { cookie: cookieHeader(cookies(start)) });
+    expect(res.status).toBe(200);
+    expect(cookies(res).atuin_dashboard_session).toBeString();
   });
 
   test("refuses a start from another origin than PUBLIC_URL", async () => {

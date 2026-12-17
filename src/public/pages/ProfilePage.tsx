@@ -613,6 +613,13 @@ function OidcSignIn() {
       .catch(() => setStatus("error"));
   useEffect(() => {
     void load();
+    // Back from the provider with the browser's back button, the page can
+    // come out of the back-forward cache still busy, every button disabled.
+    const onShow = (e: PageTransitionEvent) => {
+      if (e.persisted) setBusy(false);
+    };
+    window.addEventListener("pageshow", onShow);
+    return () => window.removeEventListener("pageshow", onShow);
   }, []);
 
   async function startLink(e: React.FormEvent) {

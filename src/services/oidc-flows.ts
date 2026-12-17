@@ -87,12 +87,17 @@ export class OidcFlows {
     this.flows.set(state, { ...flow, expiresAt: this.now() + this.ttlMs });
   }
 
-  /** The flow for `state`, removed: each is finished once. Null when unknown or expired. */
-  take(state: string): OidcFlow | null {
+  /**
+   * The flow for `state` if `accept` agrees, then removed: each is finished
+   * once. Checked before removal, so a callback opened in the wrong browser
+   * does not spend the flow the right one still needs. Null when unknown,
+   * expired, or not accepted.
+   */
+  takeIf(state: string, accept: (flow: OidcFlow) => boolean): OidcFlow | null {
     const flow = this.flows.get(state);
-    if (!flow) return null;
+    if (!flow || flow.expiresAt < this.now() || !accept(flow)) return null;
     this.flows.delete(state);
-    return flow.expiresAt >= this.now() ? flow : null;
+    return flow;
   }
 
   get size(): number {

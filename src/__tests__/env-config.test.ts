@@ -76,9 +76,25 @@ describe("OIDC", () => {
     expect(() => envConfig.OIDC).toThrow(name);
   });
 
-  test.each(["http://id.decky.win", "https://id.decky.win?x=1", "not a url"])("refuses the issuer %s", (issuer) => {
-    Bun.env.OIDC_ISSUER = issuer;
-    expect(() => envConfig.OIDC).toThrow(/OIDC_ISSUER/);
+  test.each(["http://id.decky.win", "https://id.decky.win?x=1", "https://id.decky.win?", "https://id.decky.win#", "not a url"])(
+    "refuses the issuer %s",
+    (issuer) => {
+      Bun.env.OIDC_ISSUER = issuer;
+      expect(() => envConfig.OIDC).toThrow(/OIDC_ISSUER/);
+    }
+  );
+
+  test("never echoes a URL, which may carry a password, in its errors", () => {
+    Bun.env.OIDC_ISSUER = "https://user:hunter2@id.decky.win";
+    expect(() => envConfig.OIDC).toThrow(/^((?!hunter2).)*$/);
+    Bun.env.OIDC_ISSUER = "https://id.decky.win";
+    Bun.env.PUBLIC_URL = "http://user:hunter2@atuin.home.lan";
+    expect(() => envConfig.OIDC).toThrow(/^((?!hunter2).)*$/);
+  });
+
+  test("takes PUBLIC_URL as its origin, a default port or trailing slash included", () => {
+    Bun.env.PUBLIC_URL = "https://atuin.example.com:443/";
+    expect(envConfig.OIDC?.publicUrl).toBe("https://atuin.example.com");
   });
 
   test("allows a plain-http issuer on this machine", () => {
@@ -86,7 +102,7 @@ describe("OIDC", () => {
     expect(envConfig.OIDC?.issuer).toBe("http://127.0.0.1:1411");
   });
 
-  test.each(["http://atuin.home.lan/dashboard", "ftp://atuin.home.lan", "atuin.home.lan"])(
+  test.each(["http://atuin.home.lan/dashboard", "ftp://atuin.home.lan", "atuin.home.lan", "http://atuin.home.lan/?x"])(
     "refuses PUBLIC_URL %s",
     (url) => {
       Bun.env.PUBLIC_URL = url;
