@@ -158,6 +158,9 @@ export function callbackPage(opts: {
     ? `<meta http-equiv="refresh" content="0;url=${escapeHtml(opts.continueTo)}">` +
       `<script nonce="${nonce}">location.replace(${JSON.stringify(opts.continueTo).replace(/</g, "\\u003c")})</script>`
     : "";
+  // The dashboard's own palette (public/styles.css: the light and dark
+  // surface, raised, line, ink, brand and danger tokens), so this page reads
+  // as part of it. The stored theme override is applied as index.html does.
   const html = `<!doctype html>
 <html lang="en">
 <head>
@@ -165,18 +168,29 @@ export function callbackPage(opts: {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <meta name="color-scheme" content="light dark">
+<script nonce="${nonce}">try{var s=localStorage.getItem("atuin-dashboard:theme");if(s==="light"||s==="dark")document.querySelector('meta[name="color-scheme"]').content=s}catch(e){}</script>
 <title>${escapeHtml(opts.title)} · Atuin Dashboard</title>
 ${auto}
 <style>
-  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font:14px/1.5 system-ui,sans-serif;padding:1rem;box-sizing:border-box}
-  main{max-width:28rem;width:100%;border:1px solid color-mix(in srgb,currentColor 20%,transparent);border-radius:.75rem;padding:1.5rem}
-  h1{font-size:1.05rem;margin:0 0 .5rem;color:${opts.ok ? "#16a34a" : "#dc2626"}}
-  p{margin:0 0 1rem;opacity:.8;overflow-wrap:anywhere}
-  a{display:inline-block;color:#fff;background:#2563eb;padding:.5rem .9rem;border-radius:.5rem;text-decoration:none}
+  :root{color-scheme:light dark}
+  :root:has(meta[name="color-scheme"][content="dark"]){color-scheme:dark}
+  :root:has(meta[name="color-scheme"][content="light"]){color-scheme:light}
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:1rem;box-sizing:border-box;
+    background:light-dark(#ffffff,#030712);color:light-dark(#0f172a,#f1f5f9);
+    font:14px/1.5 "Inter Variable",Inter,system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+  main{max-width:24rem;width:100%;background:light-dark(#f8fafc,#0b1220);border:1px solid light-dark(#e2e8f0,#1f2937);border-radius:.75rem;padding:1.5rem}
+  .brand{font-size:.75rem;letter-spacing:.08em;text-transform:uppercase;color:light-dark(#5d6b80,#94a3b8);margin:0 0 .75rem}
+  h1{font-size:1.125rem;font-weight:600;margin:0 0 .5rem;color:${opts.ok ? "light-dark(#047857,#34d399)" : "light-dark(#b91c1c,#f87171)"}}
+  p{margin:0 0 1.25rem;color:light-dark(#475569,#cbd5e1);overflow-wrap:anywhere}
+  a{display:inline-block;padding:.5rem 1rem;border-radius:.5rem;text-decoration:none;font-weight:500;
+    color:light-dark(#047857,#34d399);background:light-dark(#ecfdf5,#064e3b);
+    border:1px solid color-mix(in srgb,light-dark(#047857,#34d399) 40%,transparent)}
+  a:hover{filter:brightness(1.1)}
 </style>
 </head>
 <body>
 <main>
+<p class="brand">Atuin Dashboard</p>
 <h1>${escapeHtml(opts.title)}</h1>
 <p>${escapeHtml(opts.message)}</p>
 <a href="${escapeHtml(target)}">${escapeHtml(label)}</a>
