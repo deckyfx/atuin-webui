@@ -4,8 +4,8 @@ import { Account, LoginThrottle, actorOf, sameAccount, type Authentication } fro
 import { clientAddressOf, overTls, transportAllowed } from "../services/auth";
 import { OidcError, oidcClient, randomToken } from "../services/oidc";
 import {
-  FLOW_COOKIE,
   FLOW_COOKIE_PATH,
+  flowCookieName,
   callbackPage,
   hashBinding,
   oidcFlows,
@@ -71,13 +71,13 @@ function startProblem(request: Request, peer: string | null | undefined, setting
   return null;
 }
 
-/** The Set-Cookie for the browser-binding cookie, living as long as a flow. */
-function flowCookie(request: Request, value: string): string {
+/** The Set-Cookie binding the flow under `state` to this browser, living as long as the flow. */
+function flowCookie(request: Request, state: string, value: string): string {
   // Lax, not Strict: it has to come back on the provider's cross-site
   // redirect to the callback. Secure only over TLS, as the session cookie.
   const secure = overTls(request) ? " Secure;" : "";
   const maxAge = Math.ceil(oidcFlows.ttlMs / 1000);
-  return `${FLOW_COOKIE}=${value}; HttpOnly;${secure} SameSite=Lax; Path=${FLOW_COOKIE_PATH}; Max-Age=${maxAge}`;
+  return `${flowCookieName(state)}=${value}; HttpOnly;${secure} SameSite=Lax; Path=${FLOW_COOKIE_PATH}; Max-Age=${maxAge}`;
 }
 
 /**
@@ -114,7 +114,7 @@ async function startFlow(
     owner: who?.owner,
     sessionIdHash: who?.sessionIdHash,
   });
-  return { ok: true, url, cookie: flowCookie(request, binding) };
+  return { ok: true, url, cookie: flowCookie(request, state, binding) };
 }
 
 /** The session a link flow started from, as {@link Account.stillAuthorised} takes it. */
@@ -225,7 +225,7 @@ export const oidcPlugin = new Elysia({ prefix: "/auth/oidc" })
       // Bound to the browser that started it (see services/oidc-flows), and
       // checked before the flow is spent: opened in the wrong browser first,
       // it still finishes in the right one.
-      const binding = readFlowCookie(request);
+      const binding = state ? readFlowCookie(request, state) : null;
       const bindingHash = binding ? hashBinding(binding) : null;
       let wrongBrowser = false;
       const flow = state
@@ -252,9 +252,8 @@ export const oidcPlugin = new Elysia({ prefix: "/auth/oidc" })
             });
       }
       const back = BACK[flow.intent];
-      // The binding cookie is left to expire rather than cleared: a sign-in
-      // started meanwhile in another tab holds the same cookie, and clearing
-      // it here would break that one. Spent states cannot be used again.
+      // The binding cookie is left to expire with the flow: the state it
+      // binds is spent and cannot be used again.
       const fail = (title: string, message: string) => callbackPage({ ok: false, title, message, ...back });
 
       // The same rule every credential is held to: this sets a session cookie.

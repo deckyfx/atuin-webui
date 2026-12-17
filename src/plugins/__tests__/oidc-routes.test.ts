@@ -240,6 +240,18 @@ describe("signing in", () => {
     expect(cookies(res).atuin_dashboard_session).toBeString();
   });
 
+  test("finishes a first sign-in after a second one was started in the same browser", async () => {
+    await link(await signedIn());
+    const first = await call("POST", "/auth/oidc/login", { origin: PUBLIC }, {});
+    const second = await call("POST", "/auth/oidc/login", { origin: PUBLIC }, {});
+    const jar = cookieHeader({ ...cookies(first), ...cookies(second) });
+    const firstUrl = ((await first.json()) as { url: string }).url;
+    const res = await call("GET", await atProvider(firstUrl), { cookie: jar });
+    expect(res.status).toBe(200);
+    const secondUrl = ((await second.json()) as { url: string }).url;
+    expect((await call("GET", await atProvider(secondUrl), { cookie: jar })).status).toBe(200);
+  });
+
   test("refuses a start from another origin than PUBLIC_URL", async () => {
     await link(await signedIn());
     const res = await call("POST", "/auth/oidc/login", { origin: "http://evil.test" }, {});

@@ -58,13 +58,16 @@ const DISCOVERY_TTL_MS = 10 * 60_000;
 const LABEL_MAX = 128;
 
 /**
- * Whether a discovered endpoint URL is usable: https, or plain http to this
- * machine, as for the issuer -- the token endpoint carries the client secret
- * and returns the ID token. Unlike the issuer it may carry a query (OpenID
- * Connect Discovery allows one; the authorization parameters are appended),
- * but no fragment or user name.
+ * Whether a discovered endpoint URL is usable for `issuer`: https, as OpenID
+ * Connect Discovery requires -- the token endpoint carries the client secret
+ * and returns the ID token, and the key set decides which tokens verify.
+ * Plain http to this machine only when the issuer itself is one (a provider
+ * run locally): an https provider naming a plain-http endpoint, even on
+ * loopback, would put those in the clear. Unlike the issuer an endpoint may
+ * carry a query (Discovery allows one; the authorization parameters are
+ * appended), but no fragment or user name.
  */
-export function endpointUsable(value: unknown): value is string {
+export function endpointUsable(value: unknown, issuer: string): value is string {
   if (typeof value !== "string") return false;
   let url: URL;
   try {
@@ -73,7 +76,14 @@ export function endpointUsable(value: unknown): value is string {
     return false;
   }
   if (url.hash || url.username || url.password) return false;
-  return url.protocol === "https:" || (url.protocol === "http:" && isLoopbackHostname(url.hostname));
+  if (url.protocol === "https:") return true;
+  const issuerUrl = new URL(issuer);
+  return (
+    url.protocol === "http:" &&
+    isLoopbackHostname(url.hostname) &&
+    issuerUrl.protocol === "http:" &&
+    isLoopbackHostname(issuerUrl.hostname)
+  );
 }
 
 /** Fetch with a timeout, turning network failures into an OidcError that names the place. */
@@ -126,7 +136,7 @@ export class OidcClient {
       );
     }
     for (const key of ["authorization_endpoint", "token_endpoint", "jwks_uri"] as const) {
-      if (!endpointUsable(doc[key])) throw new OidcError(`The provider's configuration has no usable ${key}.`);
+      if (!endpointUsable(doc[key], issuer)) throw new OidcError(`The provider's configuration has no usable ${key}.`);
     }
     const methods = doc.token_endpoint_auth_methods_supported;
     const metadata: ProviderMetadata = {

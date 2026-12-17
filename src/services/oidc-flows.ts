@@ -10,7 +10,7 @@
  * not sent on one.
  *
  * Each flow is also bound to the browser that started it, by a random value
- * in a short-lived SameSite=Lax cookie (which a top-level navigation does
+ * in a short-lived SameSite=Lax cookie of its own (which a top-level navigation does
  * carry). Without it, someone could start a sign-in, stop at the provider's
  * redirect, and hand the link to another person, whose browser would then
  * finish the sign-in as the first one.
@@ -36,20 +36,30 @@ export interface OidcFlow {
   expiresAt: number;
 }
 
-/** The browser-binding cookie. Its path keeps it off every other request. */
-export const FLOW_COOKIE = "atuin_dashboard_oidc";
+/** The browser-binding cookies' path, which keeps them off every other request. */
 export const FLOW_COOKIE_PATH = "/auth/oidc";
+
+/**
+ * The browser-binding cookie's name for the flow under `state`: one cookie
+ * per flow, so starting a second sign-in in the same browser does not
+ * overwrite the binding a first one, still at the provider, needs. Named by
+ * a hash of the state, which never puts the state itself in a cookie.
+ */
+export function flowCookieName(state: string): string {
+  return `atuin_dashboard_oidc_${hashBinding(state).slice(0, 16)}`;
+}
 
 /** SHA-256, hex: what is kept of the browser-binding value. */
 export function hashBinding(value: string): string {
   return new Bun.CryptoHasher("sha256").update(value).digest("hex");
 }
 
-/** The browser-binding cookie's value from the request, or null. */
-export function readFlowCookie(request: Request): string | null {
+/** The browser-binding cookie's value for the flow under `state`, or null. */
+export function readFlowCookie(request: Request, state: string): string | null {
+  const wanted = flowCookieName(state);
   for (const part of (request.headers.get("cookie") ?? "").split(";")) {
     const [name, ...rest] = part.trim().split("=");
-    if (name !== FLOW_COOKIE) continue;
+    if (name !== wanted) continue;
     const value = rest.join("=").trim();
     return /^[A-Za-z0-9_-]{43}$/.test(value) ? value : null;
   }
