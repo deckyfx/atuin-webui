@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useState } from "react";
-import { UserRound, KeyRound, Copy, Check, Trash2, AlertTriangle, Plus, X, Eye, ShieldAlert } from "lucide-react";
+import { UserRound, KeyRound, Copy, Check, Trash2, AlertTriangle, Plus, X, Eye, ShieldAlert, LogIn, Link2 } from "lucide-react";
 import { Card, Skeleton } from "../components/Card";
 import { Avatar } from "../components/Avatar";
 import { deleteJson, errorMessage, getJson, HttpError, isArray, postJson, putJson } from "../lib/http";
@@ -570,6 +570,267 @@ function AtuinKey() {
   );
 }
 
+/** GET /api/oidc: the OIDC settings and the owner's linked identity. */
+interface OidcStatus {
+  enabled: boolean;
+  buttonText: string | null;
+  issuer: string | null;
+  callbackUrl: string | null;
+  link: {
+    label: string | null;
+    issuer: string;
+    /** False when linked at another issuer than the one configured now. */
+    current: boolean;
+    createdAt: number;
+    lastUsedAt: number | null;
+  } | null;
+}
+
+/**
+ * Sign-in with an OpenID Connect provider (Pocket ID): the callback URL to
+ * register, and linking the one identity that may sign in.
+ *
+ * Linking asks for the atuin password, then leaves for the provider and comes
+ * back here. Unlinking takes no password: the atuin password always still
+ * signs in, so it can never lock the owner out.
+ */
+function OidcSignIn() {
+  /** undefined: loading; "error": could not be loaded. */
+  const [status, setStatus] = useState<OidcStatus | undefined | "error">(undefined);
+  const [prompting, setPrompting] = useState(false);
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [copied, setCopied] = useState(false);
+  /** Unlink was pressed once and waits for its confirm. */
+  const [confirmingUnlink, setConfirmingUnlink] = useState(false);
+  const push = useToastStore((s) => s.push);
+  const id = useId();
+
+  const load = () =>
+    getJson<OidcStatus>("/api/oidc")
+      .then(setStatus)
+      .catch(() => setStatus("error"));
+  useEffect(() => {
+    void load();
+    // Back from the provider with the browser's back button, the page can
+    // come out of the back-forward cache still busy, every button disabled.
+    const onShow = (e: PageTransitionEvent) => {
+      if (e.persisted) setBusy(false);
+    };
+    window.addEventListener("pageshow", onShow);
+    return () => window.removeEventListener("pageshow", onShow);
+  }, []);
+
+  async function startLink(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    if (!password) {
+      setError("Enter your atuin password.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const body = await postJson<{ url: string }>("/auth/oidc/link", { password }, {
+        expect: (v) => typeof (v as { url?: unknown })?.url === "string",
+      });
+      window.location.assign(body.url);
+    } catch (err) {
+      setError(errorMessage(err, "Could not start linking."));
+      setBusy(false);
+    } finally {
+      setPassword("");
+    }
+  }
+
+  async function unlink() {
+    setBusy(true);
+    try {
+      await deleteJson("/api/oidc/link");
+      push("success", "Unlinked. Sign in with your atuin password from now on.");
+      await load();
+    } catch (err) {
+      push("error", errorMessage(err, "Could not unlink."));
+    } finally {
+      setBusy(false);
+      setConfirmingUnlink(false);
+    }
+  }
+
+  async function copy(text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+    } catch {
+      // Refused clipboard: the URL stays selectable for a manual copy.
+    }
+  }
+
+  if (status === undefined) return <Skeleton height={80} />;
+  if (status === "error") {
+    return <p className="text-sm text-danger">Could not load the sign-in settings. Reload to try again.</p>;
+  }
+  if (!status.enabled) {
+    return (
+      <p className="text-xs text-ink-muted">
+        Off. To sign in with Pocket ID or another OpenID Connect provider, set{" "}
+        <code className="font-mono">OIDC_ENABLED=1</code>, <code className="font-mono">OIDC_ISSUER</code>,{" "}
+        <code className="font-mono">OIDC_CLIENT_ID</code>, <code className="font-mono">OIDC_CLIENT_SECRET</code> and{" "}
+        <code className="font-mono">PUBLIC_URL</code>, then restart. The README has the steps.
+      </p>
+    );
+  }
+
+  const link = status.link;
+  return (
+    <div className="space-y-4">
+      <div>
+        <p className={labelClass}>Callback URL to register at the provider</p>
+        <div className="flex items-center gap-2">
+          <code className="font-mono text-xs text-ink bg-surface border border-line rounded-lg px-3 py-2 break-all select-all flex-1">
+            {status.callbackUrl}
+          </code>
+          <button
+            type="button"
+            onClick={() => status.callbackUrl && void copy(status.callbackUrl)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-xs text-ink-muted hover:text-ink hover:bg-hover"
+          >
+            {copied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+            {copied ? "Copied" : "Copy"}
+          </button>
+        </div>
+        <p className="text-xs text-ink-subtle mt-1">
+          Provider: <span className="font-mono">{status.issuer}</span>. In Pocket ID, a new client is limited to
+          user groups: under Allowed User Groups, choose Unrestrict (or add your group), or sign-in there fails
+          with "You're not allowed to access this service". Only the identity linked here can sign in to the
+          dashboard either way.
+        </p>
+      </div>
+
+      <div>
+        <p className={labelClass}>Linked identity</p>
+        {link ? (
+          <p className="text-sm text-ink">
+            {link.label ?? "An identity"} <span className="text-ink-subtle text-xs">at {link.issuer}</span>
+            <span className="block text-xs text-ink-subtle">
+              Linked {when(link.createdAt)} ·{" "}
+              {link.lastUsedAt ? `last signed in ${when(link.lastUsedAt)}` : "not used to sign in yet"}
+            </span>
+            {!link.current && (
+              <span role="note" className="block text-xs text-warn mt-1">
+                Linked at another provider than the one configured now, so it signs nobody in. Link again.
+              </span>
+            )}
+          </p>
+        ) : (
+          <p className="text-xs text-ink-muted">
+            None yet. Link the identity you sign in with at the provider; the sign-in screen then offers "
+            {status.buttonText}".
+          </p>
+        )}
+      </div>
+
+      {prompting ? (
+        <form onSubmit={startLink} noValidate className="flex flex-wrap items-start gap-2">
+          <div className="flex-1 min-w-48">
+            <label htmlFor={`${id}-password`} className={labelClass}>
+              atuin password
+            </label>
+            <input
+              id={`${id}-password`}
+              name="password"
+              type="password"
+              autoComplete="current-password"
+              autoFocus
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              aria-invalid={error ? true : undefined}
+              aria-describedby={error ? `${id}-password-error` : `${id}-password-hint`}
+              className={inputClass}
+            />
+            {error ? (
+              <p id={`${id}-password-error`} role="alert" className="text-xs text-danger mt-1">
+                {error}
+              </p>
+            ) : (
+              <p id={`${id}-password-hint`} className="text-xs text-ink-subtle mt-1">
+                A linked identity is a new way in, so it takes your password. You then sign in at the provider.
+              </p>
+            )}
+          </div>
+          <button
+            type="submit"
+            disabled={busy}
+            className="mt-6 inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-brand-soft border border-brand/40 text-brand text-sm font-medium disabled:opacity-40 hover:brightness-110"
+          >
+            <LogIn size={14} aria-hidden="true" />
+            {busy ? "Redirecting…" : "Continue"}
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              setPrompting(false);
+              setPassword("");
+              setError(null);
+            }}
+            className="mt-6 px-2 py-2 text-xs text-ink-muted hover:text-ink disabled:opacity-40"
+          >
+            Cancel
+          </button>
+        </form>
+      ) : (
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => setPrompting(true)}
+            disabled={busy}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-xs text-ink-muted hover:text-ink hover:bg-hover disabled:opacity-40"
+          >
+            <Link2 size={13} aria-hidden="true" />
+            {link ? "Replace with another identity" : "Link an identity"}
+          </button>
+          {link &&
+            (confirmingUnlink ? (
+              <span role="group" aria-label="Confirm unlinking" className="inline-flex items-center gap-2">
+                <span className="text-xs text-ink-muted">
+                  Unlink {link.label ?? "this identity"}? The button leaves the sign-in screen.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void unlink()}
+                  disabled={busy}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-danger/40 bg-danger-soft px-3 py-1.5 text-xs text-danger disabled:opacity-40"
+                >
+                  <Trash2 size={13} aria-hidden="true" />
+                  {busy ? "Unlinking…" : "Unlink"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmingUnlink(false)}
+                  disabled={busy}
+                  className="px-2 py-1.5 text-xs text-ink-muted hover:text-ink disabled:opacity-40"
+                >
+                  Cancel
+                </button>
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmingUnlink(true)}
+                disabled={busy}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-xs text-ink-muted hover:text-danger hover:bg-hover disabled:opacity-40"
+              >
+                <Trash2 size={13} aria-hidden="true" />
+                Unlink…
+              </button>
+            ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** The owner's profile and the API keys agents use. */
 export function ProfilePage() {
   const profile = useProfileStore((s) => s.profile);
@@ -610,6 +871,10 @@ export function ProfilePage() {
 
       <Card title="atuin key" sub="What encrypts your synced history">
         <AtuinKey />
+      </Card>
+
+      <Card title="Sign-in with OIDC" sub="Pocket ID or another OpenID Connect provider">
+        <OidcSignIn />
       </Card>
 
       <Card title="API keys" sub="For agents and scripts">

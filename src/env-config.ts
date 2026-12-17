@@ -29,6 +29,28 @@ const nodeLocatorFs: LocatorFs = {
 /** Which atuin client profile the dashboard drives. */
 export type AtuinProfile = "live" | "sandbox";
 
+/** Sign-in with an OpenID Connect provider, as configured; see EnvConfig.OIDC. */
+export interface OidcSettings {
+  /** The provider's issuer URL, exactly as its discovery document names it. */
+  issuer: string;
+  clientId: string;
+  /** Empty for a public client, which PKCE alone protects. */
+  clientSecret: string;
+  /** The sign-in button's text. */
+  buttonText: string;
+  /** Where browsers reach the dashboard, as an origin: `http://atuin.home.lan`. */
+  publicUrl: string;
+}
+
+/** The longest sign-in button text accepted. */
+const OIDC_BUTTON_TEXT_MAX = 64;
+
+/** Whether a URL host names this machine: localhost, 127.0.0.0/8 or ::1. */
+export function isLoopbackHostname(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return h === "localhost" || h === "::1" || /^127\.\d+\.\d+\.\d+$/.test(h);
+}
+
 /**
  * Runtime configuration for the dashboard.
  *
@@ -64,6 +86,7 @@ class EnvConfig {
     void this.PORT;
     void this.HOST;
     void this.TRUST_PROXY_HOPS;
+    void this.OIDC;
 
     if (this.KEY_INLINE && this.KEY_FILE) {
       throw new Error(
@@ -310,11 +333,10 @@ class EnvConfig {
   /** Explicit confirmation required before binding beyond loopback. */
   /** Whether HOST refers to the loopback interface. */
   get IS_LOOPBACK_HOST(): boolean {
-    const h = this.HOST.trim().toLowerCase().replace(/^\[|\]$/g, "");
     // The whole 127.0.0.0/8 block and IPv6 loopback, not just 127.0.0.1:
     // 127.0.0.2 is as local as 127.0.0.1, and ::1 is what an IPv6-first host
     // resolves "localhost" to. Both were refused as if they were public.
-    return h === "localhost" || h === "::1" || /^127\.\d+\.\d+\.\d+$/.test(h);
+    return isLoopbackHostname(this.HOST);
   }
 
   /**
@@ -349,6 +371,85 @@ class EnvConfig {
       throw new Error(`Invalid PORT ${JSON.stringify(raw)}: expected 1-65535.`);
     }
     return port;
+  }
+
+  /**
+   * Sign-in with an OpenID Connect provider (Pocket ID or any other), or null
+   * while OIDC_ENABLED is not set.
+   *
+   * Turned on, the issuer, the client ID and PUBLIC_URL are required, and a
+   * malformed one stops the server at startup rather than at the first
+   * sign-in. The issuer must be https (or http to this machine): the token
+   * endpoint discovered from it receives the client secret. PUBLIC_URL is
+   * where browsers reach the dashboard; the callback URL registered at the
+   * provider is built from it, so it must be exactly that origin.
+   */
+  get OIDC(): OidcSettings | null {
+    const raw = Bun.env.OIDC_ENABLED;
+    if (!(raw === "1" || raw?.toLowerCase() === "true")) return null;
+
+    const issuer = (Bun.env.OIDC_ISSUER ?? "").trim();
+    const clientId = (Bun.env.OIDC_CLIENT_ID ?? "").trim();
+    const publicUrl = (Bun.env.PUBLIC_URL ?? "").trim().replace(/\/+$/, "");
+    const missing = [
+      ["OIDC_ISSUER", issuer],
+      ["OIDC_CLIENT_ID", clientId],
+      ["PUBLIC_URL", publicUrl],
+    ].filter(([, value]) => !value);
+    if (missing.length > 0) {
+      throw new Error(`OIDC_ENABLED is set, but ${missing.map(([name]) => name).join(", ")} is not.`);
+    }
+
+    // The values are not echoed in these errors: a URL can carry a password.
+    let issuerUrl: URL;
+    try {
+      issuerUrl = new URL(issuer);
+    } catch {
+      throw new Error("Invalid OIDC_ISSUER: expected a URL such as https://id.example.com.");
+    }
+    const secureIssuer =
+      issuerUrl.protocol === "https:" ||
+      (issuerUrl.protocol === "http:" && isLoopbackHostname(issuerUrl.hostname));
+    // "?" and "#" are tested on the text: an empty query or fragment parses
+    // to "", yet the issuer must still match the provider's name exactly.
+    if (!secureIssuer || /[?#]/.test(issuer) || issuerUrl.username || issuerUrl.password) {
+      throw new Error(
+        "Invalid OIDC_ISSUER: it must be https (http only to this machine), with no query, fragment or user name."
+      );
+    }
+
+    let publicOrigin: URL;
+    try {
+      publicOrigin = new URL(publicUrl);
+    } catch {
+      throw new Error("Invalid PUBLIC_URL: expected an origin such as http://atuin.home.lan.");
+    }
+    if (
+      (publicOrigin.protocol !== "http:" && publicOrigin.protocol !== "https:") ||
+      publicOrigin.username ||
+      publicOrigin.password ||
+      publicOrigin.pathname !== "/" ||
+      /[?#]/.test(publicUrl)
+    ) {
+      throw new Error(
+        "Invalid PUBLIC_URL: expected only a scheme and host, such as http://atuin.home.lan, with no path."
+      );
+    }
+
+    const buttonText = (Bun.env.OIDC_BUTTON_TEXT ?? "").trim() || "Login with OIDC";
+    if (buttonText.length > OIDC_BUTTON_TEXT_MAX) {
+      throw new Error(`OIDC_BUTTON_TEXT is longer than ${OIDC_BUTTON_TEXT_MAX} characters.`);
+    }
+
+    return {
+      issuer,
+      clientId,
+      clientSecret: Bun.env.OIDC_CLIENT_SECRET ?? "",
+      buttonText,
+      // The parsed origin, so a default port written out (:443) or a
+      // trailing slash matches the Origin header browsers send.
+      publicUrl: publicOrigin.origin,
+    };
   }
 
   get NODE_ENV(): string {

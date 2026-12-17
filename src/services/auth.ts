@@ -69,7 +69,7 @@ function matches(candidate: string): boolean {
  * X-Forwarded-Proto. The header is only trusted off-host, where a proxy is the
  * expected deployment — on loopback nothing is in front to set it.
  */
-function overTls(request: Request): boolean {
+export function overTls(request: Request): boolean {
   // Direct TLS is self-evident.
   if (new URL(request.url).protocol === "https:") return true;
 

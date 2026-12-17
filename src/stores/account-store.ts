@@ -4,6 +4,7 @@ import {
   apiKeys,
   dashboardOwner,
   dashboardSessions,
+  oidcLinks,
   ownerProfile,
   type DashboardOwnerRow,
   type DashboardSessionRow,
@@ -35,7 +36,8 @@ export class OwnerStore {
    *
    * A refresh for the same account (the client re-logged in) keeps the
    * sessions granted to that account. API keys are revoked by the same rule,
-   * and a change of account also deletes the saved profile.
+   * and a change of account also deletes the saved profile and the linked
+   * OpenID Connect identity.
    *
    * @param clientSessionHash SHA-256 of the client's session token the
    *   owner was established from; see the schema.
@@ -55,8 +57,10 @@ export class OwnerStore {
       if (previous && previous.username.toLowerCase() !== username.toLowerCase()) {
         tx.delete(dashboardSessions).run();
         tx.update(apiKeys).set({ revokedAt: now }).where(liveKeys).run();
-        // The saved name and email were the previous owner's.
+        // The saved name and email were the previous owner's, and so was the
+        // identity linked for sign-in.
         tx.delete(ownerProfile).run();
+        tx.delete(oidcLinks).run();
       } else {
         tx.delete(dashboardSessions).where(isNull(dashboardSessions.owner)).run();
         tx.update(apiKeys).set({ revokedAt: now }).where(and(liveKeys, isNull(apiKeys.owner))).run();

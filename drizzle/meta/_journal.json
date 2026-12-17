@@ -43,6 +43,13 @@
       "when": 1796951727527,
       "tag": "0005_profile_owner",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1797470940064,
+      "tag": "0006_oidc_links",
+      "breakpoints": true
     }
   ]
 }

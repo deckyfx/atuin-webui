@@ -43,6 +43,25 @@ reviews:
         `atuin search` exits 1 when nothing matched; treating that as an
         error, or a real failure as "0 matches", are both bugs.
 
+    - path: "src/{plugins/routeOidc,services/oidc,services/oidc-flows,stores/oidc-link-store}.ts"
+      instructions: |
+        Sign-in with an OpenID Connect provider, ported from the owner's
+        anpan-os, which runs the same code against the same Pocket ID.
+        By design, not to flag: one owner and one linked identity; linking
+        needs the browser session plus the atuin password; settings come
+        from the environment, so they cannot change while a flow is under
+        way; flows live in memory and a restart drops those under way; the
+        token exchange holds no lockout slot (bounded by MAX_EXCHANGES
+        instead); the callback answers with an HTML page, not a redirect,
+        so the SameSite=Strict session cookie is sent on the next load.
+        Unlinking needs no password: the atuin password always signs in.
+        Do not flag races between a check and a write that is re-checked
+        inside a transaction (OidcLinkStore.link's stillAllowed).
+        Do flag: matching an account by email or username, skipping the ID
+        token's signature, issuer, audience, expiry or nonce check, a
+        callback without the state and browser-binding checks, or a session
+        issued without transportAllowed.
+
     - path: "src/db/**"
       instructions: |
         These databases are owned by atuin, not by this project: `history.db`

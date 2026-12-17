@@ -57,12 +57,12 @@ describe("GET /api/session", () => {
   test("is reachable unauthenticated and reports which screen to show", async () => {
     const res = await get("/api/session");
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ authenticated: false, mode: "login" });
+    expect(await res.json()).toEqual({ authenticated: false, mode: "login", oidc: null });
   });
 
   test("is in setup mode while the client is not logged in", async () => {
     fx.setClientSession(null);
-    expect(await (await get("/api/session")).json()).toEqual({ authenticated: false, mode: "setup" });
+    expect(await (await get("/api/session")).json()).toEqual({ authenticated: false, mode: "setup", oidc: null });
   });
 
   test("names no user", async () => {
@@ -73,7 +73,7 @@ describe("GET /api/session", () => {
   test("reports a signed-in browser as authenticated", async () => {
     const login = await post("/api/session/login", { username: "alice", password: "correct horse" });
     const res = await get("/api/session", cookieOf(login));
-    expect(await res.json()).toEqual({ authenticated: true, mode: "login" });
+    expect(await res.json()).toEqual({ authenticated: true, mode: "login", oidc: null });
   });
 });
 
@@ -192,7 +192,7 @@ describe("GET /auth?token=", () => {
     fx.setClientSession(null);
     const res = await get(`/auth?token=${apiToken()}`);
     const session = await get("/api/session", cookieOf(res));
-    expect(await session.json()).toEqual({ authenticated: true, mode: "setup" });
+    expect(await session.json()).toEqual({ authenticated: true, mode: "setup", oidc: null });
   });
 });
 

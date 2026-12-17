@@ -1,5 +1,5 @@
-import React, { useState } from "react";
-import { Eye, EyeOff, LogIn, Lock } from "lucide-react";
+import React, { useEffect, useState } from "react";
+import { Eye, EyeOff, KeyRound, LogIn, Lock } from "lucide-react";
 import { errorMessage, postJson } from "../lib/http";
 
 /**
@@ -8,13 +8,49 @@ import { errorMessage, postJson } from "../lib/http";
  * The password is checked by the atuin sync server and never stored by the
  * dashboard. Stable ids and names, a real <form> with a submit button and the
  * autocomplete tokens are what let password managers save and fill it.
+ *
+ * With `oidc`, it also offers sign-in with the identity the owner linked on
+ * the Profile page. That one leaves for the provider and comes back signed
+ * in, so it needs no onSignedIn.
  */
-export function SignInForm({ onSignedIn }: { onSignedIn: () => void }) {
+export function SignInForm({
+  onSignedIn,
+  oidc,
+}: {
+  onSignedIn: () => void;
+  oidc: { buttonText: string } | null;
+}) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** The OIDC sign-in is starting: until the browser has left for the provider. */
+  const [leaving, setLeaving] = useState(false);
+
+  // Back from the provider with the browser's back button, the page can come
+  // out of the back-forward cache with the button still "Redirecting…".
+  useEffect(() => {
+    const onShow = (e: PageTransitionEvent) => {
+      if (e.persisted) setLeaving(false);
+    };
+    window.addEventListener("pageshow", onShow);
+    return () => window.removeEventListener("pageshow", onShow);
+  }, []);
+
+  async function signInWithOidc() {
+    setLeaving(true);
+    setError(null);
+    try {
+      const body = await postJson<{ url: string }>("/auth/oidc/login", {}, {
+        expect: (v) => typeof (v as { url?: unknown })?.url === "string",
+      });
+      window.location.assign(body.url);
+    } catch (err) {
+      setError(errorMessage(err, "Could not start the sign-in."));
+      setLeaving(false);
+    }
+  }
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -125,6 +161,25 @@ export function SignInForm({ onSignedIn }: { onSignedIn: () => void }) {
           <LogIn size={15} aria-hidden="true" />
           {busy ? "Signing in…" : "Sign in"}
         </button>
+
+        {oidc && (
+          <>
+            <div className="my-4 flex items-center gap-3 text-xs text-ink-subtle" aria-hidden="true">
+              <span className="h-px flex-1 bg-line" />
+              or
+              <span className="h-px flex-1 bg-line" />
+            </div>
+            <button
+              type="button"
+              onClick={() => void signInWithOidc()}
+              disabled={leaving || busy}
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg border border-line text-ink text-sm font-medium disabled:opacity-40 hover:bg-hover"
+            >
+              <KeyRound size={15} aria-hidden="true" />
+              {leaving ? "Redirecting…" : oidc.buttonText}
+            </button>
+          </>
+        )}
 
         <p className="text-ink-subtle text-xs mt-6">
           Locked out? The setup token still opens the dashboard: visit{" "}

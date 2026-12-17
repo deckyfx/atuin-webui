@@ -1,6 +1,7 @@
 import { Elysia } from "elysia";
 import { apiPlugin } from "./plugins/routeApi";
 import { appPlugin } from "./plugins/routeApp";
+import { callbackUrl, oidcPlugin } from "./plugins/routeOidc";
 import { envConfig } from "./env-config";
 import { Migrator } from "./db/migrator";
 import { startupUrl, tokenPath } from "./services/auth";
@@ -43,6 +44,7 @@ if (!envConfig.IS_LOOPBACK_HOST && !envConfig.ALLOW_PUBLIC_BIND) {
 
 const app = new Elysia()
   .use(apiPlugin)
+  .use(oidcPlugin)
   .use(appPlugin)
   .listen({ hostname: envConfig.HOST, port: envConfig.PORT });
 
@@ -60,6 +62,12 @@ void upgradeManagedAtuin().then((outcome) => {
 // reliably sees it; the visit exchanges it for a cookie and drops it.
 console.log(`Atuin Dashboard ${APP_VERSION} running at ${startupUrl()}`);
 console.log(`Token file: ${tokenPath()} (mode 0600)`);
+const oidc = envConfig.OIDC;
+if (oidc) {
+  console.log(
+    `Sign-in with OIDC is on (${oidc.issuer}). Register this callback URL at the provider: ${callbackUrl(oidc)}`
+  );
+}
 if (!envConfig.IS_LOOPBACK_HOST && envConfig.ALLOW_LOCAL_HTTP) {
   console.warn(
     `⚠️  Listening on ${envConfig.HOST} with ALLOW_LOCAL_HTTP set: the token is ` +

@@ -1,5 +1,6 @@
 import { Elysia, t } from "elysia";
 import { Account, SIGN_IN_REFUSED } from "../services/account";
+import { oidcSignInOffer } from "./routeOidc";
 
 /** Why a credential crossing a cleartext hop was refused, and the remedy. */
 const NEEDS_TLS = "needs TLS here. Use https, or set ALLOW_LOCAL_HTTP for a private network.";
@@ -19,8 +20,10 @@ export const sessionPlugin = new Elysia({ prefix: "/session" })
   .get("/", async ({ request, server, set }) => {
     const auth = await Account.authenticate(request, server?.requestIP(request)?.address);
     if (auth.ok && auth.via === "session" && auth.renewal) set.headers["set-cookie"] = auth.renewal;
-    // No username: an unauthenticated caller learns only which screen to show.
-    return { authenticated: auth.ok, mode: await Account.mode() };
+    // No username: an unauthenticated caller learns only which screen to
+    // show, and whether it offers the OIDC button (and its text).
+    const owner = await Account.owner();
+    return { authenticated: auth.ok, mode: owner ? "login" : "setup", oidc: oidcSignInOffer(owner) };
   })
   .post(
     "/login",

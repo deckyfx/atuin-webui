@@ -65,6 +65,14 @@ services:
       # Where the dashboard's own atuin client syncs to: the service above,
       # over the compose network, never crossing the host.
       ATUIN_SYNC_ADDRESS: "http://atuin:8888"
+      # Optional sign-in with Pocket ID or another OpenID Connect provider;
+      # see the README. Register <PUBLIC_URL>/auth/oidc/callback there.
+      # OIDC_ENABLED: "1"
+      # OIDC_ISSUER: "https://id.example.com"
+      # OIDC_CLIENT_ID: "..."
+      # OIDC_CLIENT_SECRET: "..."
+      # OIDC_BUTTON_TEXT: "Login with OIDC"
+      # PUBLIC_URL: "http://atuin.home.lan"
     volumes:
       # Same host directory, same container path as the server. Read-write:
       # SQLite in WAL mode writes the -shm file even to read, and the admin
