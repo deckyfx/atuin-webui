@@ -104,7 +104,9 @@ try {
   check(css !== undefined, "the page links its stylesheet");
   const cssRes = await fetch(new URL(css!, origin));
   const cssText = await cssRes.text();
-  check(cssRes.status === 200 && cssText.includes("--color-brand"), "the stylesheet is served, with Tailwind's output");
+  // .bg-surface is a utility the page's <body> uses and only Tailwind
+  // generates: the source stylesheet defines the token, not the class.
+  check(cssRes.status === 200 && cssText.includes(".bg-surface"), "the stylesheet is served, with Tailwind's output");
   check(icon !== undefined, "the page links its favicon");
   const iconRes = await fetch(new URL(icon!, origin));
   check(iconRes.status === 200 && (iconRes.headers.get("content-type") ?? "").includes("svg"), "the favicon is served");
