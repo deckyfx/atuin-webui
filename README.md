@@ -458,8 +458,10 @@ bun run scripts/smoke-binary.ts ./binaries/atuin-dashboard-linux-x64   # this ma
 
 Bun 1.5 or later is required (`packageManager` pins the exact version).
 `build.ts` compiles the binary for the machine it runs on ahead of time (Bun
-AOT): it starts in about a third of the time and idles on less CPU. AOT
-cannot cross-compile, so the other targets are built with `--trim` instead,
+AOT) and trims every Bun API it never calls: it starts in about a third of
+the time, uses less memory and is smaller (73.9 MB on linux-x64, against
+154.8 MB before). AOT cannot cross-compile, so the other targets are built
+with `--trim` alone,
 which drops Bun's own command-line tools (about 70 MB each); `--no-aot` does
 that for this machine's binary too. Releases build each platform on a runner
 of its own, so every Linux and macOS binary (and both image architectures)

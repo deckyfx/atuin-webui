@@ -25,8 +25,13 @@
  *
  * The binary for the machine running the build is compiled ahead of time
  * (`aot`, Bun 1.5, experimental): JavaScript to machine code, for a much
- * faster start and less idle memory and CPU. AOT cannot cross-compile, so
- * every other target is a regular executable with `trim`, which drops Bun's
+ * faster start and less memory. It is also trimmed: with `aot`, `trim` sees
+ * every Bun API the program calls and removes the rest (the CLI, the JIT,
+ * the test runner, WebAssembly, workers, node:vm, bun:jsc on linux-x64;
+ * BUILD_TRIM_LOG=1 prints the list). Elysia builds its handlers with
+ * `new Function` at run time; they still run, interpreted, and measured as
+ * fast as with the JIT kept. AOT cannot cross-compile, so every other
+ * target is a regular executable with `trim`, which then only drops Bun's
  * own command-line tools (about 70 MB). Releases build each platform on its
  * own runner, so each gets AOT; BUILD_REQUIRE_AOT=1 refuses to fall back.
  * `--no-aot` builds this machine's binary the trimmed way too. Windows is
@@ -231,7 +236,7 @@ for (const { target, outfile } of selected) {
     // AOT builds for this machine only: naming a target, even this machine's
     // own, asks it to cross-compile, which it cannot.
     compile: aot
-      ? { outfile, aot: true, ...AUTOLOAD }
+      ? { outfile, aot: true, trim: { log: Bun.env.BUILD_TRIM_LOG === "1" }, ...AUTOLOAD }
       : { outfile, target, trim: true, ...AUTOLOAD },
     plugins: [embedText, twPlugin],
     minify: true,
@@ -244,6 +249,10 @@ for (const { target, outfile } of selected) {
     for (const log of result.logs) console.error(`      ${log.message}`);
     allPassed = false;
     continue;
+  }
+  // BUILD_TRIM_LOG=1: what trim removed, from the build's own notes.
+  if (Bun.env.BUILD_TRIM_LOG === "1") {
+    for (const log of result.logs) console.log(`\n      ${log.message}`);
   }
 
   // result.outputs[0].size reads 0 for compiled binaries; stat the file.
