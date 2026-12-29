@@ -23,15 +23,23 @@
  * `bytecode` is deliberately off: src/server.ts awaits Migrator.run() at the
  * top level, which bytecode compilation does not support.
  *
- * `trim` (Bun 1.5, experimental) drops the parts of Bun the executable never
- * uses. Without `aot` that is Bun's own command-line tools, which this server
- * never calls: about 70 MB off each binary and a faster start. `aot` is not
- * used: it cannot cross-compile, and every target here is built on one host
- * (the Docker image's arm64 build included). With a build plugin present,
- * Bun 1.5.0's AOT also loses the text loader for imports such as the
- * embedded migrations.
+ * The binary for the machine running the build is compiled ahead of time
+ * (`aot`, Bun 1.5, experimental): JavaScript to machine code, for a much
+ * faster start and less idle memory and CPU. AOT cannot cross-compile, so
+ * every other target is a regular executable with `trim`, which drops Bun's
+ * own command-line tools (about 70 MB). Releases build each platform on its
+ * own runner, so each gets AOT; BUILD_REQUIRE_AOT=1 refuses to fall back.
+ * `--no-aot` builds this machine's binary the trimmed way too. Windows is
+ * always trimmed: AOT is not used there.
+ *
+ * Bun 1.5.0's AOT drops the text loader when a build plugin is present (the
+ * tailwind one is), turning `import sql from "./x.sql" with { type: "text" }`
+ * into a path string: the embedded migrations would run file paths as SQL.
+ * {@link embedText} loads those imports itself, ahead of the tailwind plugin.
+ * scripts/smoke-binary.ts is what catches it if that ever breaks again.
  */
-import { basename } from "node:path";
+import { basename, resolve } from "node:path";
+import type { BunPlugin } from "bun";
 import twPlugin from "bun-plugin-tailwind";
 import pkg from "./package.json" with { type: "json" };
 
@@ -50,6 +58,24 @@ interface BinaryTarget {
 }
 
 const ENTRY = "./src/index.ts";
+
+/**
+ * Inlines `with { type: "text" }` imports as string modules, so they do not
+ * depend on Bun's own text loader (lost under AOT with a plugin present; see
+ * the header).
+ */
+const embedText: BunPlugin = {
+  name: "embed-text",
+  setup(build) {
+    build.onResolve({ filter: /.*/ }, (args) =>
+      args.with?.type === "text" ? { path: resolve(args.resolveDir, args.path), namespace: "embed-text" } : undefined
+    );
+    build.onLoad({ filter: /.*/, namespace: "embed-text" }, async (args) => ({
+      contents: `export default ${JSON.stringify(await Bun.file(args.path).text())};`,
+      loader: "js",
+    }));
+  },
+};
 
 const targets: BinaryTarget[] = [
   { name: "linux-x64", target: "bun-linux-x64", outfile: "./binaries/atuin-dashboard-linux-x64" },
@@ -100,6 +126,13 @@ function requestedTargets(argv: string[]): string[] {
 const argv = process.argv.slice(2);
 const currentOnly = argv.includes("--current");
 const skipWeb = argv.includes("--skip-web");
+const noAot = argv.includes("--no-aot");
+const requireAot = Bun.env.BUILD_REQUIRE_AOT === "1";
+
+/** Whether `target` is built ahead of time here: this machine's own, not Windows. */
+function aotFor(target: BunCrossTarget): boolean {
+  return !noAot && target === hostTarget() && process.platform !== "win32";
+}
 const named = requestedTargets(argv);
 
 let selected: BinaryTarget[];
@@ -122,6 +155,15 @@ if (named.length > 0) {
 }
 
 const version = resolveVersion();
+
+const notAot = selected.filter((t) => !aotFor(t.target));
+if (requireAot && notAot.length > 0) {
+  console.error(
+    `BUILD_REQUIRE_AOT=1, but ${notAot.map((t) => t.name).join(", ")} cannot be compiled ahead of time here ` +
+      `(AOT builds only for this machine, ${hostTarget() ?? "unknown"}, and never for Windows).`
+  );
+  process.exit(1);
+}
 
 /** Only genuinely static values belong here. Paths and credentials vary per
  *  machine and are read at runtime through env-config.ts. */
@@ -169,25 +211,29 @@ if (!skipWeb) {
 }
 
 // ─── Stage 2: binaries ──────────────────────────────────────────────────────
+/**
+ * Never read a bunfig.toml where the binary happens to run: one can name
+ * preload scripts. Do read a .env there, as the README's binary instructions
+ * expect: AOT would stop doing so by default, so both are said explicitly.
+ */
+const AUTOLOAD = { autoloadBunfig: false, autoloadDotenv: true } as const;
+
 console.log("\n📦 Stage 2: compiling binaries → ./binaries");
 let allPassed = true;
 const sums: string[] = [];
 
 for (const { target, outfile } of selected) {
-  process.stdout.write(`   ${target}...`);
+  const aot = aotFor(target);
+  process.stdout.write(`   ${target} (${aot ? "AOT" : "trimmed"})...`);
 
   const result = await Bun.build({
     entrypoints: [ENTRY],
-    compile: {
-      outfile,
-      target,
-      trim: true,
-      // Never read a bunfig.toml where the binary happens to run: one can
-      // name preload scripts. (The default with trim, said explicitly.) A
-      // .env is still read, as the README's binary instructions expect.
-      autoloadBunfig: false,
-    },
-    plugins: [twPlugin],
+    // AOT builds for this machine only: naming a target, even this machine's
+    // own, asks it to cross-compile, which it cannot.
+    compile: aot
+      ? { outfile, aot: true, ...AUTOLOAD }
+      : { outfile, target, trim: true, ...AUTOLOAD },
+    plugins: [embedText, twPlugin],
     minify: true,
     target: "bun",
     define: { ...define, "process.env.RUN_MODE": JSON.stringify("binary") },

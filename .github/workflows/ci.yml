@@ -68,8 +68,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
-      # Both platforms, because the cross-compile path is the part most likely
-      # to break, and it is free: the builder stage never runs emulated.
+      # Both platforms, and the builder stage never runs emulated: amd64 is
+      # this runner's own, so it compiles ahead of time; arm64 cross-compiles
+      # a trimmed binary here. (The release builds arm64 on an arm64 runner,
+      # with AOT.)
       - uses: docker/build-push-action@v7
         with:
           context: .

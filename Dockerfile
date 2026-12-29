@@ -6,14 +6,17 @@ ARG BUILDPLATFORM
 ARG BUN_VERSION=1.5.0
 
 # ─── Build the dashboard ─────────────────────────────────────────────────────
-# Runs on the *build* platform, not the target. Bun cross-compiles, so an arm64
-# image is produced on an amd64 runner natively, in seconds, rather than by
-# compiling under QEMU emulation for many minutes.
+# Runs on the *build* platform, never under QEMU emulation. When that is the
+# target platform (the release builds each architecture on a runner of its
+# own), the binary is compiled ahead of time (Bun AOT). Otherwise Bun
+# cross-compiles a trimmed binary in seconds; AOT cannot cross-compile.
+# REQUIRE_AOT=1 (set by the release) refuses that fallback.
 #
 # Pinned to the toolchain package.json declares: the build uses `bun check`
 # and Bun.Archive, neither of which exists in older releases.
 FROM --platform=${BUILDPLATFORM} oven/bun:${BUN_VERSION}-debian AS builder
 ARG TARGETARCH
+ARG REQUIRE_AOT=0
 WORKDIR /build
 
 # Dependencies first, so source edits do not invalidate the install layer.
@@ -32,7 +35,7 @@ RUN set -eu; \
       arm64) target=linux-arm64 ;; \
       *) echo "Unsupported TARGETARCH: $arch" >&2; exit 1 ;; \
     esac; \
-    bun run build.ts --target="$target" --skip-web; \
+    BUILD_REQUIRE_AOT="$REQUIRE_AOT" bun run build.ts --target="$target" --skip-web; \
     install -D -m 0755 "binaries/atuin-dashboard-$target" /out/atuin-dashboard; \
     # The state volume's mount point, pre-created so it is owned by the
     # runtime user: Docker seeds a new named volume from the image's

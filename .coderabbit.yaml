@@ -84,8 +84,11 @@ reviews:
         binary must be the musl build; a glibc one will not start on this base.
         The runtime is distroless: no shell, no tar, no curl. Anything that
         needs one (RUN in the runtime stage, a shell-form HEALTHCHECK, spawning
-        tar) breaks the image. The builder runs on BUILDPLATFORM and
-        cross-compiles; it must never run emulated. The container runs as uid
+        tar) breaks the image. The builder runs on BUILDPLATFORM and must
+        never run emulated: on its own platform it compiles ahead of time
+        (Bun AOT, which cannot cross-compile), otherwise it cross-compiles a
+        trimmed binary. The release builds each architecture on a native
+        runner with REQUIRE_AOT=1. The container runs as uid
         1000 to match atuin's server image, and /config is reserved for the
         server's volume.
     - path: ".github/workflows/**"
