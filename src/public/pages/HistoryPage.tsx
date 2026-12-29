@@ -282,6 +282,30 @@ export function HistoryPage() {
   const push = useToastStore((s) => s.push);
   const limit = 50;
 
+  /**
+   * Every selection change goes through here.
+   *
+   * Changing the selection invalidates any preview describing the old one: a
+   * pending response would otherwise arm the confirm with a count for commands
+   * the user has already deselected, and the delete sends `previewedCommands`.
+   * Bumping the sequence here means no caller can forget to.
+   */
+  const changeSelection = useCallback(
+    (update: (prev: Set<string>) => Set<string>) => {
+      previewSeq.current += 1;
+      setSelected(update);
+      setConfirming(false);
+      setBatchPreview(null);
+      setPreviewedCommands([]);
+      setPreviewedCounts([]);
+      // Only a pending *preview* is released here. Clearing it unconditionally
+      // re-enabled the controls in the middle of a delete, because a selection
+      // change during the request looked the same as one before it.
+      if (!deletingRef.current) setBusy(false);
+    },
+    []
+  );
+
   useEffect(() => {
     getJson<Array<{ hostname: string; count: number }>>("/api/history/hosts", {
       expect: isArray,
@@ -351,7 +375,7 @@ export function HistoryPage() {
       clearTimeout(t);
       controller.abort();
     };
-  }, [search, host, session, cwd, fromDate, toDate, sort, author, offset, reloadKey]);
+  }, [search, host, session, cwd, fromDate, toDate, sort, author, offset, reloadKey, changeSelection, push]);
 
   /** Wraps a filter setter so every change returns to the first page: the
    *  old offset can lie past the end of the new result set. */
@@ -402,30 +426,6 @@ export function HistoryPage() {
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [moveRow]);
-
-  /**
-   * Every selection change goes through here.
-   *
-   * Changing the selection invalidates any preview describing the old one: a
-   * pending response would otherwise arm the confirm with a count for commands
-   * the user has already deselected, and the delete sends `previewedCommands`.
-   * Bumping the sequence here means no caller can forget to.
-   */
-  const changeSelection = useCallback(
-    (update: (prev: Set<string>) => Set<string>) => {
-      previewSeq.current += 1;
-      setSelected(update);
-      setConfirming(false);
-      setBatchPreview(null);
-      setPreviewedCommands([]);
-      setPreviewedCounts([]);
-      // Only a pending *preview* is released here. Clearing it unconditionally
-      // re-enabled the controls in the middle of a delete, because a selection
-      // change during the request looked the same as one before it.
-      if (!deletingRef.current) setBusy(false);
-    },
-    []
-  );
 
   const toggle = useCallback(
     (command: string) => {

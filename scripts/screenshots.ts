@@ -157,7 +157,7 @@ function claimWorkDir(): void {
     mkdirSync(WORK_DIR, { mode: 0o700 });
   } catch (err) {
     if (err instanceof Error && "code" in err && err.code === "EEXIST") {
-      throw new Error(`Another screenshot run claimed ${WORK_DIR} first; wait for it to finish.`);
+      throw new Error(`Another screenshot run claimed ${WORK_DIR} first; wait for it to finish.`, { cause: err });
     }
     throw err;
   }
@@ -271,7 +271,8 @@ async function launchBrowser(): Promise<Browser> {
     }
     throw new Error(
       `No Chromium available: ${err instanceof Error ? err.message.split("\n")[0] : String(err)}\n` +
-        "Run `bunx playwright-core install chromium-headless-shell`, or set SCREENSHOT_CHROMIUM."
+        "Run `bunx playwright-core install chromium-headless-shell`, or set SCREENSHOT_CHROMIUM.",
+      { cause: err }
     );
   }
 }

@@ -149,6 +149,9 @@ jobs:
       - run: bun run build.ts --skip-web
       - name: Verify the binary reports the release version
         run: test "$(./binaries/atuin-dashboard-linux-x64 --version)" = "${{ needs.version.outputs.version }}"
+      # The one target this runner can execute; see scripts/smoke-binary.ts.
+      - name: Smoke-test the linux-x64 binary
+        run: bun run scripts/smoke-binary.ts ./binaries/atuin-dashboard-linux-x64
       - uses: actions/upload-artifact@v7
         with:
           name: binaries

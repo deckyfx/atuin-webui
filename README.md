@@ -450,9 +450,17 @@ sign-in URL from the startup log again, or read the token file.
 bun install
 bun run dev          # hot reload; uses a throwaway sandbox client by default
 bun run typecheck
+bun lint             # Bun's built-in linter; CI fails on any warning
 bun test
 bun run build        # all binaries into ./binaries
+bun run scripts/smoke-binary.ts ./binaries/atuin-dashboard-linux-x64
 ```
+
+Bun 1.5 or later is required (`packageManager` pins the exact version). The
+binaries are built with `--trim`, which drops Bun's own command-line tools
+from them (about 70 MB each). `scripts/smoke-binary.ts` runs a compiled
+binary on scratch data and checks that its migrations ran and its page,
+stylesheet and favicon are served; CI runs it on every build.
 
 The version in `package.json` is the release version. Bump it and merge to
 `main`, and CI publishes the image and the binaries. See

@@ -22,6 +22,14 @@
  *
  * `bytecode` is deliberately off: src/server.ts awaits Migrator.run() at the
  * top level, which bytecode compilation does not support.
+ *
+ * `trim` (Bun 1.5, experimental) drops the parts of Bun the executable never
+ * uses. Without `aot` that is Bun's own command-line tools, which this server
+ * never calls: about 70 MB off each binary and a faster start. `aot` is not
+ * used: it cannot cross-compile, and every target here is built on one host
+ * (the Docker image's arm64 build included). With a build plugin present,
+ * Bun 1.5.0's AOT also loses the text loader for imports such as the
+ * embedded migrations.
  */
 import { basename } from "node:path";
 import twPlugin from "bun-plugin-tailwind";
@@ -170,7 +178,15 @@ for (const { target, outfile } of selected) {
 
   const result = await Bun.build({
     entrypoints: [ENTRY],
-    compile: { outfile, target },
+    compile: {
+      outfile,
+      target,
+      trim: true,
+      // Never read a bunfig.toml where the binary happens to run: one can
+      // name preload scripts. (The default with trim, said explicitly.) A
+      // .env is still read, as the README's binary instructions expect.
+      autoloadBunfig: false,
+    },
     plugins: [twPlugin],
     minify: true,
     target: "bun",

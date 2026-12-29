@@ -42,7 +42,7 @@ if (!envConfig.IS_LOOPBACK_HOST && !envConfig.ALLOW_PUBLIC_BIND) {
   process.exit(1);
 }
 
-const app = new Elysia()
+new Elysia()
   .use(apiPlugin)
   .use(oidcPlugin)
   .use(appPlugin)
@@ -84,4 +84,3 @@ if (!envConfig.IS_LOOPBACK_HOST && envConfig.ALLOW_LOCAL_HTTP) {
   );
 }
 
-export type App = typeof app;

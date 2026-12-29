@@ -187,7 +187,8 @@ class EnvConfig {
         throw new Error(
           `Cannot read ATUIN_KEY_FILE ${this.KEY_FILE}: ${
             err instanceof Error ? err.message : String(err)
-          }`
+          }`,
+          { cause: err }
         );
       }
 

@@ -3,7 +3,7 @@
 # Declared globally so a builder without BuildKit can be handed them with
 # --build-arg; BuildKit fills both in automatically.
 ARG BUILDPLATFORM
-ARG BUN_VERSION=1.4.5
+ARG BUN_VERSION=1.5.0
 
 # ─── Build the dashboard ─────────────────────────────────────────────────────
 # Runs on the *build* platform, not the target. Bun cross-compiles, so an arm64
