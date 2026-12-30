@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { configuredDataDir, shadowingDataDir } from "../doctor";
+import { atuinChildEnv } from "../atuin-cli";
 
 /**
  * atuin uses `$HOME/.atuin/data` whenever it exists, ignoring the data
@@ -39,6 +40,16 @@ describe("shadowingDataDir", () => {
     expect(shadowingDataDir(home, configured, "$HOME/client/data/atuin", home, env)).toBeNull();
     expect(shadowingDataDir(home, configured, "${HOME}/client/data/atuin", home, env)).toBeNull();
     expect(shadowingDataDir(home, configured, "/x/$UNSET_DIR/atuin", home, env)).toEqual({ path: "/x/$UNSET_DIR/atuin", source: "config" });
+    // By default against the environment atuin runs with, not the dashboard's:
+    // XDG_DATA_HOME is set for atuin even when the dashboard's has none.
+    const xdg = Bun.env.XDG_DATA_HOME;
+    delete Bun.env.XDG_DATA_HOME;
+    try {
+      const xdgDir = atuinChildEnv().XDG_DATA_HOME ?? "";
+      expect(shadowingDataDir(home, join(xdgDir, "atuin"), "$XDG_DATA_HOME/atuin", home)).toBeNull();
+    } finally {
+      if (xdg !== undefined) Bun.env.XDG_DATA_HOME = xdg;
+    }
     // Relative to the folder holding config.toml, as atuin reads it: the same store.
     expect(shadowingDataDir(home, configured, "../../data/atuin", join(home, "client", "config", "atuin"))).toBeNull();
     expect(shadowingDataDir(home, configured, "data", join(home, "client", "config", "atuin"))).toEqual({

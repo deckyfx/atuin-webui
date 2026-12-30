@@ -1,4 +1,4 @@
-import { AtuinCli } from "./atuin-cli";
+import { AtuinCli, atuinChildEnv } from "./atuin-cli";
 import { binaryVersion, defaultAtuinVersion, findAtuinBin, managedBinPath, resolveTarget, type BinSource } from "./atuin-binary";
 import { latestAtuinRelease, syncServerVersion } from "./atuin-versions";
 import { clientKeyId } from "./atuin-key";
@@ -108,7 +108,8 @@ export function shadowingDataDir(
   configured = envConfig.CLIENT_DATA_DIR,
   explicitDataDir = configuredDataDir(),
   configDir = envConfig.CLIENT_CONFIG_DIR,
-  env: Record<string, string | undefined> = Bun.env
+  // What atuin itself expands config.toml's variables against.
+  env: Record<string, string | undefined> = atuinChildEnv({ configuredDb: true })
 ): DataDirShadow | null {
   // What atuin uses: a `data_dir` set in config.toml first, then the home
   // folder's when it exists, then the one the dashboard points it at.
