@@ -2,8 +2,13 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ChartPie, Trash2, Eye, AlertTriangle, X, Info, Loader2, WifiOff } from "lucide-react";
 import { Card, Skeleton } from "../components/Card";
 import { getJson, postJson, errorMessage, hasNumber } from "../lib/http";
-import { usePurgeJob, type JobConnection, type PurgeJobState } from "../lib/purge-job";
+import { usePurgeJob, type JobConnection, type PurgeJobState, type StartAnswer } from "../lib/purge-job";
 import { useToastStore, type ToastKind } from "../stores/toast-store";
+import { estimateDuration } from "../lib/estimate-duration";
+import { MeasureCard } from "../components/MeasureCard";
+import { MEASURES } from "../../lib/measures";
+import { QueuePanel, QueuedScopeNote } from "../components/QueuePanel";
+import { usePurgeJobStore } from "../stores/purge-job-store";
 
 interface Category {
   id: string;
@@ -56,22 +61,26 @@ function PurgeJobBanner({
   onStop: () => Promise<void>;
 }) {
   const [stopping, setStopping] = useState(false);
+  const listing = job.total === 0 && job.batches === 0;
+  const gone = job.total - job.distinctLeft;
+  const percent = job.total > 0 ? Math.floor((gone / job.total) * 100) : 0;
   return (
-    <div role="status" aria-live="polite" className="rounded-xl border border-line bg-raised p-4 flex items-start justify-between gap-4">
+    <div role="status" aria-live="polite" className="rounded-xl border border-line bg-raised p-4">
+      <div className="flex items-start justify-between gap-4">
       <div className="min-w-0 text-sm">
         <p className="font-medium text-ink inline-flex items-center gap-2">
           <Loader2 size={14} className="motion-safe:animate-spin text-ink-muted" aria-hidden="true" />
           Purging {job.label}
         </p>
         <p className="text-xs text-ink-muted mt-1">
-          {job.total === 0 && job.batches === 0 ? (
+          {listing ? (
             "Listing the commands to purge…"
           ) : (
             <>
           {job.deleted.toLocaleString()} removed ({job.removedRows.toLocaleString()} entries)
           {job.alreadyGone > 0 && ` · ${job.alreadyGone.toLocaleString()} already gone`}
           {job.refused > 0 && ` · ${job.refused.toLocaleString()} refused`}
-          {` · ${(job.total - job.distinctLeft).toLocaleString()} of ${job.total.toLocaleString()} gone through`}
+          {` · ${gone.toLocaleString()} of ${job.total.toLocaleString()} gone through`}
             </>
           )}
         </p>
@@ -95,22 +104,44 @@ function PurgeJobBanner({
         <X size={13} aria-hidden="true" />
         {stopping ? "Stopping…" : "Stop"}
       </button>
+      </div>
+      {!listing && job.total > 0 && (
+        <div className="mt-3">
+          <progress
+            max={job.total}
+            value={gone}
+            aria-label={`Purging ${job.label}`}
+            aria-valuetext={`${percent}%, ${gone.toLocaleString()} of ${job.total.toLocaleString()} commands`}
+            className={
+              "block h-2 w-full appearance-none overflow-hidden rounded-full bg-hover " +
+              "[&::-webkit-progress-bar]:bg-hover [&::-webkit-progress-value]:rounded-full " +
+              "[&::-webkit-progress-value]:bg-brand motion-safe:[&::-webkit-progress-value]:transition-[width] " +
+              "motion-safe:[&::-webkit-progress-value]:duration-300 [&::-moz-progress-bar]:rounded-full " +
+              "[&::-moz-progress-bar]:bg-brand"
+            }
+          />
+          <p className="mt-1.5 flex justify-between text-xs text-ink-subtle tabular-nums">
+            <span>{percent}%</span>
+            <span>{timeLeft(job, gone)}</span>
+          </p>
+        </div>
+      )}
     </div>
   );
 }
 
 /**
- * How long an exact-delete purge takes, roughly. It runs on the server, a
- * few atuin calls per command at 10–20 ms each: measured on a real history
- * (90 MB history.db, 185 MB records.db), well under a tenth of a second a
- * command. When the page drove it, uploading every batch was most of the
- * time.
+ * Roughly how long the rest of `job` takes, at the pace it has kept so far
+ * (listing included, so it starts a little pessimistic); "" until enough is
+ * done to tell.
  */
-function estimateDuration(distinct: number): string {
-  const seconds = Math.ceil(distinct * 0.1);
-  if (seconds < 60) return "under a minute";
-  const minutes = Math.round(seconds / 60);
-  return `roughly ${minutes} min`;
+function timeLeft(job: PurgeJobState, gone: number): string {
+  const left = job.total - gone;
+  const elapsed = Date.now() - job.startedAt;
+  if (gone < 20 || elapsed < 3_000 || left <= 0) return "";
+  const seconds = Math.ceil((left * elapsed) / gone / 1000);
+  if (seconds < 60) return "under a minute left";
+  return `about ${Math.round(seconds / 60)} min left`;
 }
 
 /**
@@ -139,6 +170,8 @@ export function AnalysisPage() {
   /** The near-duplicate purge's start request is out: one click, one job. */
   const [fuzzyStarting, setFuzzyStarting] = useState(false);
   const fuzzySeq = useRef(0);
+  /** Bumped when a purge job ends: the measure cards count again. */
+  const [purged, setPurged] = useState(0);
 
   const load = useCallback(() => {
     const mine = ++seq.current;
@@ -166,9 +199,19 @@ export function AnalysisPage() {
     setFuzzyBusy(false);
     setFuzzy(null);
     setFuzzyConfirm(false);
+    setPurged((n) => n + 1);
     load();
   });
   const jobRunning = purgeJob.running !== null;
+  const queued = usePurgeJobStore((st) => st.queue.length);
+  const finishedLately = usePurgeJobStore((st) => st.recent.length);
+
+  /** Says where a purge went when it was queued rather than started. */
+  function sayIfQueued(answer: StartAnswer) {
+    if ("queued" in answer) {
+      push("info", `Queued ${answer.queued.label} (number ${answer.position}): it starts when the current purge ends.`);
+    }
+  }
 
   async function showSample(id: string) {
     setSample(null);
@@ -212,13 +255,15 @@ export function AnalysisPage() {
         // runs as a job on the server, which re-checks the category's
         // per-copy rule right before each delete. Its banner and toast take
         // it from here.
-        await purgeJob.start({ kind: "category", category: c.id });
+        sayIfQueued(await purgeJob.start({ kind: "category", category: c.id }));
         setConfirming(null);
         return;
       }
 
       push("success", `Removed ${removed.toLocaleString()} from ${c.label}.`);
       setConfirming(null);
+      // The measure cards count again too: this purge may have taken some of theirs.
+      setPurged((n) => n + 1);
       load();
     } catch (err) {
       push("error", errorMessage(err, "Purge failed."));
@@ -250,7 +295,7 @@ export function AnalysisPage() {
   async function purgeFuzzy() {
     setFuzzyStarting(true);
     try {
-      await purgeJob.start({ kind: "near-duplicates", threshold });
+      sayIfQueued(await purgeJob.start({ kind: "near-duplicates", threshold }));
       setFuzzyConfirm(false);
     } catch (err) {
       push("error", errorMessage(err, "Purge failed."));
@@ -262,7 +307,10 @@ export function AnalysisPage() {
   const pct = (n: number) => (analysis?.total ? (n / analysis.total) * 100 : 0);
 
   return (
-    <div className="p-8 max-w-4xl space-y-6">
+    // A second column on wide screens for the queue, which otherwise sits
+    // under the banner while anything waits.
+    <div className="p-8 xl:grid xl:grid-cols-[minmax(0,56rem)_20rem] xl:items-start xl:gap-6">
+    <div className="max-w-4xl min-w-0 space-y-6">
       <header>
         <h1 className="text-2xl font-bold text-ink flex items-center gap-2">
           <ChartPie size={22} className="text-ink-muted" />
@@ -289,6 +337,14 @@ export function AnalysisPage() {
             })
           }
         />
+      )}
+
+      {/* Also while only outcomes are left: one that ended while this page
+          was closed (its toast never ran) is still there to read. */}
+      {(queued > 0 || finishedLately > 0) && (
+        <div className="xl:hidden">
+          <QueuePanel />
+        </div>
       )}
 
       {loadError && (
@@ -410,13 +466,14 @@ export function AnalysisPage() {
                         Removes {fuzzy.removable.toLocaleString()} commands on every synced
                         machine. There is no undo.
                       </p>
+                      <QueuedScopeNote running={jobRunning} />
                       <div className="flex items-center gap-2 mt-3">
                         <button
                           onClick={() => void purgeFuzzy()}
-                          disabled={fuzzyBusy || fuzzyStarting || jobRunning}
+                          disabled={fuzzyBusy || fuzzyStarting}
                           className="rounded-lg bg-danger px-3 py-1.5 text-xs font-medium text-surface disabled:opacity-50"
                         >
-                          Yes, purge
+                          {jobRunning ? "Yes, queue it" : "Yes, purge"}
                         </button>
                         <button
                           onClick={() => setFuzzyConfirm(false)}
@@ -431,7 +488,7 @@ export function AnalysisPage() {
                   ) : (
                     <button
                       onClick={() => setFuzzyConfirm(true)}
-                      disabled={fuzzyBusy || jobRunning}
+                      disabled={fuzzyBusy}
                       className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-danger/40 bg-danger-soft px-3 py-1.5 text-xs font-medium text-danger disabled:opacity-50 hover:brightness-110"
                     >
                       <Trash2 size={13} />
@@ -441,6 +498,21 @@ export function AnalysisPage() {
               </div>
             )}
           </Card>
+
+          {Object.values(MEASURES).map((m) => (
+            <MeasureCard
+              key={m.id}
+              measure={m}
+              jobRunning={jobRunning}
+              refreshKey={purged}
+              onPurge={async (min) => {
+                // As Multi-line scripts: one command at a time, as a job on
+                // the server (queued behind one running). Its banner and
+                // toast take it from here.
+                sayIfQueued(await purgeJob.start({ kind: "measure", measure: m.id, min }));
+              }}
+            />
+          ))}
 
           {analysis.categories.map((c) => (
             <div key={c.id} className="rounded-xl border border-line bg-raised p-5">
@@ -487,7 +559,9 @@ export function AnalysisPage() {
                   {c.purgeable && c.count > 0 && (
                     <button
                       onClick={() => setConfirming({ id: c.id, count: c.count })}
-                      disabled={busy !== null || jobRunning}
+                      // A one-at-a-time purge queues behind a running one;
+                      // the others wait for it to end.
+                      disabled={busy !== null || (jobRunning && c.mechanism !== "exact")}
                       className="inline-flex items-center gap-1.5 rounded-lg border border-danger/40 bg-danger-soft px-2.5 py-1.5 text-xs font-medium text-danger disabled:opacity-50 hover:brightness-110"
                     >
                       <Trash2 size={13} />
@@ -518,13 +592,14 @@ export function AnalysisPage() {
                     Removes about {confirming.count.toLocaleString()} commands on every
                     synced machine. There is no undo.
                   </p>
+                  {c.mechanism === "exact" && <QueuedScopeNote running={jobRunning} />}
                   <div className="flex items-center gap-2 mt-3">
                     <button
                       onClick={() => void purge(c)}
-                      disabled={busy !== null || jobRunning}
+                      disabled={busy !== null || (jobRunning && c.mechanism !== "exact")}
                       className="rounded-lg bg-danger px-3 py-1.5 text-xs font-medium text-surface disabled:opacity-50"
                     >
-                      {busy === c.id ? "Removing…" : "Yes, purge"}
+                      {busy === c.id ? "Removing…" : jobRunning && c.mechanism === "exact" ? "Yes, queue it" : "Yes, purge"}
                     </button>
                     <button
                       onClick={() => setConfirming(null)}
@@ -541,6 +616,10 @@ export function AnalysisPage() {
           ))}
         </>
       )}
+    </div>
+    <div className="hidden xl:block xl:sticky xl:top-16">
+      <QueuePanel />
+    </div>
     </div>
   );
 }

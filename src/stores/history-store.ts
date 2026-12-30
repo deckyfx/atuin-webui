@@ -8,6 +8,10 @@ import { categoriesFor, type ResolvedCategory } from "../lib/categories";
 import { InsightsStore } from "./insights-store";
 import type { HistoryDb } from "./history-query";
 import { clusterNearDuplicates } from "../lib/similarity";
+import type { Measure } from "../lib/measures";
+import { likePatternFits } from "../services/exact-delete";
+
+export { likePatternFits };
 
 export type { HistoryQuery, HistoryListPage as HistoryPage } from "./history-query";
 
@@ -380,6 +384,96 @@ export class HistoryStore {
         .slice(0, sampleSize)
         .map((c) => ({ keep: c.keep, remove: c.remove.slice(0, 3), worst: c.worst })),
     };
+  }
+
+  /**
+   * The commands at or above `min` on `measure`: how many entries and
+   * distinct commands, how many of those entries are multi-line, and a
+   * sample (longest or most chained first, the ones a cut-off only just
+   * admits last).
+   */
+  static async measured(
+    measure: Measure,
+    min: number,
+    sampleSize = 8,
+    db: HistoryDb = getHistoryDb()
+  ): Promise<{ min: number; count: number; distinct: number; multiline: number; sample: string[] }> {
+    const meets = sql`${sql.raw(measure.expr)} >= ${min}`;
+    const [totals] = await db
+      .select({
+        count: count(),
+        distinct: sql<number>`count(distinct ${clientHistory.command})`,
+        multiline: sql<number>`coalesce(sum(instr(${clientHistory.command}, char(10)) > 0), 0)`,
+      })
+      .from(clientHistory)
+      .where(and(this.liveOnly(), meets));
+    // The ones just over the cut-off are what it decides about: show those.
+    const rows = await db
+      .selectDistinct({ command: clientHistory.command, amount: sql<number>`${sql.raw(measure.expr)}` })
+      .from(clientHistory)
+      .where(and(this.liveOnly(), meets))
+      .orderBy(sql`2`)
+      .limit(sampleSize);
+    return {
+      min,
+      count: totals?.count ?? 0,
+      distinct: totals?.distinct ?? 0,
+      multiline: totals?.multiline ?? 0,
+      sample: rows.map((r) => r.command),
+    };
+  }
+
+  /**
+   * Distinct commands at or above `min` on `measure`, for a purge job: every
+   * candidate, the guard not applied (see {@link deletableAmong}).
+   */
+  static async measuredCandidates(
+    measure: Measure,
+    min: number,
+    limit = 500,
+    db: HistoryDb = getHistoryDb()
+  ): Promise<string[]> {
+    const rows = await db
+      .selectDistinct({ command: clientHistory.command })
+      .from(clientHistory)
+      .where(and(this.liveOnly(), sql`${sql.raw(measure.expr)} >= ${min}`))
+      .limit(limit);
+    return rows.map((r) => r.command);
+  }
+
+  /**
+   * Distinct commands in a category, for a purge job: every candidate, the
+   * guard not applied. {@link commandsIn} applies it to the whole category
+   * at once, which on a large history is one query of a minute or more with
+   * nothing to show meanwhile; a job applies it a batch at a time instead
+   * ({@link deletableAmong}), so it reports progress from the start.
+   */
+  static async candidatesIn(categoryId: string, limit = 500, db: HistoryDb = getHistoryDb()): Promise<string[]> {
+    const category = this.category(categoryId, db);
+    const rows = await db
+      .selectDistinct({ command: clientHistory.command })
+      .from(clientHistory)
+      .where(and(this.liveOnly(), sql.raw(category.predicate)))
+      .limit(limit);
+    return rows.map((r) => r.command);
+  }
+
+  /**
+   * Those of `commands` that can be deleted one at a time (deletableCommand:
+   * no other live command within atuin's prefix delete of it), in their
+   * order. A command no longer in the history passes: the delete finds it
+   * gone and says so.
+   */
+  static async deletableAmong(commands: string[], db: HistoryDb = getHistoryDb()): Promise<string[]> {
+    // A command too long to be a LIKE pattern cannot be checked, and SQLite
+    // would fail the whole batch over it: left out, as one the guard refuses.
+    const checkable = commands.filter((c) => likePatternFits(c));
+    if (checkable.length === 0) return [];
+    const rows = db.all<{ command: string }>(sql`
+      select value as command from json_each(${JSON.stringify(checkable)})
+      where ${deletableCommand(sql`value`)}
+      order by key`);
+    return rows.map((r) => r.command);
   }
 
   /** Every command a near-duplicate purge would remove, keeping one per cluster. */

@@ -80,7 +80,12 @@ export function PrunePage() {
     unique: number;
     bare: number;
     bareKept: number;
-    perVerb: Array<{ verb: string; bare: number; bareCopies: string | null }>;
+    perVerb: Array<{
+      verb: string;
+      bare: number;
+      bareCopies: string | null;
+      joinedForms?: Array<{ command: string; total: number; copies: string }>;
+    }>;
   } | null>(null);
   const [verbConfirming, setVerbConfirming] = useState(false);
   const [dedupConfirming, setDedupConfirming] = useState(false);
@@ -198,7 +203,12 @@ export function PrunePage() {
         unique: number;
         bare: number;
         bareKept: number;
-        perVerb: Array<{ verb: string; bare: number; bareCopies: string | null }>;
+        perVerb: Array<{
+          verb: string;
+          bare: number;
+          bareCopies: string | null;
+          joinedForms?: Array<{ command: string; total: number; copies: string }>;
+        }>;
       }>(
         "/api/prune/preview-verbs",
         { verbs: taken },
@@ -234,6 +244,8 @@ export function PrunePage() {
             verb: p.verb,
             bare: p.bare,
             ...(p.bareCopies ? { bareCopies: p.bareCopies } : {}),
+            // The separator forms (`verb;`) it listed: those and no others go.
+            ...(p.joinedForms?.length ? { joined: p.joinedForms } : {}),
           })),
         });
       } catch (err) {

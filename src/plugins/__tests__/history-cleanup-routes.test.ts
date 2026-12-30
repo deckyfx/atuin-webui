@@ -240,6 +240,25 @@ describe("/prune/execute-verbs holds each verb to the previewed bare count", () 
   });
 });
 
+describe("/prune/execute-verbs without a preview (Analysis) stays in the category's scope", () => {
+  test("plans without the separator forms the category never counted", async () => {
+    const spies = [
+      spyOn(auth, "isAuthorised").mockReturnValue(true),
+      spyOn(AuditStore, "begin").mockResolvedValue(1),
+      spyOn(AuditStore, "complete").mockResolvedValue(undefined),
+      spyOn(historyDb, "getHistoryDb").mockReturnValue({} as ReturnType<typeof historyDb.getHistoryDb>),
+    ];
+    const plan = spyOn(VerbPurge, "plan").mockResolvedValue(new Map([["cd", { count: 0 }]]));
+    const runAll = spyOn(VerbPurge, "runAll").mockResolvedValue([]);
+    try {
+      await app.handle(new Request("http://localhost/api/prune/execute-verbs", json("POST", { verbs: ["cd"] })));
+      expect(plan.mock.calls[0]?.[2]).toEqual({ joined: false });
+    } finally {
+      for (const s of [...spies, plan, runAll]) s.mockRestore();
+    }
+  });
+});
+
 describe("/prune/execute-verbs needs the previewed copies, not only their count", () => {
   test("a confirmed bare count above 0 without its fingerprint is refused", async () => {
     const spies = [spyOn(auth, "isAuthorised").mockReturnValue(true)];

@@ -355,7 +355,15 @@ and stay.
 but leaves `pwdx` alone. When a longer command starts the same way, the bare
 copies stay, because atuin's delete would take that one too. Which bare
 copies go is decided before anything is deleted (from the preview, on Batch
-Prune), so purging `lsof` in the same batch does not free the bare `ls`.
+Prune), so purging `lsof` in the same batch does not free the bare `ls`. The
+command run straight into a separator, such as `unlock-key;`, `ls|less` or
+`make>log` (also a newline or tab), is the same command: it goes with the
+rest, by exact match and before the bare copies, so it no longer keeps them.
+The preview lists each such form, and the purge deletes those and no others,
+each held to its count and copies like the bare ones: a form recorded since
+stays, and so do the bare copies. Only an exact spelling counts: `LS;` is
+another command, and still keeps a bare `ls`; a form it blocks (`LS|less`
+for `ls|less`) stays too, and the preview says so.
 
 **Agent-run commands** (Analysis) are the commands atuin recorded as run by an
 AI agent, and only those no human ever typed: deleting removes every copy of
@@ -371,18 +379,35 @@ recent enough to record authors, and is hidden otherwise; an atuin whose
 delete without the filter.
 
 **Purges that go one command at a time run on the server.** Agent-run,
-Multi-line and the near-duplicate cleanup delete each command separately (atuin
-cannot match them as a search), so they run as a job inside the dashboard
-rather than in the page. A job lists what it will purge when it starts and
-deletes only those commands, never one recorded later, re-checking each
-right before its delete. The page shows its progress live and can be closed
-or reloaded: open Analysis again and it picks the job up where it is. Stop
-ends it after the command in progress. One purge runs at a time, and other
-deletes (and sync, and updating atuin) wait for it. The audit log gets one
+Multi-line, Long commands, Chained commands and the near-duplicate cleanup
+delete each command separately (atuin cannot match them as a search), so they
+run as a job inside the dashboard rather than in the page. A job lists what it
+will purge when it starts and deletes only those commands, never one recorded
+later. A queued job lists when it starts, not when you confirmed it: a
+matching command recorded while it waits goes too, and every confirmation
+says so (this tab may not know another browser has started a purge). Each command is re-checked right before its delete: a command a longer one
+starts the same way is left out batch by batch, so the job shows progress
+from the first second. The page shows a progress bar and a time estimate,
+and can be closed or reloaded: open Analysis again and it picks the job up
+where it is. Stop ends it after the command in progress. One purge runs at a
+time; starting another while one runs queues it (up to 10, the same purge
+once), and it starts as soon as the one before it ends. The queue panel on
+Analysis lists what runs, what waits (each can be taken off) and how the
+last few ended. A purge that stops on an error (atuin failing or refusing)
+drops the queue behind it and says so, rather than run the next one into the
+same trouble. Other deletes (and sync, and updating atuin) wait for the
+purges. The audit log gets one
 entry per 50 commands, completed as each batch finishes. A dashboard restart
 ends a running purge; the entry for the batch it was in stays pending, and
 its sample lists the commands that batch was working through. Starting again
 carries on from what is left.
+
+**Long commands and Chained commands take a cut-off.** Long commands are
+those at least N characters long (100 or more), one line or many; Chained
+commands hold at least N `&&`. A slider or a number box sets N, the card
+counts what it takes and samples the commands just over it, and the purge
+applies that cut-off. It can remove fewer than counted: the check before each
+delete leaves some out (see above), and one purge lists at most 100,000.
 
 **Analysis counts each category by its own rule.** Categories overlap: a
 heredoc an agent ran is Agent-run and Multi-line both. Each card's number is

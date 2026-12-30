@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { PurgeJobSpec, PurgeJobState } from "../../services/purge-jobs";
+import type { PurgeJobSpec, PurgeJobState, QueuedPurge } from "../../services/purge-jobs";
 import { getJson, postJson } from "./http";
 import { usePurgeJobStore } from "../stores/purge-job-store";
 
 export type { PurgeJobSpec, PurgeJobState };
 
 /** Whether the page is receiving a job's progress. */
+/** What starting a purge did: started it, or queued it at `position`. */
+export type StartAnswer = { job: PurgeJobState } | { queued: QueuedPurge; position: number };
+
 export type JobConnection = "idle" | "live" | "reconnecting";
 
 /**
@@ -127,23 +130,36 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
     attach(sharedId);
   }, [sharedId, attach]);
 
-  /** Starts a purge and follows it. Rejects with the server's reason, such as another job running. */
+  /**
+   * Starts a purge and follows it, or queues it behind the running one (it
+   * starts when that one ends, and is followed then). Rejects with the
+   * server's reason, such as the same purge already queued.
+   */
   const start = useCallback(
-    async (spec: PurgeJobSpec) => {
-      const body = await postJson<{ job: PurgeJobState }>("/api/jobs", spec, {
-        expect: (v) => typeof (v as { job?: { id?: unknown } })?.job?.id === "string",
+    async (spec: PurgeJobSpec): Promise<StartAnswer> => {
+      const answer = await postJson<{ job: PurgeJobState } | { queued: QueuedPurge; position: number }>("/api/jobs", spec, {
+        expect: (v) => {
+          const b = v as { job?: { id?: unknown }; queued?: { id?: unknown } };
+          return typeof b?.job?.id === "string" || typeof b?.queued?.id === "string";
+        },
       });
+      if ("queued" in answer) {
+        // The queue panel and top bar show it from the store's next read.
+        void usePurgeJobStore.getState().refresh();
+        return answer;
+      }
+      const body = answer;
       // The page may have gone while the request was out: the job runs on,
       // unwatched by it.
       usePurgeJobStore.getState().publish(body.job);
       if (!mounted.current) {
         // Nobody streams it here: the store polls it to its end instead.
         usePurgeJobStore.getState().refresh();
-        return body.job;
+        return body;
       }
       setJob(body.job);
       attach(body.job.id);
-      return body.job;
+      return body;
     },
     [attach]
   );
@@ -161,6 +177,30 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
       report(finishedJob);
     }
   }, [sharedId, connection, finishedJob, report]);
+
+  // A job that ended between two of the store's reads, never seen running
+  // here (a short one queued behind another): reported from the outcomes
+  // the store keeps. Those that ended before this page opened are not
+  // replayed: told apart by when they ended, on the server's clock, not by
+  // which read first listed them (the store may hold an old read from
+  // another page, and the first read here may already list one that ended
+  // after the page opened).
+  const recent = usePurgeJobStore((st) => st.recent);
+  const loaded = usePurgeJobStore((st) => st.loaded);
+  const clockOffset = usePurgeJobStore((st) => st.clockOffset);
+  const [openedAt] = useState(() => Date.now());
+  const seenEnded = useRef(new Set<string>());
+  useEffect(() => {
+    if (!loaded) return;
+    const opened = openedAt + clockOffset;
+    // Oldest first, as they ended.
+    for (const ended of [...recent].reverse()) {
+      if (seenEnded.current.has(ended.id)) continue;
+      seenEnded.current.add(ended.id);
+      if (ended.finishedAt !== null && ended.finishedAt < opened) continue;
+      report(ended);
+    }
+  }, [recent, loaded, clockOffset, openedAt, report]);
 
   // Streamed state while a stream is open; the store's polled state otherwise.
   const running = connection === "idle" ? shared : job?.status === "running" ? job : shared;
