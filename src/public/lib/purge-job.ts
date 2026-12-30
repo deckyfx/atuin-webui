@@ -29,8 +29,6 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
   const mounted = useRef(true);
   /** The job the open stream belongs to; null with no stream. */
   const attachedId = useRef<string | null>(null);
-  /** Streams that closed for good in a row; reset when one delivers a state. */
-  const closedInARow = useRef(0);
 
   const detach = useCallback(() => {
     source.current?.close();
@@ -47,7 +45,6 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
       setConnection("live");
       events.addEventListener("state", (e) => {
         const state = JSON.parse((e as MessageEvent<string>).data) as PurgeJobState;
-        closedInARow.current = 0;
         setJob(state);
         // Every page's buttons follow it too.
         usePurgeJobStore.getState().publish(state);
@@ -64,36 +61,15 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
       });
       events.onerror = () => {
         if (events.readyState === EventSource.CLOSED) {
-          // Not retried by the browser: the server answered that this job is
-          // gone (it ended before a restart), or failed. Read what is current
-          // first, then follow that: another job, the same one again after a
-          // pause (a few times at most), or none, which clears the banner.
+          // Not reopened: the server answered that the stream is gone (the
+          // job ended before a restart) or failing. From here the shared
+          // store's polling follows the job, banner and Stop included (see
+          // `running` below), until it ends; a new job gets a stream again.
           if (source.current !== events) return;
           source.current = null;
           attachedId.current = null;
           setConnection("idle");
-          const tries = ++closedInARow.current;
-          void usePurgeJobStore
-            .getState()
-            .refresh()
-            .then(async () => {
-              if (!mounted.current || source.current !== null) return;
-              const current = usePurgeJobStore.getState().running;
-              if (!current) {
-                setJob(null);
-                return;
-              }
-              if (current.id === id) {
-                if (tries > 3) {
-                  setJob(null);
-                  return;
-                }
-                await new Promise((wait) => setTimeout(wait, 2_000 * tries));
-                if (!mounted.current || source.current !== null) return;
-              }
-              setJob(current);
-              attach(current.id);
-            });
+          void usePurgeJobStore.getState().refresh();
         } else {
           setConnection("reconnecting");
         }
@@ -131,10 +107,12 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
   }, [attach]);
 
   // A purge started elsewhere (another tab, an API key) that the shared store
-  // has learnt of: follow it here too, banner and Stop included.
-  // Replaces a stream that belongs to another job (an older one, still
-  // reconnecting); looks again after a stream closes for good.
-  const sharedId = usePurgeJobStore((s) => s.running?.id ?? null);
+  // has learnt of: follow it here too, banner and Stop included. Replaces a
+  // stream that belongs to another job (an older one, still reconnecting).
+  // Runs when the job changes, so a job whose stream closed for good is left
+  // to polling rather than reopened.
+  const shared = usePurgeJobStore((s) => s.running);
+  const sharedId = shared?.id ?? null;
   useEffect(() => {
     if (sharedId === null || attachedId.current === sharedId || !mounted.current) return;
     const shared = usePurgeJobStore.getState().running;
@@ -163,12 +141,32 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
     [attach]
   );
 
+  // A job followed by polling (its stream closed for good) that ends: read how,
+  // so the page can say so as it does for a streamed one.
+  const polledId = useRef<string | null>(null);
+  useEffect(() => {
+    const was = polledId.current;
+    polledId.current = connection === "idle" ? sharedId : null;
+    if (was === null || sharedId === was || connection !== "idle") return;
+    getJson<{ job: PurgeJobState | null }>("/api/jobs/current")
+      .then((body) => {
+        if (!mounted.current || body.job?.id !== was || body.job.status === "running") return;
+        setJob(body.job);
+        finished.current(body.job);
+      })
+      .catch(() => {
+        // Unknown: the banner is gone either way; the page reloads its data on the next purge.
+      });
+  }, [sharedId, connection]);
+
+  // Streamed state while a stream is open; the store's polled state otherwise.
+  const running = connection === "idle" ? shared : job?.status === "running" ? job : shared;
+
   /** Asks the running job to stop after the command in progress. */
   const cancel = useCallback(async () => {
-    if (job?.status !== "running") return;
-    await postJson(`/api/jobs/${encodeURIComponent(job.id)}/cancel`);
-  }, [job]);
+    if (!running) return;
+    await postJson(`/api/jobs/${encodeURIComponent(running.id)}/cancel`);
+  }, [running]);
 
-  const running = job?.status === "running" ? job : null;
   return { job, running, connection, start, cancel, detach };
 }
