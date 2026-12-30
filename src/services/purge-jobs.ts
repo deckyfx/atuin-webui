@@ -218,7 +218,10 @@ export class PurgeJobs {
           },
         });
         settle(job, before, body);
-        job.distinctLeft = Math.max(pending.length - at - commands.length, 0);
+        // The commands this batch reached, whatever came of them: all of it,
+        // or fewer when a cancel stopped it partway.
+        const reached = body.deleted + body.alreadyGone + body.refused.length;
+        job.distinctLeft = Math.max(pending.length - at - reached, 0);
         job.batches += 1;
         this.emit(job, true);
 

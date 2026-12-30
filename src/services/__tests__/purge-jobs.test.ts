@@ -146,6 +146,8 @@ describe("a purge job", () => {
     expect(job.deleted).toBeGreaterThan(0);
     expect(job.deleted).toBeLessThan(4);
     expect(job.message).toBe(`Stopped after ${job.deleted}.`);
+    // What it did not reach is still counted as left.
+    expect(job.distinctLeft).toBe(4 - job.deleted);
   });
 
   test("ends as cancelled when asked while it is still listing", async () => {

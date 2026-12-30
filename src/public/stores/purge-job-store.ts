@@ -15,6 +15,12 @@ interface PurgeJobStore {
 }
 
 let timer: ReturnType<typeof setTimeout> | null = null;
+/**
+ * Bumped by every write. A poll records the value it started with and is
+ * dropped if it changed meanwhile, so a slow answer (no job, read just before
+ * one started) cannot replace the newer state a page published.
+ */
+let generation = 0;
 
 /**
  * Whether a purge job is running, for every page: the top bar shows it, and
@@ -25,6 +31,7 @@ let timer: ReturnType<typeof setTimeout> | null = null;
 export const usePurgeJobStore = create<PurgeJobStore>((set, get) => ({
   running: null,
   publish(job) {
+    generation++;
     set({ running: job?.status === "running" ? job : null });
   },
   refresh() {
@@ -32,14 +39,27 @@ export const usePurgeJobStore = create<PurgeJobStore>((set, get) => ({
       clearTimeout(timer);
       timer = null;
     }
+    const started = generation;
+    const again = () => {
+      timer = setTimeout(() => get().refresh(), POLL_MS);
+    };
     getJson<{ job: PurgeJobState | null }>("/api/jobs/current")
       .then((body) => {
+        // Superseded by a newer state: not applied, but polling goes on
+        // while a job runs, in case whoever published stops (the Analysis
+        // page is left mid-purge).
+        if (generation !== started) {
+          if (get().running) again();
+          return;
+        }
         get().publish(body.job);
-        if (body.job?.status === "running") timer = setTimeout(() => get().refresh(), POLL_MS);
+        if (body.job?.status === "running") again();
       })
       .catch(() => {
-        // Unknown: leave the last known state; the server still refuses
-        // anything that would run alongside a purge.
+        // Unknown: keep the last known state (the server still refuses
+        // anything that would run alongside a purge), and while it says a
+        // job runs, ask again, so the buttons come back once it ends.
+        if (generation === started && get().running) again();
       });
   },
 }));

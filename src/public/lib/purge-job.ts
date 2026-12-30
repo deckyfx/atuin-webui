@@ -88,8 +88,12 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
     return () => {
       live = false;
       mounted.current = false;
+      const streaming = source.current !== null;
       source.current?.close();
       source.current = null;
+      // Leaving mid-purge: the store goes back to polling, so the top bar and
+      // the other pages' buttons follow the job to its end.
+      if (streaming) usePurgeJobStore.getState().refresh();
     };
   }, [attach]);
 

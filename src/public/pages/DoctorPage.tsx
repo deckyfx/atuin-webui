@@ -52,10 +52,13 @@ const SOURCE: Record<AtuinVersions["client"]["source"], string> = {
 function AtuinVersionsCard({
   versions,
   updating,
+  blockedBy,
   onUpdate,
 }: {
   versions: AtuinVersions;
   updating: boolean;
+  /** Why Update waits (a purge is running), or undefined when it need not. */
+  blockedBy?: string;
   onUpdate: (version: string) => void;
 }) {
   const { client, server, clientBehindServer, keyId } = versions;
@@ -108,7 +111,8 @@ function AtuinVersionsCard({
         <button
           type="button"
           onClick={() => onUpdate(client.latest!)}
-          disabled={updating}
+          disabled={updating || blockedBy !== undefined}
+          title={blockedBy}
           className="inline-flex items-center gap-1.5 rounded-lg border border-brand/40 bg-brand-soft px-3 py-1.5 text-xs font-medium text-brand disabled:opacity-50 hover:brightness-110"
         >
           <ArrowUpCircle size={13} aria-hidden="true" />
@@ -248,7 +252,8 @@ export function DoctorPage() {
       {report?.atuin && (
         <AtuinVersionsCard
           versions={report.atuin}
-          updating={installing || purgeRunning !== null}
+          updating={installing}
+          blockedBy={purgeRunningTitle(purgeRunning)}
           onUpdate={(v) => void updateAtuin(v)}
         />
       )}
