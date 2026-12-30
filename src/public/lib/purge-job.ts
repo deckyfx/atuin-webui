@@ -178,6 +178,27 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
     }
   }, [sharedId, connection, finishedJob, report]);
 
+  // A job that ended between two of the store's reads, never seen running
+  // here (a short one queued behind another): reported from the outcomes
+  // the store keeps. Those that had ended before this page opened are
+  // known from the first read, and never replayed.
+  const recent = usePurgeJobStore((st) => st.recent);
+  const loaded = usePurgeJobStore((st) => st.loaded);
+  const seenEnded = useRef<Set<string> | null>(null);
+  useEffect(() => {
+    if (!loaded) return;
+    if (seenEnded.current === null) {
+      seenEnded.current = new Set(recent.map((j) => j.id));
+      return;
+    }
+    // Oldest first, as they ended.
+    for (const ended of [...recent].reverse()) {
+      if (seenEnded.current.has(ended.id)) continue;
+      seenEnded.current.add(ended.id);
+      report(ended);
+    }
+  }, [recent, loaded, report]);
+
   // Streamed state while a stream is open; the store's polled state otherwise.
   const running = connection === "idle" ? shared : job?.status === "running" ? job : shared;
 

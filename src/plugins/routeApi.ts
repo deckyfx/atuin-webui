@@ -1010,7 +1010,7 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
                     total: t.Integer({ minimum: 1 }),
                     copies: t.String({ pattern: "^[0-9a-f]{64}$" }),
                   }),
-                  { maxItems: 200 }
+                  { maxItems: 10_000 }
                 )
               ),
             }),
