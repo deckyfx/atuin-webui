@@ -1,5 +1,5 @@
-import { describe, expect, test } from "bun:test";
-import { parseHash, queryString, toHash } from "../route-store";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { parseHash, queryString, toHash, useRouteStore } from "../route-store";
 
 describe("parseHash", () => {
   test("reads a section and its sub-route", () => {
@@ -34,5 +34,54 @@ describe("parseHash", () => {
   test("spells an empty query as no query, and equal queries the same", () => {
     expect(toHash("history", [], {})).toBe("#history");
     expect(queryString({ a: "1", b: "x y" })).toBe(queryString({ a: "1", b: "x y" }));
+  });
+});
+
+describe("replaceQuery", () => {
+  const original = (globalThis as { window?: unknown }).window;
+  let writes: string[] = [];
+  let hash = "";
+  let refuse = false;
+  beforeEach(() => {
+    writes = [];
+    refuse = false;
+    hash = "#history";
+    (globalThis as { window?: unknown }).window = {
+      location: {
+        get hash() {
+          return hash;
+        },
+      },
+      history: {
+        replaceState: (_s: unknown, _t: string, url: string) => {
+          if (refuse) throw new Error("SecurityError");
+          writes.push(url);
+          hash = url;
+        },
+      },
+    };
+    useRouteStore.setState({ route: { section: "history", rest: [], query: {} } });
+  });
+  afterEach(() => {
+    (globalThis as { window?: unknown }).window = original;
+  });
+
+  test("rewrites the URL and the route in place", () => {
+    useRouteStore.getState().replaceQuery({ status: "failed" });
+    expect(writes).toEqual(["#history?status=failed"]);
+    expect(useRouteStore.getState().route.query).toEqual({ status: "failed" });
+  });
+
+  test("leaves the URL alone while it already names the next page", () => {
+    hash = "#overview";
+    useRouteStore.getState().replaceQuery({ status: "failed" });
+    expect(writes).toEqual([]);
+    expect(useRouteStore.getState().route.query).toEqual({});
+  });
+
+  test("carries on when the browser refuses the update", () => {
+    refuse = true;
+    expect(() => useRouteStore.getState().replaceQuery({ status: "failed" })).not.toThrow();
+    expect(useRouteStore.getState().route.query).toEqual({});
   });
 });

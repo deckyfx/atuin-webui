@@ -113,7 +113,18 @@ export const useRouteStore = create<RouteState>((set, get) => ({
   replaceQuery: (query) => {
     const { route } = get();
     if (queryString(query) === queryString(route.query)) return;
-    window.history.replaceState(null, "", toHash(route.section, route.rest, query));
+    // Only while the address bar still names this route: during a section
+    // change the hash already names the next one, and writing this route's
+    // query over it would leave the URL on a page no longer shown.
+    const shown = parseHash(window.location.hash);
+    if (shown.section !== route.section || shown.rest.join("/") !== route.rest.join("/")) return;
+    try {
+      window.history.replaceState(null, "", toHash(route.section, route.rest, query));
+    } catch {
+      // A browser refusing the update (too many too fast) keeps the old URL;
+      // the page itself carries on.
+      return;
+    }
     set({ route: { ...route, query } });
   },
 

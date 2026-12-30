@@ -336,8 +336,11 @@ export function HistoryPage() {
   }, [routeQuery]);
 
   // Rewritten in place: a history entry per keystroke would make Back useless.
+  // After a pause, as the list loads: browsers cap history updates (Safari
+  // throws past 100 in 10 seconds), and a held Backspace is one per key.
   useEffect(() => {
-    replaceQuery(filtersToQuery(filters));
+    const t = setTimeout(() => replaceQuery(filtersToQuery(filters)), 300);
+    return () => clearTimeout(t);
   }, [filters, replaceQuery]);
 
   useEffect(() => {
@@ -603,9 +606,11 @@ export function HistoryPage() {
           <option value="suffix">Ends with</option>
           <option value="exact">Exact</option>
         </select>
-        {/* Only the modes a prune rule has: the Custom tab previews it
-            through atuin, so what it shows is what atuin would delete. */}
-        {search.trim() && (match === "contains" || match === "prefix") && (
+        {/* Only what a prune rule can say: the Custom tab previews it through
+            atuin, whose prefix and full-text searches are LIKE patterns with
+            no escape, so `_`, `%` and `*` there would match more than History
+            does. */}
+        {search.trim() && (match === "contains" || match === "prefix") && !/[_%*]/.test(search) && (
           <button
             type="button"
             onClick={() => {
