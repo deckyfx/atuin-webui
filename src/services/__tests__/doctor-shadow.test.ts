@@ -24,11 +24,16 @@ describe("shadowingDataDir", () => {
 
   test("names $HOME/.atuin/data once it exists beside another configured folder", () => {
     mkdirSync(join(home, ".atuin", "data"), { recursive: true });
-    expect(shadowingDataDir(home, configured, null)).toBe(join(home, ".atuin", "data"));
+    expect(shadowingDataDir(home, configured, null)).toEqual({ path: join(home, ".atuin", "data"), source: "home" });
   });
 
-  test("is null when config.toml sets data_dir, which atuin uses over the home folder", () => {
+  test("follows config.toml's data_dir over the home folder: fine when it is the configured one, named when not", () => {
     expect(shadowingDataDir(home, configured, configured)).toBeNull();
+    expect(shadowingDataDir(home, configured, join(home, ".atuin", "data"))).toEqual({
+      path: join(home, ".atuin", "data"),
+      source: "config",
+    });
+    expect(shadowingDataDir(home, configured, "~/elsewhere")).toEqual({ path: join(home, "elsewhere"), source: "config" });
     const configDir = mkdtempSync(join(tmpdir(), "doctor-shadow-config-"));
     try {
       expect(configuredDataDir(configDir)).toBeNull();

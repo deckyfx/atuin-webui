@@ -107,16 +107,27 @@ export function shadowingDataDir(
   home = Bun.env.HOME,
   configured = envConfig.CLIENT_DATA_DIR,
   explicitDataDir = configuredDataDir()
-): string | null {
-  if (!home) return null;
-  // A `data_dir` set in config.toml wins over atuin's default choice, the
-  // home folder included: nothing is shadowed.
-  if (explicitDataDir !== null) return null;
-  const candidate = join(home, ".atuin", "data");
-  if (!existsSync(candidate)) return null;
+): DataDirShadow | null {
+  // What atuin uses: a `data_dir` set in config.toml first, then the home
+  // folder's when it exists, then the one the dashboard points it at.
+  let used: DataDirShadow | null = null;
+  if (explicitDataDir !== null) {
+    const path = home && explicitDataDir.startsWith("~/") ? join(home, explicitDataDir.slice(2)) : explicitDataDir;
+    used = { path, source: "config" };
+  } else if (home && existsSync(join(home, ".atuin", "data"))) {
+    used = { path: join(home, ".atuin", "data"), source: "home" };
+  }
+  if (!used) return null;
   // The same folder by another path (a symlink to the configured one) is
   // not a second store.
-  return canonical(candidate) === canonical(configured) ? null : candidate;
+  return canonical(used.path) === canonical(configured) ? null : used;
+}
+
+/** The data folder atuin uses instead of the configured one, and why. */
+export interface DataDirShadow {
+  path: string;
+  /** `config`: config.toml's data_dir names it; `home`: $HOME/.atuin/data exists. */
+  source: "config" | "home";
 }
 
 /**
@@ -206,9 +217,13 @@ export class Doctor {
         label: "atuin data folder",
         status: "fail",
         detail:
-          `${shadow} exists, and atuin uses it instead of ${envConfig.CLIENT_DATA_DIR}: sync, deletes and purges ` +
-          "act on it while the checks above read the configured one. Something ran atuin here without the " +
-          "dashboard's settings. Move that folder aside (it is usually empty) and restart the dashboard.",
+          shadow.source === "home"
+            ? `${shadow.path} exists, and atuin uses it instead of ${envConfig.CLIENT_DATA_DIR}: sync, deletes and purges ` +
+              "act on it while the checks above read the configured one. Something ran atuin here without the " +
+              "dashboard's settings. Move that folder aside (it is usually empty) and restart the dashboard."
+            : `config.toml sets data_dir to ${shadow.path}, so atuin uses it instead of ${envConfig.CLIENT_DATA_DIR}: ` +
+              "sync, deletes and purges act on it while the checks above read the configured one. Remove data_dir " +
+              "from config.toml, or point the dashboard's data folder at it.",
       });
     }
 
