@@ -99,9 +99,18 @@ function PurgeJobBanner({
   );
 }
 
-/** How long an exact-delete category takes, roughly, at ~2 CLI calls each. */
-function estimateMinutes(distinct: number): number {
-  return Math.max(1, Math.round((distinct * 2 * 0.35) / 60));
+/**
+ * How long an exact-delete purge takes, roughly. It runs on the server, a
+ * few atuin calls per command at 10–20 ms each: measured on a real history
+ * (90 MB history.db, 185 MB records.db), well under a tenth of a second a
+ * command. When the page drove it, uploading every batch was most of the
+ * time.
+ */
+function estimateDuration(distinct: number): string {
+  const seconds = Math.ceil(distinct * 0.1);
+  if (seconds < 60) return "under a minute";
+  const minutes = Math.round(seconds / 60);
+  return `roughly ${minutes} min`;
 }
 
 /**
@@ -453,7 +462,7 @@ export function AnalysisPage() {
                     <p className="text-xs text-warn mt-1.5 inline-flex items-start gap-1.5">
                       <Info size={13} className="shrink-0 mt-0.5" />
                       Removed one command at a time — atuin cannot match this as a
-                      search. Roughly {estimateMinutes(c.count)} min.
+                      search. It runs on the server, {estimateDuration(c.count)}.
                     </p>
                   )}
                   {!c.purgeable && c.why && (
