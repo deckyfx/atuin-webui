@@ -466,7 +466,7 @@ export function AnalysisPage() {
                         Removes {fuzzy.removable.toLocaleString()} commands on every synced
                         machine. There is no undo.
                       </p>
-                      {jobRunning && <QueuedScopeNote />}
+                      <QueuedScopeNote running={jobRunning} />
                       <div className="flex items-center gap-2 mt-3">
                         <button
                           onClick={() => void purgeFuzzy()}
@@ -592,7 +592,7 @@ export function AnalysisPage() {
                     Removes about {confirming.count.toLocaleString()} commands on every
                     synced machine. There is no undo.
                   </p>
-                  {jobRunning && c.mechanism === "exact" && <QueuedScopeNote />}
+                  {c.mechanism === "exact" && <QueuedScopeNote running={jobRunning} />}
                   <div className="flex items-center gap-2 mt-3">
                     <button
                       onClick={() => void purge(c)}

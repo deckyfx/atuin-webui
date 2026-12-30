@@ -384,8 +384,8 @@ delete each command separately (atuin cannot match them as a search), so they
 run as a job inside the dashboard rather than in the page. A job lists what it
 will purge when it starts and deletes only those commands, never one recorded
 later. A queued job lists when it starts, not when you confirmed it: a
-matching command recorded while it waits goes too, and the confirmation says
-so. Each command is re-checked right before its delete: a command a longer one
+matching command recorded while it waits goes too, and every confirmation
+says so (this tab may not know another browser has started a purge). Each command is re-checked right before its delete: a command a longer one
 starts the same way is left out batch by batch, so the job shows progress
 from the first second. The page shows a progress bar and a time estimate,
 and can be closed or reloaded: open Analysis again and it picks the job up

@@ -232,7 +232,7 @@ export function MeasureCard({
             Removes about {current.distinct.toLocaleString()} commands ({cutoff}) on every synced machine. There
             is no undo.
           </p>
-          {jobRunning && <QueuedScopeNote />}
+          <QueuedScopeNote running={jobRunning} />
           {startError && (
             <p role="alert" className="text-xs text-danger mt-2">
               {startError}

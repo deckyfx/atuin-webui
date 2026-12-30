@@ -35,14 +35,18 @@ const STATUS_WORDS: Record<PurgeJobState["status"], string> = {
  * the server; this follows the shared store, so it is current on any page.
  */
 /**
- * Said under a confirmation that queues the purge: it lists what it removes
- * when it starts, so a matching command recorded while it waits goes too.
+ * Said under every confirmation of a purge that may queue: a queued purge
+ * lists what it removes when it starts, so a matching command recorded while
+ * it waits goes too. Shown whether or not this tab knows of a running purge:
+ * another browser may have started one since this tab last looked, and the
+ * server queues behind it all the same.
  */
-export function QueuedScopeNote() {
+export function QueuedScopeNote({ running }: { running: boolean }) {
   return (
     <p className="text-xs text-danger mt-1.5">
-      Another purge is running, so this one waits. It applies the rule when it starts, so a matching command recorded
-      meanwhile goes too, and the count can differ.
+      {running ? "Another purge is running, so this one waits." : "If another purge is running by then, this one waits."}{" "}
+      A purge that waits applies the rule when it starts, so a matching command recorded meanwhile goes too, and the
+      count can differ.
     </p>
   );
 }
