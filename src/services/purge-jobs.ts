@@ -1,5 +1,5 @@
 import { describePurgeStop, purgeStop, type PurgeStop } from "../lib/purge-stop";
-import { HistoryStore } from "../stores/history-store";
+import { HistoryStore, likePatternFits } from "../stores/history-store";
 import { runExactBatch, type ExactBatchAnswer } from "./exact-batch";
 import type { ExactDeleteResult } from "./exact-delete";
 import { describeCutoff, measureOf, refuseCutoff, type MeasureId } from "../lib/measures";
@@ -68,6 +68,12 @@ export interface PurgeJobState {
    * is deleted.
    */
   blocked: number;
+  /**
+   * Listed commands left out because they are too long for the guard to
+   * check (a LIKE pattern has a size limit), so whether one could be removed
+   * alone is unknown.
+   */
+  unchecked: number;
   /** More were eligible than one job lists (LISTING_MAX): running it again takes the rest. */
   truncated: boolean;
   /** Why a stopped job stopped. */
@@ -90,13 +96,19 @@ export interface PurgeJobsOverview {
   job: PurgeJobState | null;
   queue: QueuedPurge[];
   recent: PurgeJobState[];
+  /** The server's clock when this was read (ms): finishedAt is on this clock, not the browser's. */
+  now: number;
 }
 
 /** The most purges that may wait at once. */
 export const QUEUE_MAX = 10;
 
-/** Finished jobs kept for the queue panel. */
-const RECENT_MAX = 5;
+/**
+ * Finished jobs kept for the queue panel: the running one and a full queue
+ * behind it, so a page that reads only after all of them ended still learns
+ * how each one did.
+ */
+const RECENT_MAX = QUEUE_MAX + 1;
 
 /** A spec's guards and label, worked out when it is started or queued. */
 interface Resolved {
@@ -167,6 +179,7 @@ export class PurgeJobs {
       job: this.current(),
       queue: this.queue.map(({ resolved: _resolved, ...item }) => ({ ...item })),
       recent: this.recent.map((job) => ({ ...job })),
+      now: Date.now(),
     };
   }
 
@@ -229,6 +242,7 @@ export class PurgeJobs {
       total: 0,
       distinctLeft: 0,
       blocked: 0,
+      unchecked: 0,
       truncated: false,
       stop: null,
       message: null,
@@ -298,7 +312,9 @@ export class PurgeJobs {
         // Checked now, against the history as it is now: left out rather
         // than refused by the delete, which would stop the job.
         const commands = await HistoryStore.deletableAmong(slice);
-        job.blocked += slice.length - commands.length;
+        const unchecked = slice.filter((c) => !likePatternFits(c)).length;
+        job.unchecked += unchecked;
+        job.blocked += slice.length - commands.length - unchecked;
         if (commands.length === 0) {
           job.distinctLeft = Math.max(pending.length - at - slice.length, 0);
           this.emit(job);
@@ -363,6 +379,9 @@ export class PurgeJobs {
         (job.refused > 0 ? ` ${job.refused.toLocaleString()} refused; the audit log says why.` : "") +
         (job.blocked > 0
           ? ` ${job.blocked.toLocaleString()} left: a longer command starts the same way, so deleting one would take the other too.`
+          : "") +
+        (job.unchecked > 0
+          ? ` ${job.unchecked.toLocaleString()} left: too long to check whether deleting one would take another command too.`
           : "") +
         (job.truncated ? " More were eligible than one purge lists: run it again for the rest." : "");
     } else if (status === "cancelled") {

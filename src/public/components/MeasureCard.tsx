@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useState } from "react";
 import { AlertTriangle, Eye, Info, Trash2, X } from "lucide-react";
 import { Card } from "./Card";
+import { QueuedScopeNote } from "./QueuePanel";
 import { errorMessage, getJson, hasNumber, isAbort } from "../lib/http";
 import { estimateDuration } from "../lib/estimate-duration";
 import { describeCutoff, refuseCutoff, type Measure } from "../../lib/measures";
@@ -231,6 +232,7 @@ export function MeasureCard({
             Removes about {current.distinct.toLocaleString()} commands ({cutoff}) on every synced machine. There
             is no undo.
           </p>
+          {jobRunning && <QueuedScopeNote />}
           {startError && (
             <p role="alert" className="text-xs text-danger mt-2">
               {startError}

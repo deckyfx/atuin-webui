@@ -7,7 +7,7 @@ import { useToastStore, type ToastKind } from "../stores/toast-store";
 import { estimateDuration } from "../lib/estimate-duration";
 import { MeasureCard } from "../components/MeasureCard";
 import { MEASURES } from "../../lib/measures";
-import { QueuePanel } from "../components/QueuePanel";
+import { QueuePanel, QueuedScopeNote } from "../components/QueuePanel";
 import { usePurgeJobStore } from "../stores/purge-job-store";
 
 interface Category {
@@ -466,6 +466,7 @@ export function AnalysisPage() {
                         Removes {fuzzy.removable.toLocaleString()} commands on every synced
                         machine. There is no undo.
                       </p>
+                      {jobRunning && <QueuedScopeNote />}
                       <div className="flex items-center gap-2 mt-3">
                         <button
                           onClick={() => void purgeFuzzy()}
@@ -591,6 +592,7 @@ export function AnalysisPage() {
                     Removes about {confirming.count.toLocaleString()} commands on every
                     synced machine. There is no undo.
                   </p>
+                  {jobRunning && c.mechanism === "exact" && <QueuedScopeNote />}
                   <div className="flex items-center gap-2 mt-3">
                     <button
                       onClick={() => void purge(c)}

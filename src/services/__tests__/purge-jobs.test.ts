@@ -135,6 +135,35 @@ describe("a purge job", () => {
     expect(run.mock.calls.flatMap((c) => [...c[0]])).toEqual(["a", "c", "e"]);
   });
 
+  test("says a command too long to check was left out, not that a longer one protects it", async () => {
+    const huge = "x".repeat(50_000);
+    listing(["a", huge]);
+    // As deletableAmong does: an oversized command cannot be a LIKE pattern.
+    guarding(new Set([huge]));
+    deleting();
+    const jobs = new PurgeJobs();
+    jobs.start({ kind: "category", category: "agent-run" }, "owner");
+    const job = await settled(jobs);
+    expect(job).toMatchObject({ status: "done", deleted: 1, blocked: 0, unchecked: 1 });
+    expect(job.message).toContain("too long to check");
+    expect(job.message).not.toContain("longer command");
+  });
+
+  test("keeps the outcome of the running purge and of every one queued behind it", async () => {
+    listing(["a"]);
+    restore.push(spyOn(HistoryStore, "measuredCandidates").mockResolvedValue([]));
+    deleting(() => false, 20);
+    const jobs = new PurgeJobs();
+    jobs.start({ kind: "category", category: "agent-run" }, "owner");
+    for (let i = 0; i < QUEUE_MAX; i++) jobs.start({ kind: "measure", measure: "length", min: 100 + i }, "owner");
+    for (let i = 0; i < 400 && jobs.overview().recent.length < QUEUE_MAX + 1; i++) await Bun.sleep(5);
+    const { recent, now } = jobs.overview();
+    expect(recent).toHaveLength(QUEUE_MAX + 1);
+    expect(recent.at(-1)!.label).toBe("Agent-run commands");
+    // On the same clock as finishedAt, for a page to tell what ended before it opened.
+    expect(now).toBeGreaterThanOrEqual(recent[0]!.finishedAt!);
+  });
+
   test("checks the guard a batch at a time, right before each batch", async () => {
     listing(many(120));
     const guard = guarding(new Set());

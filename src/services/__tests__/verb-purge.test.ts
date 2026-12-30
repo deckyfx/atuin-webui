@@ -92,6 +92,16 @@ describe("the verb run straight into a separator goes with the verb", () => {
     expect(live(db)).toEqual([]);
   });
 
+  test("a caller that confirmed only a category (no joined forms) leaves them, and the bare copies they start", async () => {
+    // The cd category counts `cd` and `cd /tmp`, never `cd; important`.
+    const db = history(["cd", "cd /tmp", "cd; important"]);
+    const plan = await VerbPurge.plan(["cd"], db, { joined: false });
+    expect(plan.get("cd")).toEqual({ count: 0 });
+    const [result] = await VerbPurge.runAll(["cd"], { db, bare: plan });
+    expect(result).toMatchObject({ ok: true, removed: 1, bareKept: 1 });
+    expect(live(db)).toEqual(["cd", "cd; important"]);
+  });
+
   test("a longer word still keeps the bare verb, though the separator forms go", async () => {
     const db = history(["ls", "ls|less", "ls -la", "lsof"]);
     expect(await VerbPurge.preview("ls", db)).toMatchObject({ total: 2, bare: 0, bareKept: 1, joined: 1 });

@@ -34,6 +34,19 @@ const STATUS_WORDS: Record<PurgeJobState["status"], string> = {
  * be taken off), and how the latest ones ended. Purges run one at a time on
  * the server; this follows the shared store, so it is current on any page.
  */
+/**
+ * Said under a confirmation that queues the purge: it lists what it removes
+ * when it starts, so a matching command recorded while it waits goes too.
+ */
+export function QueuedScopeNote() {
+  return (
+    <p className="text-xs text-danger mt-1.5">
+      Another purge is running, so this one waits. It applies the rule when it starts, so a matching command recorded
+      meanwhile goes too, and the count can differ.
+    </p>
+  );
+}
+
 export function QueuePanel() {
   const running = usePurgeJobStore((s) => s.running);
   const queue = usePurgeJobStore((s) => s.queue);

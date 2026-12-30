@@ -383,7 +383,9 @@ Multi-line, Long commands, Chained commands and the near-duplicate cleanup
 delete each command separately (atuin cannot match them as a search), so they
 run as a job inside the dashboard rather than in the page. A job lists what it
 will purge when it starts and deletes only those commands, never one recorded
-later, re-checking each right before its delete: a command a longer one
+later. A queued job lists when it starts, not when you confirmed it: a
+matching command recorded while it waits goes too, and the confirmation says
+so. Each command is re-checked right before its delete: a command a longer one
 starts the same way is left out batch by batch, so the job shows progress
 from the first second. The page shows a progress bar and a time estimate,
 and can be closed or reloaded: open Analysis again and it picks the job up
@@ -404,7 +406,8 @@ carries on from what is left.
 those at least N characters long (100 or more), one line or many; Chained
 commands hold at least N `&&`. A slider or a number box sets N, the card
 counts what it takes and samples the commands just over it, and the purge
-removes exactly what that cut-off counted.
+applies that cut-off. It can remove fewer than counted: the check before each
+delete leaves some out (see above), and one purge lists at most 100,000.
 
 **Analysis counts each category by its own rule.** Categories overlap: a
 heredoc an agent ran is Agent-run and Multi-line both. Each card's number is

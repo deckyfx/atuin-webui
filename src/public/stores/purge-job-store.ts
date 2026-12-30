@@ -19,6 +19,11 @@ interface PurgeJobStore {
   recent: PurgeJobState[];
   /** Whether a read has answered yet: until then `queue` and `recent` are only empty, not known to be. */
   loaded: boolean;
+  /**
+   * The server's clock minus this browser's (ms), as of the last read: what
+   * turns a browser time into the server's, which `finishedAt` is on.
+   */
+  clockOffset: number;
   /** Records a job's state, from the page streaming it or from {@link refresh}. */
   publish(job: PurgeJobState | null): void;
   /**
@@ -55,6 +60,7 @@ export const usePurgeJobStore = create<PurgeJobStore>((set, get) => ({
   queue: [],
   recent: [],
   loaded: false,
+  clockOffset: 0,
   publish(job) {
     generation++;
     if (job && job.status !== "running") {
@@ -82,7 +88,12 @@ export const usePurgeJobStore = create<PurgeJobStore>((set, get) => ({
         // The queue and outcomes come only from here (a stream carries the
         // running job alone), so a streamed state arriving meanwhile does not
         // make them stale.
-        set({ queue: body.queue ?? [], recent: body.recent ?? [], loaded: true });
+        set({
+          queue: body.queue ?? [],
+          recent: body.recent ?? [],
+          loaded: true,
+          ...(typeof body.now === "number" ? { clockOffset: body.now - Date.now() } : {}),
+        });
         // Superseded by a newer state: the running job is not applied, but
         // polling goes on while a job runs, in case whoever published stops
         // (the Analysis page is left mid-purge).

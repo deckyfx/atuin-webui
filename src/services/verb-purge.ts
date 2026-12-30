@@ -62,11 +62,13 @@ export interface BareDecision {
  * The bare and separator halves of a verb as they stand: which forms go,
  * which stay, and whether the bare copies can go once those forms are gone.
  */
-async function verbScope(name: string, db: HistoryDb) {
+async function verbScope(name: string, db: HistoryDb, withJoined = true) {
   const bare = await ExactDelete.bareVerbScope(name, db);
   const forms = await ExactDelete.joinedForms(name, db);
-  const going = forms.filter((f) => !f.blocked);
-  const staying = forms.filter((f) => f.blocked);
+  // Without them (a caller that confirmed a scope not listing them), every
+  // form stays, and so do the bare copies it starts.
+  const going = withJoined ? forms.filter((f) => !f.blocked) : [];
+  const staying = withJoined ? forms.filter((f) => f.blocked) : forms;
   // A form that stays is still the start of the bare verb's delete.
   const removable = bare.overmatches === 0 && staying.length === 0 ? bare.matched : 0;
   return {
@@ -143,13 +145,21 @@ export class VerbPurge {
    * a per-verb decision would then delete a bare `ls` the preview said would
    * stay -- or not, depending only on the order the verbs were picked in.
    *
+   * `joined: false` leaves the separator forms (`ls;`) out, for a caller
+   * whose confirmed scope never listed them (an Analysis category counts
+   * `ls` and `ls …`, not `ls; rm x`): they stay, and keep the bare copies.
+   *
    * @throws HistoryUnavailableError when history.db cannot be opened.
    */
-  static async plan(verbs: readonly string[], db: HistoryDb = getHistoryDb()): Promise<Map<string, BareDecision>> {
+  static async plan(
+    verbs: readonly string[],
+    db: HistoryDb = getHistoryDb(),
+    options: { joined?: boolean } = {}
+  ): Promise<Map<string, BareDecision>> {
     const plan = new Map<string, BareDecision>();
     for (const verb of verbs) {
       const name = verb.trim();
-      const { removable: count, joined } = await verbScope(name, db);
+      const { removable: count, joined } = await verbScope(name, db, options.joined ?? true);
       const forms = joined.length > 0 ? { joined } : {};
       plan.set(name, count > 0 ? { count, copies: await ExactDelete.exactCopies(name, db), ...forms } : { count: 0, ...forms });
     }

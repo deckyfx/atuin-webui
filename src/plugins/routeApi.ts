@@ -954,7 +954,9 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         // with nothing left pending in the log.
         getHistoryDb();
       } else {
-        bare = await VerbPurge.plan(body.verbs);
+        // Analysis confirmed a category, whose count and sample never list
+        // the separator forms (`cd; rm x`): those stay out of this purge.
+        bare = await VerbPurge.plan(body.verbs, getHistoryDb(), { joined: false });
       }
 
       // Sequential: each delete appends to the record store, and concurrent
