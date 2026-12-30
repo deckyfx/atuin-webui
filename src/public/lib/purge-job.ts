@@ -25,6 +25,13 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
   const source = useRef<EventSource | null>(null);
   const finished = useRef(onFinish);
   finished.current = onFinish;
+  /** Jobs already reported: a job's end comes by its stream or by polling, and is reported once. */
+  const reported = useRef(new Set<string>());
+  const report = useCallback((state: PurgeJobState) => {
+    if (reported.current.has(state.id)) return;
+    reported.current.add(state.id);
+    finished.current(state);
+  }, []);
   /** False once the page using this has gone: nothing attaches after that. */
   const mounted = useRef(true);
   /** The job the open stream belongs to; null with no stream. */
@@ -56,7 +63,7 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
             attachedId.current = null;
           }
           setConnection("idle");
-          finished.current(state);
+          report(state);
         }
       });
       events.onerror = () => {
@@ -75,7 +82,7 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
         }
       };
     },
-    []
+    [report]
   );
 
   // A reloaded page attaches to the job still running, if there is one.
@@ -141,23 +148,19 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
     [attach]
   );
 
-  // A job followed by polling (its stream closed for good) that ends: read how,
-  // so the page can say so as it does for a streamed one.
+  // A job followed by polling (its stream closed for good) that ends: the
+  // store kept its outcome, reported as for a streamed one.
   const polledId = useRef<string | null>(null);
+  const finishedJob = usePurgeJobStore((st) => st.finished);
   useEffect(() => {
     const was = polledId.current;
     polledId.current = connection === "idle" ? sharedId : null;
     if (was === null || sharedId === was || connection !== "idle") return;
-    getJson<{ job: PurgeJobState | null }>("/api/jobs/current")
-      .then((body) => {
-        if (!mounted.current || body.job?.id !== was || body.job.status === "running") return;
-        setJob(body.job);
-        finished.current(body.job);
-      })
-      .catch(() => {
-        // Unknown: the banner is gone either way; the page reloads its data on the next purge.
-      });
-  }, [sharedId, connection]);
+    if (finishedJob?.id === was) {
+      setJob(finishedJob);
+      report(finishedJob);
+    }
+  }, [sharedId, connection, finishedJob, report]);
 
   // Streamed state while a stream is open; the store's polled state otherwise.
   const running = connection === "idle" ? shared : job?.status === "running" ? job : shared;

@@ -8,6 +8,8 @@ const POLL_MS = 3_000;
 interface PurgeJobStore {
   /** The purge job running on the server, as far as this tab knows; null when none. */
   running: PurgeJobState | null;
+  /** The last job seen to finish, with its outcome: what a page following it by polling reports. */
+  finished: PurgeJobState | null;
   /** Records a job's state, from the page streaming it or from {@link refresh}. */
   publish(job: PurgeJobState | null): void;
   /**
@@ -40,9 +42,11 @@ let refreshes = 0;
  */
 export const usePurgeJobStore = create<PurgeJobStore>((set, get) => ({
   running: null,
+  finished: null,
   publish(job) {
     generation++;
-    set({ running: job?.status === "running" ? job : null });
+    if (job && job.status !== "running") set({ running: null, finished: job });
+    else set({ running: job });
   },
   refresh(retries = 0) {
     if (timer) {
