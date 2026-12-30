@@ -51,11 +51,34 @@ describe("the Agent-run category", () => {
     expect(await countOf(history(), "agent-run")).toBe(5);
   });
 
-  test("the counts still add up to the history", async () => {
-    const result = await HistoryStore.categorise(history());
-    const sum = result.categories.reduce((n, c) => n + c.count, 0) + result.remaining;
-    expect(sum).toBe(result.total);
+  test("each category counts its own rule's rows, overlaps included and reported", async () => {
+    const db = history();
+    const result = await HistoryStore.categorise(db);
     expect(result.total).toBe(9);
+    // Every count is what its rule matches on its own: what its sample shows
+    // and its purge reaches, whatever an earlier category also claims.
+    for (const c of HistoryStore.categories(db)) {
+      const [own] = db.all<{ n: number }>(
+        sql.raw(`select count(*) as n from history where deleted_at is null and (${c.predicate})`)
+      );
+      const counted = result.categories.find((r) => r.id === c.id)!;
+      expect(counted.count).toBe(own?.n ?? 0);
+      expect(counted.overlap).toBeLessThanOrEqual(counted.count);
+    }
+    // The first category overlaps nothing before it.
+    expect(result.categories[0]!.overlap).toBe(0);
+  });
+
+  test("remaining is the rows no category matches", async () => {
+    const db = history();
+    const result = await HistoryStore.categorise(db);
+    const matchedAny = HistoryStore.categories(db)
+      .map((c) => `(${c.predicate})`)
+      .join(" or ");
+    const [none] = db.all<{ n: number }>(
+      sql.raw(`select count(*) as n from history where deleted_at is null and not coalesce(${matchedAny}, 0)`)
+    );
+    expect(result.remaining).toBe(none?.n ?? 0);
   });
 
   test("commandsIn offers agent-only commands and never a mixed one", async () => {

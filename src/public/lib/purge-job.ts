@@ -1,0 +1,108 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { PurgeJobSpec, PurgeJobState } from "../../services/purge-jobs";
+import { getJson, postJson } from "./http";
+
+export type { PurgeJobSpec, PurgeJobState };
+
+/** Whether the page is receiving a job's progress. */
+export type JobConnection = "idle" | "live" | "reconnecting";
+
+/**
+ * Follows the server-side purge job (services/purge-jobs).
+ *
+ * The page starts a job and listens to its Server-Sent Events; the purge
+ * itself runs on the server, so a dropped connection or a reload only pauses
+ * the display. EventSource reconnects by itself, and every connection opens
+ * with the job's full state. On mount it attaches to a job already running,
+ * so a reloaded page picks up where it was.
+ *
+ * @param onFinish Called once when a job this page was following finishes.
+ */
+export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
+  const [job, setJob] = useState<PurgeJobState | null>(null);
+  const [connection, setConnection] = useState<JobConnection>("idle");
+  const source = useRef<EventSource | null>(null);
+  const finished = useRef(onFinish);
+  finished.current = onFinish;
+
+  const detach = useCallback(() => {
+    source.current?.close();
+    source.current = null;
+    setConnection("idle");
+  }, []);
+
+  const attach = useCallback(
+    (id: string) => {
+      source.current?.close();
+      const events = new EventSource(`/api/jobs/${encodeURIComponent(id)}/events`);
+      source.current = events;
+      setConnection("live");
+      events.addEventListener("state", (e) => {
+        const state = JSON.parse((e as MessageEvent<string>).data) as PurgeJobState;
+        setJob(state);
+        setConnection("live");
+        if (state.status !== "running") {
+          events.close();
+          if (source.current === events) source.current = null;
+          setConnection("idle");
+          finished.current(state);
+        }
+      });
+      events.onerror = () => {
+        if (events.readyState === EventSource.CLOSED) {
+          // Not retried: the server answered that this job is gone (it ended
+          // before a restart). Read what is current instead.
+          if (source.current === events) source.current = null;
+          setConnection("idle");
+          getJson<{ job: PurgeJobState | null }>("/api/jobs/current")
+            .then((body) => setJob(body.job?.id === id ? body.job : null))
+            .catch(() => setJob(null));
+        } else {
+          setConnection("reconnecting");
+        }
+      };
+    },
+    []
+  );
+
+  // A reloaded page attaches to the job still running, if there is one.
+  useEffect(() => {
+    let live = true;
+    getJson<{ job: PurgeJobState | null }>("/api/jobs/current")
+      .then((body) => {
+        if (!live || body.job?.status !== "running") return;
+        setJob(body.job);
+        attach(body.job.id);
+      })
+      .catch(() => {
+        // No job information: the page works as without one.
+      });
+    return () => {
+      live = false;
+      source.current?.close();
+      source.current = null;
+    };
+  }, [attach]);
+
+  /** Starts a purge and follows it. Rejects with the server's reason, such as another job running. */
+  const start = useCallback(
+    async (spec: PurgeJobSpec) => {
+      const body = await postJson<{ job: PurgeJobState }>("/api/jobs", spec, {
+        expect: (v) => typeof (v as { job?: { id?: unknown } })?.job?.id === "string",
+      });
+      setJob(body.job);
+      attach(body.job.id);
+      return body.job;
+    },
+    [attach]
+  );
+
+  /** Asks the running job to stop after the command in progress. */
+  const cancel = useCallback(async () => {
+    if (job?.status !== "running") return;
+    await postJson(`/api/jobs/${encodeURIComponent(job.id)}/cancel`);
+  }, [job]);
+
+  const running = job?.status === "running" ? job : null;
+  return { job, running, connection, start, cancel, detach };
+}

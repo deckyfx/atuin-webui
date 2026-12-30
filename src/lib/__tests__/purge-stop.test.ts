@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { describePurgeStop, purgeStop } from "../AnalysisPage";
+import { describePurgeStop, purgeStop } from "../purge-stop";
 
 describe("purge loop progress", () => {
   test("a round where every command was refused stops as refused", () => {

@@ -258,17 +258,30 @@ export class ExactDelete {
        * person's copy typed then is outside what the delete reaches.
        */
       atuinAuthor?: string;
+      /** Called with each command's outcome as soon as it is known: live progress. */
+      onResult?: (result: ExactDeleteResult) => void;
+      /**
+       * Checked before each command: true ends the batch there, between two
+       * commands, never during a delete. The results then cover only the
+       * commands that were processed.
+       */
+      shouldStop?: () => boolean;
     } = {}
   ): Promise<{ results: ExactDeleteResult[]; removedRows: number }> {
     const results: ExactDeleteResult[] = [];
     let removedRows = 0;
+    const record = (result: ExactDeleteResult) => {
+      results.push(result);
+      options.onResult?.(result);
+    };
 
     for (const command of commands) {
+      if (options.shouldStop?.()) break;
       let scope: ExactScope;
       try {
         scope = await this.scope(command, options.db);
       } catch (err) {
-        results.push({
+        record({
           command,
           ok: false,
           removed: 0,
@@ -278,7 +291,7 @@ export class ExactDelete {
       }
 
       if (scope.overmatches > 0) {
-        results.push({
+        record({
           command,
           ok: false,
           removed: 0,
@@ -295,7 +308,7 @@ export class ExactDelete {
 
       const confirmed = options.expected?.get(command);
       if (confirmed !== undefined && confirmed !== scope.matched) {
-        results.push({
+        record({
           command,
           ok: false,
           removed: 0,
@@ -308,14 +321,14 @@ export class ExactDelete {
       if (scope.matched === 0) {
         // Already gone. Running the CLI would delete nothing that was
         // checked, and possibly something that arrived since.
-        results.push({ command, ok: true, removed: 0 });
+        record({ command, ok: true, removed: 0 });
         continue;
       }
 
       if (options.everyCopy !== undefined) {
         const refusal = await this.copiesBreaking(command, options.everyCopy, options.db);
         if (refusal) {
-          results.push({ command, ok: false, removed: 0, message: refusal });
+          record({ command, ok: false, removed: 0, message: refusal });
           continue;
         }
       }
@@ -342,7 +355,7 @@ export class ExactDelete {
       try {
         cliIds = await AtuinCli.previewDeleteIds(rule);
       } catch (err) {
-        results.push({
+        record({
           command,
           ok: false,
           removed: 0,
@@ -360,7 +373,7 @@ export class ExactDelete {
       try {
         exactNow = await this.exactIds(command, options.db);
       } catch (err) {
-        results.push({
+        record({
           command,
           ok: false,
           removed: 0,
@@ -369,7 +382,7 @@ export class ExactDelete {
         continue;
       }
       if (cliIds.some((id) => !exactNow.has(id))) {
-        results.push({
+        record({
           command,
           ok: false,
           removed: 0,
@@ -383,13 +396,13 @@ export class ExactDelete {
         // while atuin was previewing must still stop it.
         const refusal = await this.copiesBreaking(command, options.everyCopy, options.db);
         if (refusal) {
-          results.push({ command, ok: false, removed: 0, message: refusal });
+          record({ command, ok: false, removed: 0, message: refusal });
           continue;
         }
       }
       const confirmedCopies = options.confirmedCopies?.get(command);
       if (confirmedCopies !== undefined && copiesFingerprint(exactNow) !== confirmedCopies) {
-        results.push({
+        record({
           command,
           ok: false,
           removed: 0,
@@ -401,7 +414,7 @@ export class ExactDelete {
       if (exactNow.size !== scope.matched) {
         // Drift, not configuration: the count check below would otherwise
         // blame config.toml for a copy that arrived (or left) meanwhile.
-        results.push({
+        record({
           command,
           ok: false,
           removed: 0,
@@ -412,7 +425,7 @@ export class ExactDelete {
       }
       const cliMatched = cliIds.length;
       if (cliMatched !== scope.matched) {
-        results.push({
+        record({
           command,
           ok: false,
           removed: 0,
@@ -442,7 +455,7 @@ export class ExactDelete {
           } catch {
             still = null;
           }
-          results.push(
+          record(
             still === 0
               ? { command, ok: true, removed: 0, message: "Already gone: atuin found nothing to delete." }
               : {
@@ -458,7 +471,7 @@ export class ExactDelete {
         } else if (res.ok) {
           const removed = scope.matched;
           removedRows += removed;
-          results.push({
+          record({
             command,
             ok: true,
             removed,
@@ -467,7 +480,7 @@ export class ExactDelete {
           // Not "nothing removed": atuin repeats its delete passes until one
           // finds nothing (see above), and a timeout, kill or late non-zero
           // exit can land after a pass has finished, on every synced machine.
-          results.push(
+          record(
             await this.unknownOutcome(
               command,
               scope.matched,
@@ -480,7 +493,7 @@ export class ExactDelete {
         // deleteMatching is written not to throw; if it ever does, the CLI
         // may or may not have run. Same uncertainty as a failed run, and the
         // batch continues so the deletions already done stay in the results.
-        results.push(
+        record(
           await this.unknownOutcome(
             command,
             scope.matched,

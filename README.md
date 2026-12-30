@@ -370,6 +370,22 @@ recent enough to record authors, and is hidden otherwise; an atuin whose
 `search` has no `--author` makes the purge refuse each command rather than
 delete without the filter.
 
+**Purges that go one command at a time run on the server.** Agent-run,
+Multi-line and the near-duplicate cleanup delete each command separately (atuin
+cannot match them as a search), so they run as a job inside the dashboard
+rather than in the page. The page shows its progress live and can be closed
+or reloaded: open Analysis again and it picks the job up where it is. Stop
+ends it after the command in progress. One purge runs at a time, and other
+deletes wait for it. A dashboard restart ends a running purge; what it
+finished is in the audit log, one entry per 50 commands, and starting again
+carries on from what is left.
+
+**Analysis counts each category by its own rule.** Categories overlap: a
+heredoc an agent ran is Agent-run and Multi-line both. Each card's number is
+what its sample shows and its purge removes, and says how many of those
+rows a group above also holds. The composition bar counts each command
+once, in the order of the cards.
+
 **The server database is metadata only.** Command text on the server is
 end-to-end encrypted, so the admin pages show accounts, sessions and record
 counts, never commands. The file is opened read-write but never created:

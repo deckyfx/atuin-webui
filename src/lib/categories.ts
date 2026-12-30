@@ -132,8 +132,8 @@ export const CATEGORIES: Category[] = [
       "the like). Only commands no human ever typed: one you also ran yourself " +
       "is left out, because deleting a command removes every copy of it.",
     cost:
-      "Little — you never typed these. Overlaps Agent scratchpad: its rows are " +
-      "counted there, not here, but purging this removes them too.",
+      "Little — you never typed these. Overlaps Agent scratchpad and Multi-line " +
+      "scripts: purging this removes the agent's commands there too.",
     predicate: ({ agentBasis }) => (agentBasis === null ? null : agentOnlyPredicate(agentBasis)),
     copyPredicate: ({ agentBasis }) => (agentBasis === null ? null : agentPredicate(agentBasis)),
     // agentPredicate mirrors atuin's apply_author_filter, which `$all-agent`
@@ -145,8 +145,9 @@ export const CATEGORIES: Category[] = [
     id: "multiline",
     label: "Multi-line scripts",
     description:
-      "Heredocs and pasted scripts — `python3 - <<'EOF'` and similar. Nearly " +
-      "all are unique, so they fill the history without ever being recalled.",
+      "Heredocs and pasted scripts — `python3 - <<'EOF'` and similar — whoever " +
+      "ran them. Nearly all are unique, so they fill the history without ever " +
+      "being recalled. An agent's are in the agent groups as well.",
     cost:
       "Some: a long script you want back is exactly the kind of thing history " +
       "is for. Check the sample before purging.",

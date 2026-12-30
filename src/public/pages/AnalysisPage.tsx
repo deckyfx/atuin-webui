@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { ChartPie, Trash2, Eye, AlertTriangle, X, Info } from "lucide-react";
+import { ChartPie, Trash2, Eye, AlertTriangle, X, Info, Loader2, WifiOff } from "lucide-react";
 import { Card, Skeleton } from "../components/Card";
 import { getJson, postJson, errorMessage, hasNumber } from "../lib/http";
+import { usePurgeJob, type JobConnection, type PurgeJobState } from "../lib/purge-job";
 import { useToastStore, type ToastKind } from "../stores/toast-store";
 
 interface Category {
@@ -9,7 +10,10 @@ interface Category {
   label: string;
   description: string;
   cost: string;
+  /** Rows its own rule matches: what its sample shows and its purge reaches. */
   count: number;
+  /** Of those, rows an earlier category also matches. */
+  overlap: number;
   purgeable: boolean;
   why?: string;
   mechanism: "rule" | "verbs" | "dedup" | "exact" | "none";
@@ -28,78 +32,65 @@ interface Analysis {
   categories: Category[];
 }
 
-/** What /api/history/delete-batch answers when not every command was refused. */
-/** Why a purge loop stopped early; see {@link purgeStop}. */
-type PurgeStop = "refused" | "uncertain" | "changed" | "repeated";
-
-interface BatchBody {
-  deleted?: number;
-  alreadyGone?: number;
-  outcomeUnknown?: boolean;
-  refused?: Array<{ command: string; message?: string; outcomeUnknown?: boolean; scopeChanged?: boolean }>;
+/** The toast a finished purge job ends with. */
+function jobToast(job: PurgeJobState): { kind: ToastKind; text: string } {
+  const text = job.message ?? `${job.label}: ${job.status}.`;
+  if (job.status === "done") return { kind: "success", text };
+  if (job.status === "failed") return { kind: "error", text };
+  if (job.status === "stopped" && (job.stop === "refused" || job.stop === "uncertain")) return { kind: "error", text };
+  return { kind: "info", text };
 }
 
 /**
- * Why a purge loop must stop after a round, or null to carry on.
- *
- * - "refused": no progress at all. "Already gone" counts as progress, since
- *   those commands have left history.
- * - "uncertain": atuin failed partway through a delete, so some entries may
- *   be gone and the counts shown when the purge was confirmed no longer
- *   describe what is on disk. The next batch is not submitted unseen.
- * - "changed": a command's scope moved between its checks (a sync landed)
- *   and it was skipped untouched. Nothing failed, but what the purge was
- *   confirmed against has changed, so it stops for a fresh look too.
- * - "repeated": the server handed back the batch it just processed. Not a
- *   refusal: the commands may have been deleted and recorded again since
- *   (the producers read live rows), and such a round's deletions count. It is
- *   the backstop against looping forever on a batch that keeps coming back,
- *   since the near-duplicate purge has no Stop button.
+ * The running purge job: what it is doing, how far it got, and Stop. Shown at
+ * the top of the page, whichever purge started it, so a reloaded page shows
+ * it too. The purge runs on the server; a lost connection only pauses this.
  */
-export function purgeStop(
-  body: BatchBody,
-  batch: readonly string[],
-  previous: readonly string[] | null
-): PurgeStop | null {
-  if (!body.deleted && !body.alreadyGone) return "refused";
-  const refused = body.refused ?? [];
-  if (body.outcomeUnknown === true || refused.some((r) => r.outcomeUnknown === true)) return "uncertain";
-  if (refused.some((r) => r.scopeChanged === true)) return "changed";
-  const repeated =
-    previous !== null && previous.length === batch.length && previous.every((c, i) => c === batch[i]);
-  return repeated ? "repeated" : null;
-}
-
-/**
- * The toast for a purge loop that stopped, given everything it removed
- * (`removed`, including the last round) and the size of the last batch.
- */
-export function describePurgeStop(
-  stop: PurgeStop,
-  removed: number,
-  batchSize: number,
-  noun: string
-): { kind: ToastKind; text: string } {
-  const after = `Stopped after ${removed.toLocaleString()}`;
-  switch (stop) {
-    case "refused":
-      return { kind: "error", text: `${after}: ${batchSize} ${noun} could not be removed.` };
-    case "uncertain":
-      return {
-        kind: "error",
-        text: `${after}: atuin failed partway through a delete and may have removed more. Review the counts before purging again.`,
-      };
-    case "changed":
-      return {
-        kind: "info",
-        text: `${after}: some ${noun} changed while being checked and were left alone. Review the counts before purging again.`,
-      };
-    case "repeated":
-      return {
-        kind: "info",
-        text: `${after}: the same ${noun} came back after being deleted, so they are still being recorded.`,
-      };
-  }
+function PurgeJobBanner({
+  job,
+  connection,
+  onStop,
+}: {
+  job: PurgeJobState;
+  connection: JobConnection;
+  onStop: () => void;
+}) {
+  const [stopping, setStopping] = useState(false);
+  const left = job.distinctLeft;
+  return (
+    <div role="status" aria-live="polite" className="rounded-xl border border-line bg-raised p-4 flex items-start justify-between gap-4">
+      <div className="min-w-0 text-sm">
+        <p className="font-medium text-ink inline-flex items-center gap-2">
+          <Loader2 size={14} className="animate-spin text-ink-muted" aria-hidden="true" />
+          Purging {job.label}
+        </p>
+        <p className="text-xs text-ink-muted mt-1">
+          {job.deleted.toLocaleString()} removed ({job.removedRows.toLocaleString()} entries)
+          {job.alreadyGone > 0 && ` · ${job.alreadyGone.toLocaleString()} already gone`}
+          {job.refused > 0 && ` · ${job.refused.toLocaleString()} refused`}
+          {left !== null && ` · about ${left.toLocaleString()} distinct left`}
+        </p>
+        {connection === "reconnecting" && (
+          <p className="text-xs text-warn mt-1 inline-flex items-center gap-1.5">
+            <WifiOff size={13} aria-hidden="true" />
+            Connection lost, reconnecting. The purge carries on on the server.
+          </p>
+        )}
+      </div>
+      <button
+        type="button"
+        onClick={() => {
+          setStopping(true);
+          onStop();
+        }}
+        disabled={stopping}
+        className="shrink-0 inline-flex items-center gap-1 rounded-lg border border-line px-2.5 py-1.5 text-xs text-ink-muted hover:text-ink hover:bg-hover disabled:opacity-50"
+      >
+        <X size={13} aria-hidden="true" />
+        {stopping ? "Stopping…" : "Stop"}
+      </button>
+    </div>
+  );
 }
 
 /** How long an exact-delete category takes, roughly, at ~2 CLI calls each. */
@@ -121,10 +112,8 @@ export function AnalysisPage() {
   const [sample, setSample] = useState<{ id: string; lines: string[] } | null>(null);
   const [confirming, setConfirming] = useState<{ id: string; count: number } | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const [progress, setProgress] = useState<string | null>(null);
   const push = useToastStore((s) => s.push);
   const seq = useRef(0);
-  const cancelRef = useRef(false);
 
   // Near-duplicates are computed on demand: the pass is ~1.5s over the whole
   // history, which is fine for a button and wrong for a page load.
@@ -150,6 +139,17 @@ export function AnalysisPage() {
 
   useEffect(load, [load]);
 
+  // Exact-delete purges (category and near-duplicate) run as a job on the
+  // server; see lib/purge-job.
+  const purgeJob = usePurgeJob((job) => {
+    const toast = jobToast(job);
+    push(toast.kind, toast.text);
+    setFuzzy(null);
+    setFuzzyConfirm(false);
+    load();
+  });
+  const jobRunning = purgeJob.running !== null;
+
   async function showSample(id: string) {
     setSample(null);
     try {
@@ -163,11 +163,8 @@ export function AnalysisPage() {
   /** Runs the purge the server said this category supports. */
   async function purge(c: Category) {
     setBusy(c.id);
-    setProgress(null);
     try {
       let removed = 0;
-      // Set when the loop ends early; the toast there says how, so no success follows.
-      let halted = false;
 
       if (c.mechanism === "dedup") {
         const pre = await getJson<{ removable: number; fingerprint: string }>(
@@ -191,61 +188,22 @@ export function AnalysisPage() {
         await postJson("/api/prune/execute", plan.purge.rule);
         removed = c.count;
       } else if (c.mechanism === "exact") {
-        // Deleted in batches of distinct commands: atuin cannot match "is
-        // multi-line", so each command goes individually.
-        // The category goes along, so the server re-checks its per-copy rule
-        // (Agent-run: no copy a person typed) right before each delete.
-        ({ removed, halted } = await exactLoop(
-          `/api/history/analysis/${c.id}/commands?limit=50`,
-          "/api/history/delete-batch",
-          c.id
-        ));
+        // One command at a time (atuin cannot match "is multi-line"), so it
+        // runs as a job on the server, which re-checks the category's
+        // per-copy rule right before each delete. Its banner and toast take
+        // it from here.
+        await purgeJob.start({ kind: "category", category: c.id });
+        setConfirming(null);
+        return;
       }
 
-      if (!halted) push("success", `Removed ${removed.toLocaleString()} from ${c.label}.`);
+      push("success", `Removed ${removed.toLocaleString()} from ${c.label}.`);
       setConfirming(null);
       load();
     } catch (err) {
       push("error", errorMessage(err, "Purge failed."));
     } finally {
       setBusy(null);
-      setProgress(null);
-    }
-  }
-
-  /**
-   * Fetches a batch of commands from `listUrl` and posts it to `deleteUrl`
-   * until none are left, Stop is pressed, or purgeStop says to stop.
-   * Smaller batches than the cap: progress is only visible between requests,
-   * and a 200-command batch left the UI silent for minutes.
-   */
-  async function exactLoop(
-    listUrl: string,
-    deleteUrl: string,
-    category: string
-  ): Promise<{ removed: number; halted: boolean }> {
-    cancelRef.current = false;
-    let removed = 0;
-    let previous: string[] | null = null;
-    for (;;) {
-      if (cancelRef.current) {
-        push("info", `Stopped after ${removed.toLocaleString()}.`);
-        return { removed, halted: true };
-      }
-      const batch = await getJson<{ commands: string[]; distinct: number }>(listUrl);
-      if (batch.commands.length === 0) return { removed, halted: false };
-      setProgress(`${removed.toLocaleString()} removed · ${batch.distinct.toLocaleString()} distinct left`);
-      const body = await postJson<BatchBody>(deleteUrl, { commands: batch.commands, category });
-      removed += body.deleted ?? 0;
-      // Every command in the batch refused means the remainder cannot be
-      // removed either — stop rather than re-fetch the same head forever.
-      const stop = purgeStop(body, batch.commands, previous);
-      if (stop) {
-        const toast = describePurgeStop(stop, removed, batch.commands.length, "commands");
-        push(toast.kind, toast.text);
-        return { removed, halted: true };
-      }
-      previous = batch.commands;
     }
   }
 
@@ -268,42 +226,13 @@ export function AnalysisPage() {
     }
   }
 
+  /** Removes the near-duplicates at the scanned threshold, as a job on the server. */
   async function purgeFuzzy() {
-    setFuzzyBusy(true);
     try {
-      let removed = 0;
-      let stopped: { kind: ToastKind; text: string } | null = null;
-      let previous: string[] | null = null;
-      for (;;) {
-        const batch = await getJson<{ commands: string[] }>(
-          `/api/history/near-duplicates/commands?threshold=${threshold}`
-        );
-        if (batch.commands.length === 0) break;
-        const body = await postJson<BatchBody>("/api/history/delete-batch", {
-          commands: batch.commands,
-        });
-        removed += body.deleted ?? 0;
-        const stop = purgeStop(body, batch.commands, previous);
-        if (stop) {
-          stopped = describePurgeStop(stop, removed, batch.commands.length, "near-duplicates");
-          break;
-        }
-        previous = batch.commands;
-      }
-      // A stalled purge is reported as one, as the category purge does:
-      // "Removed 0 near-duplicates." read as a success.
-      if (stopped) {
-        push(stopped.kind, stopped.text);
-      } else {
-        push("success", `Removed ${removed.toLocaleString()} near-duplicates.`);
-      }
-      setFuzzy(null);
+      await purgeJob.start({ kind: "near-duplicates", threshold });
       setFuzzyConfirm(false);
-      load();
     } catch (err) {
       push("error", errorMessage(err, "Purge failed."));
-    } finally {
-      setFuzzyBusy(false);
     }
   }
 
@@ -323,6 +252,16 @@ export function AnalysisPage() {
         </p>
       </header>
 
+      {purgeJob.running && (
+        <PurgeJobBanner
+          job={purgeJob.running}
+          connection={purgeJob.connection}
+          onStop={() => {
+            purgeJob.cancel().catch((err: unknown) => push("error", errorMessage(err, "Could not stop the purge.")));
+          }}
+        />
+      )}
+
       {loadError && (
         <p role="alert" className="text-danger text-sm bg-danger-soft border border-danger/30 rounded-lg px-4 py-3">
           {loadError}
@@ -335,11 +274,13 @@ export function AnalysisPage() {
         <>
           <Card title="Composition" sub="Each command is counted once, in the order below">
             <div className="flex h-3 rounded-full overflow-hidden bg-hover mb-4">
+              {/* Stacked, so each row once: a category's rows minus those an
+                  earlier one already claimed. The cards show the full counts. */}
               {analysis.categories.map((c, i) => (
                 <span
                   key={c.id}
-                  title={`${c.label}: ${c.count.toLocaleString()}`}
-                  style={{ width: `${pct(c.count)}%`, backgroundColor: `var(--c-series-${(i % 3) + 1})` }}
+                  title={`${c.label}: ${(c.count - c.overlap).toLocaleString()}`}
+                  style={{ width: `${pct(c.count - c.overlap)}%`, backgroundColor: `var(--c-series-${(i % 3) + 1})` }}
                 />
               ))}
               <span style={{ width: `${pct(analysis.remaining)}%` }} className="bg-brand/40" />
@@ -351,7 +292,7 @@ export function AnalysisPage() {
                     className="h-2 w-2 rounded-sm"
                     style={{ backgroundColor: `var(--c-series-${(i % 3) + 1})` }}
                   />
-                  {c.label} {pct(c.count).toFixed(1)}%
+                  {c.label} {pct(c.count - c.overlap).toFixed(1)}%
                 </span>
               ))}
               <span className="inline-flex items-center gap-1.5">
@@ -443,10 +384,10 @@ export function AnalysisPage() {
                       <div className="flex items-center gap-2 mt-3">
                         <button
                           onClick={() => void purgeFuzzy()}
-                          disabled={fuzzyBusy}
+                          disabled={fuzzyBusy || jobRunning}
                           className="rounded-lg bg-danger px-3 py-1.5 text-xs font-medium text-surface disabled:opacity-50"
                         >
-                          {fuzzyBusy ? "Removing…" : "Yes, purge"}
+                          Yes, purge
                         </button>
                         <button
                           onClick={() => setFuzzyConfirm(false)}
@@ -461,7 +402,7 @@ export function AnalysisPage() {
                   ) : (
                     <button
                       onClick={() => setFuzzyConfirm(true)}
-                      disabled={fuzzyBusy}
+                      disabled={fuzzyBusy || jobRunning}
                       className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-danger/40 bg-danger-soft px-3 py-1.5 text-xs font-medium text-danger disabled:opacity-50 hover:brightness-110"
                     >
                       <Trash2 size={13} />
@@ -482,6 +423,11 @@ export function AnalysisPage() {
                       — {c.count.toLocaleString()} ({pct(c.count).toFixed(1)}%)
                     </span>
                   </h2>
+                  {c.overlap > 0 && (
+                    <p className="text-xs text-ink-subtle mt-0.5">
+                      Includes {c.overlap.toLocaleString()} also in a group above; purging either removes them.
+                    </p>
+                  )}
                   <p className="text-xs text-ink-muted mt-1">{c.description}</p>
                   <p className="text-xs text-ink-subtle mt-1.5">
                     <span className="font-medium">What you lose:</span> {c.cost}
@@ -512,7 +458,7 @@ export function AnalysisPage() {
                   {c.purgeable && c.count > 0 && (
                     <button
                       onClick={() => setConfirming({ id: c.id, count: c.count })}
-                      disabled={busy !== null}
+                      disabled={busy !== null || jobRunning}
                       className="inline-flex items-center gap-1.5 rounded-lg border border-danger/40 bg-danger-soft px-2.5 py-1.5 text-xs font-medium text-danger disabled:opacity-50 hover:brightness-110"
                     >
                       <Trash2 size={13} />
@@ -543,26 +489,21 @@ export function AnalysisPage() {
                     Removes about {confirming.count.toLocaleString()} commands on every
                     synced machine. There is no undo.
                   </p>
-                  {progress && <p className="text-xs text-ink-muted mt-2">{progress}</p>}
                   <div className="flex items-center gap-2 mt-3">
                     <button
                       onClick={() => void purge(c)}
-                      disabled={busy !== null}
+                      disabled={busy !== null || jobRunning}
                       className="rounded-lg bg-danger px-3 py-1.5 text-xs font-medium text-surface disabled:opacity-50"
                     >
                       {busy === c.id ? "Removing…" : "Yes, purge"}
                     </button>
                     <button
-                      onClick={() => {
-                        // Mid-run this stops the loop after the current batch;
-                        // before it starts it just closes the confirmation.
-                        if (busy === c.id) cancelRef.current = true;
-                        else setConfirming(null);
-                      }}
-                      className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs text-ink-muted hover:text-ink"
+                      onClick={() => setConfirming(null)}
+                      disabled={busy === c.id}
+                      className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs text-ink-muted hover:text-ink disabled:opacity-50"
                     >
                       <X size={13} />
-                      {busy === c.id ? "Stop" : "Cancel"}
+                      Cancel
                     </button>
                   </div>
                 </div>

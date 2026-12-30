@@ -258,40 +258,42 @@ export class HistoryStore {
    * history. Each row is assigned to the first category it matches, in the
    * order they are declared, so the numbers add up.
    */
+  /**
+   * How many rows each category's rule matches, and the rows in none.
+   *
+   * Each category is counted by its own rule, so its count is what its
+   * sample shows and its purge reaches. Categories overlap: an agent's
+   * heredoc is Agent-run and Multi-line both. `overlap` says how many of a
+   * category's rows an earlier category also matches, so the page can say
+   * so; counting each row once, in the first category that matched, made a
+   * card's number smaller than what purging it would remove.
+   */
   static async categorise(db: HistoryDb = getHistoryDb()): Promise<{
     total: number;
-    categories: Array<{ id: string; count: number }>;
+    categories: Array<{ id: string; count: number; overlap: number }>;
     remaining: number;
   }> {
     const shown = this.categories(db);
+    // CASE rather than the bare predicate, so a NULL (say, exit = 130 on a
+    // row with no exit code) counts as no match. A predicate with an
+    // uncorrelated `command in (select ...)` (agent-run) is evaluated once
+    // for the statement, not per row.
+    const matches = (i: number) => `(case when ${shown[i]!.predicate} then 1 else 0 end)`;
+    const anyBefore = (i: number) =>
+      i === 0 ? "0" : `(case ${shown.slice(0, i).map((c) => `when ${c.predicate} then 1`).join(" ")} else 0 end)`;
+    const columns = shown.flatMap((_, i) => [
+      `sum(${matches(i)}) as c${i}`,
+      `sum(${matches(i)} * ${anyBefore(i)}) as o${i}`,
+    ]);
+    const inNone = `sum(case ${shown.map((c) => `when ${c.predicate} then 0`).join(" ")} else 1 end) as remaining`;
 
-    // CASE assigns each row exactly once, in declaration order. A predicate
-    // with an uncorrelated `command in (select ...)` (agent-run) is
-    // evaluated once for the statement, not per row.
-    const branches = shown.map(
-      (c, i) => sql.raw(`when ${c.predicate} then ${i}`)
+    const [row] = db.all<Record<string, number | null>>(
+      sql.raw(`select count(*) as total, ${[...columns, inNone].join(", ")} from history where deleted_at is null`)
     );
-    const bucket = sql.join(
-      [sql.raw("case"), ...branches, sql.raw(`else ${shown.length} end`)],
-      sql.raw(" ")
-    );
-
-    const rows = await db
-      .select({ bucket: sql<number>`${bucket}`, count: count() })
-      .from(clientHistory)
-      .where(this.liveOnly())
-      .groupBy(sql`1`);
-
-    const byBucket = new Map(rows.map((r) => [Number(r.bucket), r.count]));
-    const categories = shown.map((c, i) => ({
-      id: c.id,
-      count: byBucket.get(i) ?? 0,
-    }));
-
     return {
-      total: rows.reduce((n, r) => n + r.count, 0),
-      categories,
-      remaining: byBucket.get(shown.length) ?? 0,
+      total: row?.total ?? 0,
+      categories: shown.map((c, i) => ({ id: c.id, count: row?.[`c${i}`] ?? 0, overlap: row?.[`o${i}`] ?? 0 })),
+      remaining: row?.remaining ?? 0,
     };
   }
 
