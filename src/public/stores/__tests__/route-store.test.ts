@@ -72,8 +72,10 @@ describe("replaceQuery", () => {
     expect(useRouteStore.getState().route.query).toEqual({ status: "failed" });
   });
 
-  test("leaves the URL alone while it already names the next page", () => {
+  test("leaves the URL alone while it already names the next page or filters", () => {
     hash = "#overview";
+    useRouteStore.getState().replaceQuery({ status: "failed" });
+    hash = "#history?status=unknown";
     useRouteStore.getState().replaceQuery({ status: "failed" });
     expect(writes).toEqual([]);
     expect(useRouteStore.getState().route.query).toEqual({});

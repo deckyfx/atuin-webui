@@ -113,11 +113,11 @@ export const useRouteStore = create<RouteState>((set, get) => ({
   replaceQuery: (query) => {
     const { route } = get();
     if (queryString(query) === queryString(route.query)) return;
-    // Only while the address bar still names this route: during a section
-    // change the hash already names the next one, and writing this route's
-    // query over it would leave the URL on a page no longer shown.
-    const shown = parseHash(window.location.hash);
-    if (shown.section !== route.section || shown.rest.join("/") !== route.rest.join("/")) return;
+    // Only while the address bar still shows this route exactly, query
+    // included: a link followed a moment ago (its hashchange not yet handled)
+    // already names the next page or the next filters, and a write here
+    // would put the URL back on what is no longer shown.
+    if (window.location.hash !== toHash(route.section, route.rest, route.query)) return;
     try {
       window.history.replaceState(null, "", toHash(route.section, route.rest, query));
     } catch {
