@@ -373,17 +373,22 @@ delete without the filter.
 **Purges that go one command at a time run on the server.** Agent-run,
 Multi-line and the near-duplicate cleanup delete each command separately (atuin
 cannot match them as a search), so they run as a job inside the dashboard
-rather than in the page. The page shows its progress live and can be closed
+rather than in the page. A job lists what it will purge when it starts and
+deletes only those commands, never one recorded later, re-checking each
+right before its delete. The page shows its progress live and can be closed
 or reloaded: open Analysis again and it picks the job up where it is. Stop
 ends it after the command in progress. One purge runs at a time, and other
-deletes wait for it. A dashboard restart ends a running purge; what it
-finished is in the audit log, one entry per 50 commands, and starting again
+deletes (and sync, and updating atuin) wait for it. The audit log gets one
+entry per 50 commands, completed as each batch finishes. A dashboard restart
+ends a running purge; the entry for the batch it was in stays pending, and
+its sample lists the commands that batch was working through. Starting again
 carries on from what is left.
 
 **Analysis counts each category by its own rule.** Categories overlap: a
 heredoc an agent ran is Agent-run and Multi-line both. Each card's number is
-what its sample shows and its purge removes, and says how many of those
-rows a group above also holds. The composition bar counts each command
+the category's scope, the rows its sample is drawn from and its purge works
+on, and says how many of those rows a group above also holds. A purge can
+remove fewer: a command a longer one starts the same way stays (see above). The composition bar counts each command
 once, in the order of the cards.
 
 **The server database is metadata only.** Command text on the server is

@@ -272,7 +272,13 @@ export class ExactDelete {
     let removedRows = 0;
     const record = (result: ExactDeleteResult) => {
       results.push(result);
-      options.onResult?.(result);
+      // Progress reporting must never turn into a second result for the
+      // command, or keep the batch from finishing and being audited.
+      try {
+        options.onResult?.(result);
+      } catch {
+        // Ignored: the result is recorded either way.
+      }
     };
 
     for (const command of commands) {

@@ -20,6 +20,7 @@ import {
 import { highlightSegments } from "../lib/highlight";
 import { TableRegion } from "../components/TableRegion";
 import { SessionContext } from "../components/SessionContext";
+import { purgeRunningTitle, usePurgeRunning } from "../stores/purge-job-store";
 
 interface HistoryRow {
   id: string;
@@ -279,6 +280,8 @@ export function HistoryPage() {
   /** A date field the API cannot take; see dateBounds. */
   const [rangeError, setRangeError] = useState<{ field: "from" | "to"; message: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  /** A purge job holds atuin: deleting waits for it (the server answers 409 meanwhile). */
+  const purgeRunning = usePurgeRunning();
   const push = useToastStore((s) => s.push);
   const limit = 50;
 
@@ -694,7 +697,8 @@ export function HistoryPage() {
           {!confirming ? (
             <button
               onClick={() => void previewBatch()}
-              disabled={selected.size > MAX_BATCH}
+              disabled={selected.size > MAX_BATCH || purgeRunning !== null}
+              title={purgeRunningTitle(purgeRunning)}
               className="inline-flex items-center gap-1.5 rounded-lg border border-danger/40 bg-danger-soft px-3 py-1.5 text-xs font-medium text-danger hover:brightness-110 disabled:opacity-50 disabled:hover:brightness-100"
             >
               <Trash2 size={13} />
@@ -714,7 +718,8 @@ export function HistoryPage() {
               </span>
               <button
                 onClick={deleteSelected}
-                disabled={busy}
+                disabled={busy || purgeRunning !== null}
+                title={purgeRunningTitle(purgeRunning)}
                 className="rounded-lg bg-danger px-3 py-1.5 text-xs font-medium text-surface disabled:opacity-50"
               >
                 {busy ? "Deleting…" : "Yes, delete"}

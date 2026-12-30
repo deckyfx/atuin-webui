@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { PurgeJobSpec, PurgeJobState } from "../../services/purge-jobs";
 import { getJson, postJson } from "./http";
+import { usePurgeJobStore } from "../stores/purge-job-store";
 
 export type { PurgeJobSpec, PurgeJobState };
 
@@ -24,6 +25,8 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
   const source = useRef<EventSource | null>(null);
   const finished = useRef(onFinish);
   finished.current = onFinish;
+  /** False once the page using this has gone: nothing attaches after that. */
+  const mounted = useRef(true);
 
   const detach = useCallback(() => {
     source.current?.close();
@@ -40,6 +43,8 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
       events.addEventListener("state", (e) => {
         const state = JSON.parse((e as MessageEvent<string>).data) as PurgeJobState;
         setJob(state);
+        // Every page's buttons follow it too.
+        usePurgeJobStore.getState().publish(state);
         setConnection("live");
         if (state.status !== "running") {
           events.close();
@@ -67,10 +72,13 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
 
   // A reloaded page attaches to the job still running, if there is one.
   useEffect(() => {
+    mounted.current = true;
     let live = true;
     getJson<{ job: PurgeJobState | null }>("/api/jobs/current")
       .then((body) => {
-        if (!live || body.job?.status !== "running") return;
+        // Not if this page attached to a job of its own meanwhile (start()):
+        // the older answer would replace it.
+        if (!live || source.current !== null || body.job?.status !== "running") return;
         setJob(body.job);
         attach(body.job.id);
       })
@@ -79,6 +87,7 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
       });
     return () => {
       live = false;
+      mounted.current = false;
       source.current?.close();
       source.current = null;
     };
@@ -90,6 +99,10 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
       const body = await postJson<{ job: PurgeJobState }>("/api/jobs", spec, {
         expect: (v) => typeof (v as { job?: { id?: unknown } })?.job?.id === "string",
       });
+      // The page may have gone while the request was out: the job runs on,
+      // unwatched by it.
+      usePurgeJobStore.getState().publish(body.job);
+      if (!mounted.current) return body.job;
       setJob(body.job);
       attach(body.job.id);
       return body.job;

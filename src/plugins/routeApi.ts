@@ -180,11 +180,19 @@ function jobEvents(id: string, request: Request): Response | null {
   });
 }
 
-/** The answer a delete gets while a purge job holds the history. */
+/**
+ * The answer anything that writes to atuin's history, or replaces or logs in
+ * its binary, gets while a purge job is running: 409, so it is never run
+ * alongside the job's deletes. The pages also disable those buttons then;
+ * this is what holds for a stale page, another tab or an API key.
+ */
 function waitForJob(set: Context["set"]): { message: string } | undefined {
   if (!purgeJobs.busy) return undefined;
+  const job = purgeJobs.current();
   set.status = 409;
-  return { message: "A purge is running. Wait for it to finish, or stop it, then try again." };
+  return {
+    message: `A purge of ${job?.label ?? "the history"} is running. Wait for it to finish, or stop it on the Analysis page, then try again.`,
+  };
 }
 
 /** {@link runExactBatch} as a route's answer: its status on the response. */
@@ -249,6 +257,9 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .post(
     "/setup/login",
     async ({ body, request, set }) => {
+      // Nothing else touches atuin while a purge job runs: see waitForJob.
+      const busy = waitForJob(set);
+      if (busy) return busy;
       // Refuse while already bootstrapped: leaving this open would let anyone
       // who can reach the dashboard re-point the client at another account.
       if (readClientMeta().loggedIn) {
@@ -283,6 +294,9 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .post(
     "/doctor/install-atuin",
     async ({ body, set }) => {
+      // Nothing else touches atuin while a purge job runs: see waitForJob.
+      const busy = waitForJob(set);
+      if (busy) return busy;
       const steps: string[] = [];
       try {
         const result = await installAtuin(body?.version, (p) =>
@@ -308,6 +322,9 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .post(
     "/doctor/update-atuin",
     async ({ body, set, auth }) => {
+      // Nothing else touches atuin while a purge job runs: see waitForJob.
+      const busy = waitForJob(set);
+      if (busy) return busy;
       const auditId = await AuditStore.begin({
         action: "atuin-update",
         profile: envConfig.PROFILE,
@@ -486,6 +503,9 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .post(
     "/history/delete-exact",
     async ({ body, set, auth }) => {
+      // Nothing else touches atuin while a purge job runs: see waitForJob.
+      const busy = waitForJob(set);
+      if (busy) return busy;
       // Counted before the delete: `matchedCount` records how many entries
       // went, and 1 was the number of *commands* asked for, not the number of
       // rows removed.
@@ -772,6 +792,9 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .post(
     "/prune/execute",
     async ({ body, set, auth }) => {
+      // Nothing else touches atuin while a purge job runs: see waitForJob.
+      const busy = waitForJob(set);
+      if (busy) return busy;
       const rule = body as SearchRule;
       if (!rule.query.trim()) {
         // An empty query matches everything; require an explicit rule.
@@ -849,6 +872,9 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .post(
     "/prune/execute-verbs",
     async ({ body, set, auth }) => {
+      // Nothing else touches atuin while a purge job runs: see waitForJob.
+      const busy = waitForJob(set);
+      if (busy) return busy;
       // The bare half of each verb is decided before anything is deleted:
       // as the preview the caller confirmed said (Batch Prune sends it),
       // else as it stands now for the whole batch (Analysis). Either way an
@@ -938,6 +964,9 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .post(
     "/dedup",
     async ({ body, set, auth }) => {
+      // Nothing else touches atuin while a purge job runs: see waitForJob.
+      const busy = waitForJob(set);
+      if (busy) return busy;
       // Revalidated against what the caller actually saw: history keeps
       // arriving, and dedup run against a newer database would delete entries
       // that were never previewed.
@@ -1113,6 +1142,9 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
     { params: t.Object({ id: t.Integer({ minimum: 1 }) }) }
   )
   .post("/sync", async ({ set }) => {
+      // Nothing else touches atuin while a purge job runs: see waitForJob.
+      const busy = waitForJob(set);
+      if (busy) return busy;
     const res = await AtuinCli.sync();
     if (!res.ok) {
       set.status = 502;

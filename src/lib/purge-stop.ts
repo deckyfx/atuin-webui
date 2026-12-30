@@ -37,10 +37,12 @@ export function purgeStop(
   batch: readonly string[],
   previous: readonly string[] | null
 ): PurgeStop | null {
-  if (!body.deleted && !body.alreadyGone) return "refused";
+  // The specific reasons first: a round with no progress can still be one
+  // atuin may have half done, and that warning must not be lost.
   const refused = body.refused ?? [];
   if (body.outcomeUnknown === true || refused.some((r) => r.outcomeUnknown === true)) return "uncertain";
   if (refused.some((r) => r.scopeChanged === true)) return "changed";
+  if (!body.deleted && !body.alreadyGone) return "refused";
   const repeated =
     previous !== null && previous.length === batch.length && previous.every((c, i) => c === batch[i]);
   return repeated ? "repeated" : null;

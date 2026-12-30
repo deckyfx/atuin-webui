@@ -1,10 +1,11 @@
 import React, { useEffect, useState } from "react";
-import { RefreshCw, Sun, Moon, ShieldAlert, Database } from "lucide-react";
+import { RefreshCw, Sun, Moon, ShieldAlert, Database, Loader2 } from "lucide-react";
 import { useThemeStore } from "../stores/theme-store";
 import { useToastStore } from "../stores/toast-store";
 import { postJson, errorMessage } from "../lib/http";
 import { useStatusStore } from "../stores/status-store";
 import { NavDrawer } from "./NavDrawer";
+import { purgeRunningTitle, usePurgeJobStore, usePurgeRunning } from "../stores/purge-job-store";
 
 /**
  * Two-state colour scheme toggle: "follow the OS" or "the other one".
@@ -49,10 +50,22 @@ export function TopRibbon() {
   const statusFailed = useStatusStore((s) => s.failed);
   const loadStatus = useStatusStore((s) => s.load);
   const [syncing, setSyncing] = useState(false);
+  const purgeRunning = usePurgeRunning();
 
   // The ribbon is mounted on every page, so it owns the one status request;
   // the brand header reads the version from the same response.
   useEffect(() => loadStatus(), [loadStatus]);
+
+  // Whether a purge job is running, for every page's buttons: read once
+  // here, again when the tab comes back to the front, and polled while one
+  // runs (stores/purge-job-store).
+  useEffect(() => {
+    const refresh = usePurgeJobStore.getState().refresh;
+    refresh();
+    const onFocus = () => refresh();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, []);
 
   async function sync() {
     setSyncing(true);
@@ -103,9 +116,23 @@ export function TopRibbon() {
 
       <div className="flex-1" />
 
+      {purgeRunning && (
+        <a
+          href="#analysis"
+          className="flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1.5 text-xs text-ink-muted hover:text-ink hover:bg-hover"
+          title="Open Analysis to follow or stop it"
+        >
+          <Loader2 size={13} className="motion-safe:animate-spin" aria-hidden="true" />
+          Purging {purgeRunning.label}
+          {purgeRunning.total > 0 &&
+            ` · ${(purgeRunning.total - purgeRunning.distinctLeft).toLocaleString()}/${purgeRunning.total.toLocaleString()}`}
+        </a>
+      )}
+
       <button
         onClick={sync}
-        disabled={syncing}
+        disabled={syncing || purgeRunning !== null}
+        title={purgeRunningTitle(purgeRunning)}
         className="flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1.5 text-xs font-medium text-ink-muted hover:text-ink hover:bg-hover disabled:opacity-50"
       >
         <RefreshCw size={13} className={syncing ? "motion-safe:animate-spin" : undefined} />

@@ -14,10 +14,13 @@ import type { ExactDeleteResult } from "./exact-delete";
  * the data is; the page starts a job and follows its progress, and can
  * attach again after a refresh.
  *
- * Nothing about what may be deleted changes. Each batch goes through
- * runExactBatch, the same guarded and audited path /history/delete-batch
- * uses (with the category's per-copy rule and atuin author filter), and the
- * job stops for the same reasons the page's loop did (purgeStop).
+ * Nothing about what may be deleted changes. A job lists what it will purge
+ * once, when it starts: the commands the confirmation described, and never
+ * one recorded later. It then works through that list in batches, each
+ * through runExactBatch, the same guarded and audited path
+ * /history/delete-batch uses (with the category's per-copy rule and atuin
+ * author filter, every command re-checked right before its delete), and
+ * stops for the same reasons the page's loop did (purgeStop).
  *
  * One job at a time: every delete appends to atuin's record store, and
  * concurrent writers would contend on the same sqlite file. Jobs live in
@@ -51,12 +54,16 @@ export interface PurgeJobState {
   /** Commands the guards refused; see the audit log for each reason. */
   refused: number;
   batches: number;
+  /** Commands the job listed when it started: all it will go through. */
+  total: number;
+  /** Of those, how many it has not reached yet. */
+  distinctLeft: number;
   /**
-   * Distinct commands left in the category: counted when each batch is
-   * listed, then down as each command goes. Null when not known
-   * (near-duplicates).
+   * Commands in the category it left out from the start because they cannot
+   * be removed one at a time (a longer command starts the same way, and
+   * atuin's delete would take it too). 0 for near-duplicates.
    */
-  distinctLeft: number | null;
+  blocked: number;
   /** Why a stopped job stopped. */
   stop: PurgeStop | null;
   /** The outcome in words, once finished. */
@@ -65,6 +72,9 @@ export interface PurgeJobState {
 
 /** Commands per batch: the page's own size, and one audit entry each. */
 export const PURGE_BATCH = 50;
+
+/** The most commands one job lists; far beyond any real category. */
+const LISTING_MAX = 100_000;
 
 /** Live updates go out at most this often; status changes always do. */
 const EMIT_EVERY_MS = 200;
@@ -131,7 +141,9 @@ export class PurgeJobs {
       alreadyGone: 0,
       refused: 0,
       batches: 0,
-      distinctLeft: null,
+      total: 0,
+      distinctLeft: 0,
+      blocked: 0,
       stop: null,
       message: null,
     };
@@ -164,18 +176,23 @@ export class PurgeJobs {
   }
 
   private async run(job: PurgeJobState, guard: { everyCopy?: string; atuinAuthor?: string }): Promise<void> {
-    let previous: string[] | null = null;
     try {
-      for (;;) {
-        if (this.cancelled) return this.finish(job, "cancelled");
+      // Listed once: the job goes through what was there when it started,
+      // so a command recorded meanwhile is never deleted unseen.
+      const listed =
+        job.spec.kind === "category"
+          ? await HistoryStore.commandsIn(job.spec.category, LISTING_MAX)
+          : { commands: await HistoryStore.nearDuplicateRemovals(job.spec.threshold, LISTING_MAX), distinct: null };
+      if (this.cancelled) return this.finish(job, "cancelled");
+      const pending = listed.commands;
+      job.total = pending.length;
+      job.distinctLeft = pending.length;
+      job.blocked = listed.distinct === null ? 0 : Math.max(listed.distinct - pending.length, 0);
+      this.emit(job, true);
 
-        const batch =
-          job.spec.kind === "category"
-            ? await HistoryStore.commandsIn(job.spec.category, PURGE_BATCH)
-            : { commands: await HistoryStore.nearDuplicateRemovals(job.spec.threshold, PURGE_BATCH), distinct: null };
-        if (batch.commands.length === 0) return this.finish(job, "done");
-        job.distinctLeft = batch.distinct;
-        this.emit(job, true);
+      for (let at = 0; at < pending.length; at += PURGE_BATCH) {
+        if (this.cancelled) return this.finish(job, "cancelled");
+        const commands = pending.slice(at, at + PURGE_BATCH);
 
         // Counted live as each command finishes, then replaced by the
         // batch's own tally, which is what the audit log records.
@@ -185,11 +202,11 @@ export class PurgeJobs {
           action: "delete-batch",
           rule: {
             mode: "exact",
-            requested: batch.commands.length,
+            requested: commands.length,
             ...(job.spec.kind === "category" ? { category: job.spec.category } : { nearDuplicates: job.spec.threshold }),
             job: job.id,
           },
-          commands: batch.commands,
+          commands,
           run: {
             ...(guard.everyCopy !== undefined ? { everyCopy: guard.everyCopy } : {}),
             ...(guard.atuinAuthor !== undefined ? { atuinAuthor: guard.atuinAuthor } : {}),
@@ -201,19 +218,21 @@ export class PurgeJobs {
           },
         });
         settle(job, before, body);
+        job.distinctLeft = Math.max(pending.length - at - commands.length, 0);
         job.batches += 1;
         this.emit(job, true);
 
         // A cancel mid-batch leaves part of it unprocessed: say so as a
         // cancel, not as one of purgeStop's reasons.
         if (this.cancelled) return this.finish(job, "cancelled");
-        const stop = purgeStop(body, batch.commands, previous);
+        // No "repeated": each batch is a new slice of the listing.
+        const stop = purgeStop(body, commands, null);
         if (stop) {
           job.stop = stop;
-          return this.finish(job, "stopped", batch.commands.length);
+          return this.finish(job, "stopped", commands.length);
         }
-        previous = batch.commands;
       }
+      return this.finish(job, "done");
     } catch (err) {
       job.message = `The purge failed: ${err instanceof Error ? err.message : String(err)}`;
       this.finish(job, "failed");
@@ -225,7 +244,12 @@ export class PurgeJobs {
     job.finishedAt = Date.now();
     const removed = job.deleted.toLocaleString();
     if (status === "done") {
-      job.message = `Removed ${removed} commands (${job.removedRows.toLocaleString()} entries) from ${job.label}.`;
+      job.message =
+        `Removed ${removed} commands (${job.removedRows.toLocaleString()} entries) from ${job.label}.` +
+        (job.refused > 0 ? ` ${job.refused.toLocaleString()} refused; the audit log says why.` : "") +
+        (job.blocked > 0
+          ? ` ${job.blocked.toLocaleString()} left: a longer command starts the same way, so deleting one would take the other too.`
+          : "");
     } else if (status === "cancelled") {
       job.message = `Stopped after ${removed}.`;
     } else if (status === "stopped" && job.stop) {
@@ -242,7 +266,15 @@ export class PurgeJobs {
       this.pending = null;
       this.lastEmit = Date.now();
       const state = { ...job };
-      for (const listener of this.listeners) listener(state);
+      for (const listener of this.listeners) {
+        // A listener is a connection that can fail at any moment; that must
+        // never reach the delete reporting progress (onResult).
+        try {
+          listener(state);
+        } catch {
+          this.listeners.delete(listener);
+        }
+      }
     };
     if (force) {
       if (this.pending) clearTimeout(this.pending);
@@ -258,16 +290,13 @@ export class PurgeJobs {
 
 /** Counts one command's outcome as it happens. */
 function tally(job: PurgeJobState, result: ExactDeleteResult): void {
-  if (!result.ok) {
-    job.refused += 1;
-    return;
-  }
-  if (result.removed > 0) {
+  if (!result.ok) job.refused += 1;
+  else if (result.removed > 0) {
     job.deleted += 1;
     job.removedRows += result.removed;
   } else job.alreadyGone += 1;
-  // Gone either way: one fewer left in the category.
-  if (job.distinctLeft !== null) job.distinctLeft = Math.max(job.distinctLeft - 1, 0);
+  // Reached, whatever the outcome: one fewer to go through.
+  job.distinctLeft = Math.max(job.distinctLeft - 1, 0);
 }
 
 /** Replaces a batch's live counts with its own tally. */

@@ -5,6 +5,8 @@ import * as auth from "../../services/auth";
 import { ExactDelete, type ExactDeleteResult } from "../../services/exact-delete";
 import { purgeJobs } from "../../services/purge-jobs";
 import { AuditStore } from "../../stores/audit-store";
+import { AtuinCli } from "../../services/atuin-cli";
+import * as atuinBinary from "../../services/atuin-binary";
 import { HistoryStore } from "../../stores/history-store";
 import type { ResolvedCategory } from "../../lib/categories";
 
@@ -26,18 +28,14 @@ const MULTILINE: ResolvedCategory = {
 };
 
 let restore: Array<{ mockRestore(): void }> = [];
-let batches: string[][] = [];
 beforeEach(() => {
-  batches = [["one", "two"], ["three"]];
   restore = [
     spyOn(auth, "isAuthorised").mockReturnValue(true),
     spyOn(AuditStore, "begin").mockResolvedValue(1),
     spyOn(AuditStore, "complete").mockResolvedValue(undefined),
     spyOn(HistoryStore, "categories").mockReturnValue([MULTILINE]),
-    spyOn(HistoryStore, "commandsIn").mockImplementation(async () => {
-      const commands = batches.shift() ?? [];
-      return { commands, distinct: commands.length };
-    }),
+    // Listed once per job.
+    spyOn(HistoryStore, "commandsIn").mockResolvedValue({ commands: ["one", "two", "three"], distinct: 3 }),
     // A slow delete, so a test can act while the job is running.
     spyOn(ExactDelete, "run").mockImplementation(async (commands, options) => {
       const results: ExactDeleteResult[] = [];
@@ -114,5 +112,39 @@ describe("purge job routes", () => {
     expect((await call("/api/jobs", json("POST", { kind: "near-duplicates", threshold: 0.2 }))).status).toBe(422);
     expect((await call("/api/jobs", json("POST", { kind: "everything" }))).status).toBe(422);
     expect((await call("/api/jobs", json("POST", { kind: "category", category: "nope" }))).status).toBe(404);
+  });
+
+  test("hold everything else that writes to atuin while a job runs", async () => {
+    // Inert whatever happens: no atuin process is started and nothing is
+    // downloaded, even if a route were to slip past its check.
+    const inert = [
+      spyOn(AtuinCli as unknown as { run: () => Promise<unknown> }, "run").mockResolvedValue({
+        ok: false,
+        stdout: "",
+        stderr: "stubbed",
+        exitCode: 1,
+      }),
+      spyOn(atuinBinary, "installAtuin").mockRejectedValue(new Error("stubbed")),
+      // A job "running", without one racing the requests.
+      spyOn(purgeJobs, "busy", "get").mockReturnValue(true),
+    ];
+    try {
+      const routes: Array<[string, unknown]> = [
+        ["/api/history/delete-exact", { command: "x" }],
+        ["/api/prune/execute", { query: "x", searchMode: "full-text", filterMode: "global" }],
+        ["/api/prune/execute-verbs", { verbs: ["ls"] }],
+        ["/api/dedup", { expectedFingerprint: "f" }],
+        ["/api/sync", undefined],
+        ["/api/doctor/update-atuin", { version: "18.29.0" }],
+        ["/api/doctor/install-atuin", {}],
+        ["/api/history/delete-batch", { commands: ["x"] }],
+      ];
+      for (const [path, body] of routes) {
+        const res = await call(path, json("POST", body));
+        expect([path, res.status]).toEqual([path, 409]);
+      }
+    } finally {
+      for (const r of inert) r.mockRestore();
+    }
   });
 });

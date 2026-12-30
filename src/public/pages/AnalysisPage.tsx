@@ -53,10 +53,9 @@ function PurgeJobBanner({
 }: {
   job: PurgeJobState;
   connection: JobConnection;
-  onStop: () => void;
+  onStop: () => Promise<void>;
 }) {
   const [stopping, setStopping] = useState(false);
-  const left = job.distinctLeft;
   return (
     <div role="status" aria-live="polite" className="rounded-xl border border-line bg-raised p-4 flex items-start justify-between gap-4">
       <div className="min-w-0 text-sm">
@@ -65,10 +64,16 @@ function PurgeJobBanner({
           Purging {job.label}
         </p>
         <p className="text-xs text-ink-muted mt-1">
+          {job.total === 0 && job.batches === 0 ? (
+            "Listing the commands to purge…"
+          ) : (
+            <>
           {job.deleted.toLocaleString()} removed ({job.removedRows.toLocaleString()} entries)
           {job.alreadyGone > 0 && ` · ${job.alreadyGone.toLocaleString()} already gone`}
           {job.refused > 0 && ` · ${job.refused.toLocaleString()} refused`}
-          {left !== null && ` · about ${left.toLocaleString()} distinct left`}
+          {` · ${(job.total - job.distinctLeft).toLocaleString()} of ${job.total.toLocaleString()} gone through`}
+            </>
+          )}
         </p>
         {connection === "reconnecting" && (
           <p className="text-xs text-warn mt-1 inline-flex items-center gap-1.5">
@@ -81,7 +86,8 @@ function PurgeJobBanner({
         type="button"
         onClick={() => {
           setStopping(true);
-          onStop();
+          // Back to Stop if the request failed: the purge is still running.
+          onStop().catch(() => setStopping(false));
         }}
         disabled={stopping}
         className="shrink-0 inline-flex items-center gap-1 rounded-lg border border-line px-2.5 py-1.5 text-xs text-ink-muted hover:text-ink hover:bg-hover disabled:opacity-50"
@@ -121,6 +127,8 @@ export function AnalysisPage() {
   const [fuzzy, setFuzzy] = useState<FuzzyResult | null>(null);
   const [fuzzyBusy, setFuzzyBusy] = useState(false);
   const [fuzzyConfirm, setFuzzyConfirm] = useState(false);
+  /** The near-duplicate purge's start request is out: one click, one job. */
+  const [fuzzyStarting, setFuzzyStarting] = useState(false);
   const fuzzySeq = useRef(0);
 
   const load = useCallback(() => {
@@ -144,6 +152,9 @@ export function AnalysisPage() {
   const purgeJob = usePurgeJob((job) => {
     const toast = jobToast(job);
     push(toast.kind, toast.text);
+    // A scan still out describes the history before the purge: drop it.
+    fuzzySeq.current++;
+    setFuzzyBusy(false);
     setFuzzy(null);
     setFuzzyConfirm(false);
     load();
@@ -228,11 +239,14 @@ export function AnalysisPage() {
 
   /** Removes the near-duplicates at the scanned threshold, as a job on the server. */
   async function purgeFuzzy() {
+    setFuzzyStarting(true);
     try {
       await purgeJob.start({ kind: "near-duplicates", threshold });
       setFuzzyConfirm(false);
     } catch (err) {
       push("error", errorMessage(err, "Purge failed."));
+    } finally {
+      setFuzzyStarting(false);
     }
   }
 
@@ -256,9 +270,12 @@ export function AnalysisPage() {
         <PurgeJobBanner
           job={purgeJob.running}
           connection={purgeJob.connection}
-          onStop={() => {
-            purgeJob.cancel().catch((err: unknown) => push("error", errorMessage(err, "Could not stop the purge.")));
-          }}
+          onStop={() =>
+            purgeJob.cancel().catch((err: unknown) => {
+              push("error", errorMessage(err, "Could not stop the purge."));
+              throw err;
+            })
+          }
         />
       )}
 
@@ -384,7 +401,7 @@ export function AnalysisPage() {
                       <div className="flex items-center gap-2 mt-3">
                         <button
                           onClick={() => void purgeFuzzy()}
-                          disabled={fuzzyBusy || jobRunning}
+                          disabled={fuzzyBusy || fuzzyStarting || jobRunning}
                           className="rounded-lg bg-danger px-3 py-1.5 text-xs font-medium text-surface disabled:opacity-50"
                         >
                           Yes, purge

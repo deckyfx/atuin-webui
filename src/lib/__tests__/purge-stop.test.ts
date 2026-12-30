@@ -6,6 +6,11 @@ describe("purge loop progress", () => {
     expect(purgeStop({ deleted: 0, alreadyGone: 0 }, ["a"], null)).toBe("refused");
   });
 
+  test("a round with no progress keeps its specific reason: atuin may have half done it, or scopes moved", () => {
+    expect(purgeStop({ deleted: 0, outcomeUnknown: true }, ["a"], null)).toBe("uncertain");
+    expect(purgeStop({ deleted: 0, refused: [{ command: "a", scopeChanged: true }] }, ["a"], null)).toBe("changed");
+  });
+
   test("already-gone commands count as progress", () => {
     expect(purgeStop({ deleted: 0, alreadyGone: 1 }, ["a"], null)).toBeNull();
   });

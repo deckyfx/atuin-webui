@@ -5,6 +5,7 @@ import { getJson, postJson, errorMessage, isArray, hasNumber, HttpError } from "
 import { describeBatchDelete, dropsConfirmation } from "../lib/batch-delete";
 import { TableRegion } from "../components/TableRegion";
 import { StatCard } from "../components/StatCard";
+import { purgeRunningTitle, usePurgeRunning } from "../stores/purge-job-store";
 
 /** One command holding a credential. `masked` is all the browser ever gets. */
 interface Finding {
@@ -151,6 +152,8 @@ export function SecretsPage() {
   /** The ids the preview covered; the delete sends these, not `selected`. */
   const [previewedIds, setPreviewedIds] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
+  /** A purge job holds atuin: deleting waits for it (the server answers 409 meanwhile). */
+  const purgeRunning = usePurgeRunning();
   /** Invalidates an in-flight preview when the selection changes. */
   const previewSeq = useRef(0);
   /** True while a delete is in flight; see changeSelection. */
@@ -361,7 +364,8 @@ export function SecretsPage() {
             {!preview ? (
               <button
                 onClick={() => void requestPreview()}
-                disabled={busy || overLimit > 0}
+                disabled={busy || overLimit > 0 || purgeRunning !== null}
+                title={purgeRunningTitle(purgeRunning)}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-danger/40 bg-danger-soft px-3 py-1.5 text-xs font-medium text-danger hover:brightness-110 disabled:opacity-50"
               >
                 <Trash2 size={13} aria-hidden="true" />
@@ -379,7 +383,8 @@ export function SecretsPage() {
                 </span>
                 <button
                   onClick={() => void confirmDelete()}
-                  disabled={busy || preview.deletable === 0}
+                  disabled={busy || preview.deletable === 0 || purgeRunning !== null}
+                  title={purgeRunningTitle(purgeRunning)}
                   className="rounded-lg bg-danger px-3 py-1.5 text-xs font-medium text-surface disabled:opacity-50"
                 >
                   {busy ? "Deleting…" : "Yes, delete"}
