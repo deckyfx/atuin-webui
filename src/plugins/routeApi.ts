@@ -5,6 +5,8 @@ import { StatsStore } from "../stores/stats-store";
 import { HistoryStore } from "../stores/history-store";
 import { AtuinCli } from "../services/atuin-cli";
 import { ExactDelete, MAX_COMMAND_BATCH } from "../services/exact-delete";
+import { runExactBatch, type ExactBatchRequest } from "../services/exact-batch";
+import { purgeJobs, type PurgeJobState } from "../services/purge-jobs";
 import type { SearchRule } from "../services/atuin-cli";
 import { readClientMeta, historyAvailable, HistoryUnavailableError, getHistoryDb, readClientSession } from "../db/history";
 import { AuditStore, redactCommand } from "../stores/audit-store";
@@ -123,91 +125,81 @@ async function finishSetup(
 }
 
 /**
- * Deletes a batch of commands by exact match through ExactDelete, audited,
- * and answers with what was deleted, already gone and refused. Kept apart
- * from the route so the audit bracketing and the answer read as one unit.
+ * A job's progress as Server-Sent Events: its state at once, then on every
+ * change until it finishes, with a comment every 5 s so neither Bun's idle
+ * timeout nor a proxy closes a quiet stream. The browser's EventSource
+ * reconnects by itself after a dropped connection, and each connection
+ * starts with the full state, so nothing is missed. Null when `id` is not
+ * the current job.
  */
-async function exactBatch(
-  set: Context["set"],
-  batch: {
-    actor: string;
-    action: string;
-    rule: Record<string, unknown>;
-    commands: string[];
-    run: Parameters<typeof ExactDelete.run>[1];
-  }
-) {
-  // Sequential rather than parallel: each delete appends to the record
-  // store, and concurrent writers would contend on the same sqlite file.
-  const auditId = await AuditStore.begin({
-    action: batch.action,
-    profile: envConfig.PROFILE,
-    actor: batch.actor,
-    rule: batch.rule,
-    sample: batch.commands,
+function jobEvents(id: string, request: Request): Response | null {
+  if (purgeJobs.current()?.id !== id) return null;
+  const encoder = new TextEncoder();
+  let closed = false;
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
+  let unsubscribe: (() => void) | null = null;
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const close = () => {
+        if (closed) return;
+        closed = true;
+        clearInterval(heartbeat);
+        unsubscribe?.();
+        try {
+          controller.close();
+        } catch {
+          // Already closed by the client.
+        }
+      };
+      const write = (text: string) => {
+        if (!closed) controller.enqueue(encoder.encode(text));
+      };
+      write("retry: 2000\n\n");
+      unsubscribe = purgeJobs.subscribe(id, (state: PurgeJobState) => {
+        write(`event: state\ndata: ${JSON.stringify(state)}\n\n`);
+        if (state.status !== "running") close();
+      });
+      if (closed) return;
+      heartbeat = setInterval(() => write(": keep-alive\n\n"), 5_000);
+      request.signal.addEventListener("abort", close);
+    },
+    cancel() {
+      closed = true;
+      clearInterval(heartbeat);
+      unsubscribe?.();
+    },
   });
-
-  // Scope check, overmatch refusal and the CLI delete live in ExactDelete,
-  // shared with the secret scanner so both run the same guard.
-  const { results, removedRows } = await ExactDelete.run(batch.commands, batch.run);
-
-  // `ok` with nothing removed is a command that was already gone: not a
-  // refusal (deleting it again is a no-op), and not a deletion this
-  // request made either, so it is counted apart from both.
-  const refused = results.filter((r) => !r.ok);
-  const alreadyGone = results.filter((r) => r.ok && r.removed === 0).length;
-  const deleted = results.length - refused.length - alreadyGone;
-  // A partial batch is "failed" on the status line, so the first line
-  // says what did go: the deletions that completed before a failure are
-  // in matchedCount, and the sample alone lists every command requested.
-  await AuditStore.complete(auditId, {
-    succeeded: refused.length === 0,
-    matchedCount: removedRows,
-    output: [
-      `Deleted ${deleted} of ${batch.commands.length} commands (${removedRows} entries)` +
-        (alreadyGone > 0 ? `; ${alreadyGone} already gone.` : "."),
-      ...refused.map((r) => `${r.command}: ${r.message}`),
-    ].join("\n"),
+  return new Response(stream, {
+    headers: {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache, no-transform",
+      // Nginx (Nginx Proxy Manager) buffers responses by default, which
+      // would hold every event back until the stream ends.
+      "x-accel-buffering": "no",
+    },
   });
+}
 
-  // As /secrets/delete: atuin failed partway through at least one delete,
-  // so some entries may be gone and the counts the caller confirmed no
-  // longer describe history.db. Set on every answer, partial or not, so a
-  // caller drops its confirmation and previews again rather than
-  // resubmitting. The counts of what did complete are kept beside it.
-  const uncertain = refused.some((r) => r.outcomeUnknown === true);
-  const payload = {
-    deleted,
-    alreadyGone,
-    removedRows,
-    // Each with ExactDelete's own reason: an overmatch, a count atuin and
-    // history.db disagree on, a scope that moved, or a failed CLI run.
-    refused,
-    outcomeUnknown: uncertain,
-    total: batch.commands.length,
+/**
+ * The answer anything that writes to atuin's history, or replaces or logs in
+ * its binary, gets while a purge job is running: 409, so it is never run
+ * alongside the job's deletes. The pages also disable those buttons then;
+ * this is what holds for a stale page, another tab or an API key.
+ */
+function waitForJob(set: Context["set"]): { message: string } | undefined {
+  if (!purgeJobs.busy) return undefined;
+  const job = purgeJobs.current();
+  set.status = 409;
+  return {
+    message: `A purge of ${job?.label ?? "the history"} is running. Wait for it to finish, or stop it on the Analysis page, then try again.`,
   };
-  // `results` always has an entry here: the body requires at least one
-  // command, so the length test only obscured the real condition.
-  if (refused.length === results.length) {
-    // Every command was refused: a 2xx here reads as "done" to anything
-    // checking the status line, which is how /dedup already behaves. A
-    // batch that was all already gone is not that: there is nothing left
-    // to do, so it answers 2xx with `deleted` 0. Not "nothing was
-    // deleted" when atuin failed mid-run: that may be untrue.
-    set.status = 500;
-    const lead = uncertain
-      ? "No delete completed, but atuin may have removed some entries."
-      : "Nothing was deleted.";
-    // One reason when one stands out; the per-command reasons are in
-    // `refused` either way.
-    const detail =
-      refused.find((r) => r.outcomeUnknown)?.message ??
-      (refused.length === 1
-        ? (refused[0]?.message ?? "")
-        : `None of the ${refused.length} commands could be deleted.`);
-    return { ...payload, message: `${lead} ${detail}`.trim() };
-  }
-  return payload;
+}
+
+/** {@link runExactBatch} as a route's answer: its status on the response. */
+async function answerBatch(set: Context["set"], batch: ExactBatchRequest) {
+  const { status, body } = await runExactBatch(batch);
+  if (status !== 200) set.status = status;
+  return body;
 }
 
 export const apiPlugin = new Elysia({ prefix: "/api" })
@@ -265,6 +257,9 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .post(
     "/setup/login",
     async ({ body, request, set }) => {
+      // Nothing else touches atuin while a purge job runs: see waitForJob.
+      const busy = waitForJob(set);
+      if (busy) return busy;
       // Refuse while already bootstrapped: leaving this open would let anyone
       // who can reach the dashboard re-point the client at another account.
       if (readClientMeta().loggedIn) {
@@ -299,6 +294,9 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .post(
     "/doctor/install-atuin",
     async ({ body, set }) => {
+      // Nothing else touches atuin while a purge job runs: see waitForJob.
+      const busy = waitForJob(set);
+      if (busy) return busy;
       const steps: string[] = [];
       try {
         const result = await installAtuin(body?.version, (p) =>
@@ -324,6 +322,9 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .post(
     "/doctor/update-atuin",
     async ({ body, set, auth }) => {
+      // Nothing else touches atuin while a purge job runs: see waitForJob.
+      const busy = waitForJob(set);
+      if (busy) return busy;
       const auditId = await AuditStore.begin({
         action: "atuin-update",
         profile: envConfig.PROFILE,
@@ -502,6 +503,9 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .post(
     "/history/delete-exact",
     async ({ body, set, auth }) => {
+      // Nothing else touches atuin while a purge job runs: see waitForJob.
+      const busy = waitForJob(set);
+      if (busy) return busy;
       // Counted before the delete: `matchedCount` records how many entries
       // went, and 1 was the number of *commands* asked for, not the number of
       // rows removed.
@@ -580,6 +584,9 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .post(
     "/history/delete-batch",
     async ({ body, set, auth }) => {
+      // One writer at a time: a running purge job holds the history.
+      const busy = waitForJob(set);
+      if (busy) return busy;
       // Counts, when sent, must cover every command: one left out would be
       // deleted at whatever size it has grown to, which is the very thing
       // sending them is meant to prevent.
@@ -611,7 +618,7 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       // does; the Analysis purges, which never show per-command counts, do
       // not). run() then skips a command whose scope moved since the preview,
       // so a copy synced in after it was shown is not deleted unseen.
-      return await exactBatch(set, {
+      return await answerBatch(set, {
         actor: actorOf(auth),
         action: "delete-batch",
         rule: { mode: "exact", requested: body.commands.length, ...(body.category ? { category: body.category } : {}) },
@@ -638,7 +645,7 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   )
   .get("/history/analysis", async () => {
     const counts = await HistoryStore.categorise();
-    const byId = new Map(counts.categories.map((c) => [c.id, c.count]));
+    const byId = new Map(counts.categories.map((c) => [c.id, c]));
     return {
       total: counts.total,
       remaining: counts.remaining,
@@ -649,7 +656,10 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         label: c.label,
         description: c.description,
         cost: c.cost,
-        count: byId.get(c.id) ?? 0,
+        // Its own rule's rows (what its sample and purge reach); categories
+        // overlap, and `overlap` is how many an earlier one also matches.
+        count: byId.get(c.id)?.count ?? 0,
+        overlap: byId.get(c.id)?.overlap ?? 0,
         // The UI needs to know whether a purge is even possible, and why not.
         purgeable: c.purge.kind !== "none",
         why: c.purge.kind === "none" ? c.purge.because : undefined,
@@ -701,6 +711,49 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
     },
     { params: t.Object({ id: t.String({ minLength: 1 }) }) }
   )
+  // ─── Purge jobs ─────────────────────────────────────────────────────────
+  // Purges that delete commands one at a time run here, not in the page:
+  // see services/purge-jobs.
+  .post(
+    "/jobs",
+    ({ body, set, auth }) => {
+      const started = purgeJobs.start(body, actorOf(auth));
+      if (!started.ok) {
+        set.status = started.status;
+        return { message: started.message, ...(started.current ? { job: started.current } : {}) };
+      }
+      set.status = 202;
+      return { job: started.job };
+    },
+    {
+      body: t.Union([
+        t.Object({ kind: t.Literal("category"), category: t.String({ minLength: 1, maxLength: 64 }) }),
+        // As /history/near-duplicates: below 0.5 the clusters stop being duplicates.
+        t.Object({ kind: t.Literal("near-duplicates"), threshold: t.Number({ minimum: 0.5, maximum: 1 }) }),
+      ]),
+    }
+  )
+  // The running job, or the last to finish, so a reloaded page can attach.
+  .get("/jobs/current", () => ({ job: purgeJobs.current() }))
+  .get(
+    "/jobs/:id/events",
+    ({ params, request, set }) => {
+      const stream = jobEvents(params.id, request);
+      if (stream) return stream;
+      set.status = 404;
+      return { message: "No such purge job: it finished before the last restart, or another has started since." };
+    },
+    { params: t.Object({ id: t.String({ minLength: 1, maxLength: 64 }) }) }
+  )
+  .post(
+    "/jobs/:id/cancel",
+    ({ params, set }) => {
+      if (purgeJobs.cancel(params.id)) return { cancelling: true };
+      set.status = 409;
+      return { message: "That purge is not running." };
+    },
+    { params: t.Object({ id: t.String({ minLength: 1, maxLength: 64 }) }) }
+  )
   .get(
     "/history/near-duplicates",
     async ({ query }) => await HistoryStore.nearDuplicates(query.threshold ?? 0.9),
@@ -739,6 +792,9 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .post(
     "/prune/execute",
     async ({ body, set, auth }) => {
+      // Nothing else touches atuin while a purge job runs: see waitForJob.
+      const busy = waitForJob(set);
+      if (busy) return busy;
       const rule = body as SearchRule;
       if (!rule.query.trim()) {
         // An empty query matches everything; require an explicit rule.
@@ -816,6 +872,9 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .post(
     "/prune/execute-verbs",
     async ({ body, set, auth }) => {
+      // Nothing else touches atuin while a purge job runs: see waitForJob.
+      const busy = waitForJob(set);
+      if (busy) return busy;
       // The bare half of each verb is decided before anything is deleted:
       // as the preview the caller confirmed said (Batch Prune sends it),
       // else as it stands now for the whole batch (Analysis). Either way an
@@ -905,6 +964,9 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .post(
     "/dedup",
     async ({ body, set, auth }) => {
+      // Nothing else touches atuin while a purge job runs: see waitForJob.
+      const busy = waitForJob(set);
+      if (busy) return busy;
       // Revalidated against what the caller actually saw: history keeps
       // arriving, and dedup run against a newer database would delete entries
       // that were never previewed.
@@ -1080,6 +1142,9 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
     { params: t.Object({ id: t.Integer({ minimum: 1 }) }) }
   )
   .post("/sync", async ({ set }) => {
+      // Nothing else touches atuin while a purge job runs: see waitForJob.
+      const busy = waitForJob(set);
+      if (busy) return busy;
     const res = await AtuinCli.sync();
     if (!res.ok) {
       set.status = 502;
@@ -1216,6 +1281,8 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .post(
     "/secrets/delete",
     async ({ body, set, auth }) => {
+      const busy = waitForJob(set);
+      if (busy) return busy;
       // Recomputed with the same function the preview used, and refused when
       // it moved: history keeps arriving, and a command that gained entries
       // (or lost its last one) since the preview would otherwise be deleted

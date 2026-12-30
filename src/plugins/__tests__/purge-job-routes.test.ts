@@ -1,0 +1,150 @@
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { Elysia } from "elysia";
+import { apiPlugin } from "../routeApi";
+import * as auth from "../../services/auth";
+import { ExactDelete, type ExactDeleteResult } from "../../services/exact-delete";
+import { purgeJobs } from "../../services/purge-jobs";
+import { AuditStore } from "../../stores/audit-store";
+import { AtuinCli } from "../../services/atuin-cli";
+import * as atuinBinary from "../../services/atuin-binary";
+import { HistoryStore } from "../../stores/history-store";
+import type { ResolvedCategory } from "../../lib/categories";
+
+const app = new Elysia().use(apiPlugin);
+const json = (method: string, body?: unknown): RequestInit => ({
+  method,
+  headers: { "content-type": "application/json" },
+  ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+});
+const call = (path: string, init?: RequestInit) => app.handle(new Request(`http://localhost${path}`, init));
+
+const MULTILINE: ResolvedCategory = {
+  id: "multiline",
+  label: "Multi-line scripts",
+  description: "",
+  cost: "",
+  predicate: "1",
+  purge: { kind: "exact" },
+};
+
+let restore: Array<{ mockRestore(): void }> = [];
+beforeEach(() => {
+  restore = [
+    spyOn(auth, "isAuthorised").mockReturnValue(true),
+    spyOn(AuditStore, "begin").mockResolvedValue(1),
+    spyOn(AuditStore, "complete").mockResolvedValue(undefined),
+    spyOn(HistoryStore, "categories").mockReturnValue([MULTILINE]),
+    // Listed once per job.
+    spyOn(HistoryStore, "commandsIn").mockResolvedValue({ commands: ["one", "two", "three"], distinct: 3 }),
+    // A slow delete, so a test can act while the job is running.
+    spyOn(ExactDelete, "run").mockImplementation(async (commands, options) => {
+      const results: ExactDeleteResult[] = [];
+      for (const command of commands) {
+        if (options?.shouldStop?.()) break;
+        await Bun.sleep(15);
+        const result = { command, ok: true, removed: 1 };
+        results.push(result);
+        options?.onResult?.(result);
+      }
+      return { results, removedRows: results.length };
+    }),
+  ];
+});
+afterEach(async () => {
+  // The runner is a singleton: never leave a job running into the next test.
+  for (let i = 0; i < 200 && purgeJobs.busy; i++) await Bun.sleep(5);
+  for (const r of restore) r.mockRestore();
+});
+
+async function start(): Promise<string> {
+  const res = await call("/api/jobs", json("POST", { kind: "category", category: "multiline" }));
+  expect(res.status).toBe(202);
+  return ((await res.json()) as { job: { id: string } }).job.id;
+}
+
+describe("purge job routes", () => {
+  test("start a job, then report it as current until it is done", async () => {
+    const id = await start();
+    const current = (await (await call("/api/jobs/current")).json()) as { job: { id: string; status: string } };
+    expect(current.job).toMatchObject({ id, status: "running" });
+    for (let i = 0; i < 200 && purgeJobs.busy; i++) await Bun.sleep(5);
+    const after = (await (await call("/api/jobs/current")).json()) as { job: { status: string; deleted: number } };
+    expect(after.job).toMatchObject({ status: "done", deleted: 3 });
+  });
+
+  test("stream the job's progress as server-sent events, unbuffered, ending with the outcome", async () => {
+    const id = await start();
+    const res = await call(`/api/jobs/${id}/events`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("text/event-stream");
+    expect(res.headers.get("x-accel-buffering")).toBe("no");
+    // The stream closes itself once the job is over.
+    const text = await res.text();
+    expect(text.startsWith("retry: 2000")).toBe(true);
+    const states = text
+      .split("\n\n")
+      .filter((e) => e.startsWith("event: state"))
+      .map((e) => JSON.parse(e.split("\ndata: ")[1]!) as { status: string; deleted: number });
+    expect(states[0]!.status).toBe("running");
+    expect(states.at(-1)).toMatchObject({ status: "done", deleted: 3 });
+  });
+
+  test("hold other deletes and a second job while one runs", async () => {
+    await start();
+    const del = await call("/api/history/delete-batch", json("POST", { commands: ["x"] }));
+    expect(del.status).toBe(409);
+    const second = await call("/api/jobs", json("POST", { kind: "near-duplicates", threshold: 0.9 }));
+    expect(second.status).toBe(409);
+    expect(((await second.json()) as { job?: unknown }).job).toBeDefined();
+  });
+
+  test("stop a running job on request, and refuse to stop one that is not running", async () => {
+    const id = await start();
+    const stop = await call(`/api/jobs/${id}/cancel`, json("POST"));
+    expect(await stop.json()).toEqual({ cancelling: true });
+    for (let i = 0; i < 200 && purgeJobs.busy; i++) await Bun.sleep(5);
+    expect(purgeJobs.current()?.status).toBe("cancelled");
+    expect((await call(`/api/jobs/${id}/cancel`, json("POST"))).status).toBe(409);
+    expect((await call("/api/jobs/not-a-job/events")).status).toBe(404);
+  });
+
+  test("validate what a job is asked to purge", async () => {
+    expect((await call("/api/jobs", json("POST", { kind: "near-duplicates", threshold: 0.2 }))).status).toBe(422);
+    expect((await call("/api/jobs", json("POST", { kind: "everything" }))).status).toBe(422);
+    expect((await call("/api/jobs", json("POST", { kind: "category", category: "nope" }))).status).toBe(404);
+  });
+
+  test("hold everything else that writes to atuin while a job runs", async () => {
+    // Inert whatever happens: no atuin process is started and nothing is
+    // downloaded, even if a route were to slip past its check.
+    const inert = [
+      spyOn(AtuinCli as unknown as { run: () => Promise<unknown> }, "run").mockResolvedValue({
+        ok: false,
+        stdout: "",
+        stderr: "stubbed",
+        exitCode: 1,
+      }),
+      spyOn(atuinBinary, "installAtuin").mockRejectedValue(new Error("stubbed")),
+      // A job "running", without one racing the requests.
+      spyOn(purgeJobs, "busy", "get").mockReturnValue(true),
+    ];
+    try {
+      const routes: Array<[string, unknown]> = [
+        ["/api/history/delete-exact", { command: "x" }],
+        ["/api/prune/execute", { query: "x", searchMode: "full-text", filterMode: "global" }],
+        ["/api/prune/execute-verbs", { verbs: ["ls"] }],
+        ["/api/dedup", { expectedFingerprint: "f" }],
+        ["/api/sync", undefined],
+        ["/api/doctor/update-atuin", { version: "18.29.0" }],
+        ["/api/doctor/install-atuin", {}],
+        ["/api/history/delete-batch", { commands: ["x"] }],
+      ];
+      for (const [path, body] of routes) {
+        const res = await call(path, json("POST", body));
+        expect([path, res.status]).toEqual([path, 409]);
+      }
+    } finally {
+      for (const r of inert) r.mockRestore();
+    }
+  });
+});

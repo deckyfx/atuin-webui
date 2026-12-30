@@ -3,6 +3,7 @@ import { Stethoscope, CheckCircle2, AlertTriangle, XCircle, Download, ArrowUpCir
 import { Skeleton } from "../components/Card";
 import { getJson, postJson, errorMessage, isArray } from "../lib/http";
 import { useToastStore } from "../stores/toast-store";
+import { purgeRunningTitle, usePurgeRunning } from "../stores/purge-job-store";
 
 type CheckStatus = "ok" | "warn" | "fail";
 
@@ -51,10 +52,13 @@ const SOURCE: Record<AtuinVersions["client"]["source"], string> = {
 function AtuinVersionsCard({
   versions,
   updating,
+  blockedBy,
   onUpdate,
 }: {
   versions: AtuinVersions;
   updating: boolean;
+  /** Why Update waits (a purge is running), or undefined when it need not. */
+  blockedBy?: string;
   onUpdate: (version: string) => void;
 }) {
   const { client, server, clientBehindServer, keyId } = versions;
@@ -107,7 +111,8 @@ function AtuinVersionsCard({
         <button
           type="button"
           onClick={() => onUpdate(client.latest!)}
-          disabled={updating}
+          disabled={updating || blockedBy !== undefined}
+          title={blockedBy}
           className="inline-flex items-center gap-1.5 rounded-lg border border-brand/40 bg-brand-soft px-3 py-1.5 text-xs font-medium text-brand disabled:opacity-50 hover:brightness-110"
         >
           <ArrowUpCircle size={13} aria-hidden="true" />
@@ -141,6 +146,8 @@ const ICON: Record<CheckStatus, { Icon: typeof CheckCircle2; cls: string }> = {
 export function DoctorPage() {
   const [report, setReport] = useState<DoctorReport | null>(null);
   const [installing, setInstalling] = useState(false);
+  /** Replacing atuin while a purge job runs it would pull it from under the job. */
+  const purgeRunning = usePurgeRunning();
   const [error, setError] = useState<string | null>(null);
   const push = useToastStore((s) => s.push);
 
@@ -229,7 +236,8 @@ export function DoctorPage() {
               {check.remedy === "install-atuin" && (
                 <button
                   onClick={installAtuin}
-                  disabled={installing}
+                  disabled={installing || purgeRunning !== null}
+                  title={purgeRunningTitle(purgeRunning)}
                   className="inline-flex items-center gap-1.5 shrink-0 rounded-lg border border-brand/40 bg-brand-soft px-3 py-1.5 text-xs font-medium text-brand disabled:opacity-50 hover:brightness-110"
                 >
                   <Download size={13} />
@@ -242,7 +250,12 @@ export function DoctorPage() {
       </div>
 
       {report?.atuin && (
-        <AtuinVersionsCard versions={report.atuin} updating={installing} onUpdate={(v) => void updateAtuin(v)} />
+        <AtuinVersionsCard
+          versions={report.atuin}
+          updating={installing}
+          blockedBy={purgeRunningTitle(purgeRunning)}
+          onUpdate={(v) => void updateAtuin(v)}
+        />
       )}
 
       <p className="text-ink-subtle text-xs">

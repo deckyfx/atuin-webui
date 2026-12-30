@@ -3,6 +3,7 @@ import { Search, Trash2, X, CopyMinus, RefreshCw, Scissors, AlertTriangle, Spark
 import { NOISE_VERBS } from "../lib/noise";
 import { describeVerbPurge, isVerbPurgeAnswer, type VerbPurgeAnswer } from "../lib/verb-purge-result";
 import { getJson, postJson, errorMessage, hasNumber, isArray, HttpError } from "../lib/http";
+import { usePurgeRunning } from "../stores/purge-job-store";
 
 interface VerbCount {
   verb: string;
@@ -63,7 +64,12 @@ export function PrunePage() {
    */
   const [previewBusy, setPreviewBusy] = useState(false);
   const [mutating, setMutating] = useState(false);
-  const busy = previewBusy || mutating;
+  // A purge job holds atuin: nothing here runs alongside it (the server
+  // answers 409 meanwhile), so the buttons wait for it too.
+  const purgeRunning = usePurgeRunning();
+  /** This page's own request is out: what the "…ing" labels say. */
+  const working = previewBusy || mutating;
+  const busy = working || purgeRunning !== null;
   const [confirming, setConfirming] = useState(false);
   const [result, setResult] = useState<string | null>(null);
 
@@ -369,7 +375,7 @@ export function PrunePage() {
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-hover text-ink text-sm font-medium disabled:opacity-40 hover:brightness-110"
               >
                 <Search size={14} />
-                {busy ? "Working…" : `Purge ${picked.size} command${picked.size === 1 ? "" : "s"}…`}
+                {working ? "Working…" : `Purge ${picked.size} command${picked.size === 1 ? "" : "s"}…`}
               </button>
             ) : (
               <div>
@@ -410,7 +416,7 @@ export function PrunePage() {
                       disabled={busy}
                       className="px-4 py-2 rounded-lg bg-danger text-surface text-sm font-medium disabled:opacity-40"
                     >
-                      {busy ? "Deleting…" : "Yes, purge"}
+                      {working ? "Deleting…" : "Yes, purge"}
                     </button>
                     <button
                       onClick={() => setVerbConfirming(false)}
@@ -495,7 +501,7 @@ export function PrunePage() {
           className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-hover text-ink text-sm font-medium disabled:opacity-40 hover:brightness-110"
         >
           <Search size={14} />
-          {busy ? "Working…" : "Preview matches"}
+          {working ? "Working…" : "Preview matches"}
         </button>
       </div>
 
