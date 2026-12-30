@@ -5,6 +5,7 @@ import { getJson, postJson, errorMessage, hasNumber, isArray } from "../lib/http
 import { purgeRunningTitle, usePurgeJobStore, usePurgeRunning } from "../stores/purge-job-store";
 import { usePruneDraft, type PruneSearchMode } from "../stores/prune-draft-store";
 import type { StartAnswer } from "../lib/purge-job";
+import { QueuedScopeNote } from "./QueuePanel";
 import type { PurgeJobSpec } from "../../services/purge-jobs";
 
 interface VerbCount {
@@ -574,27 +575,31 @@ export function PruneTools({
                   Delete these {preview.total.toLocaleString()}…
                 </button>
               ) : (
-                <div className="flex items-center gap-3">
-                  <span className="inline-flex items-center gap-1.5 text-danger text-sm">
-                    <AlertTriangle size={14} />
-                    Are you sure?
-                  </span>
-                  <button
-                    onClick={runDelete}
-                    disabled={busy}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-danger text-surface text-sm font-medium disabled:opacity-40"
-                  >
-                    <Trash2 size={14} />
-                    {purgeRunning ? "Yes, queue it" : "Yes, delete"}
-                  </button>
-                  <button
-                    onClick={() => setConfirming(false)}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-ink-muted text-sm hover:text-ink"
-                  >
-                    <X size={14} />
-                    Cancel
-                  </button>
-                </div>
+                <>
+                  <div className="flex items-center gap-3">
+                    <span className="inline-flex items-center gap-1.5 text-danger text-sm">
+                      <AlertTriangle size={14} />
+                      Are you sure?
+                    </span>
+                    <button
+                      onClick={runDelete}
+                      disabled={busy}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-danger text-surface text-sm font-medium disabled:opacity-40"
+                    >
+                      <Trash2 size={14} />
+                      {purgeRunning ? "Yes, queue it" : "Yes, delete"}
+                    </button>
+                    <button
+                      onClick={() => setConfirming(false)}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-ink-muted text-sm hover:text-ink"
+                    >
+                      <X size={14} />
+                      Cancel
+                    </button>
+                  </div>
+                  {/* A queued rule delete matches when it starts; the others hold to their preview. */}
+                  <QueuedScopeNote running={purgeRunning !== null} />
+                </>
               )}
             </>
           )}

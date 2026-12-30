@@ -397,7 +397,9 @@ and it starts as soon as the one before it ends. That holds for the
 one-call purges too (a search rule, whole verbs, dedup): a verb purge is
 still held to the bare counts its preview showed, and dedup to the
 duplicate set it previewed, checked when its turn comes, so one that waited
-while history moved is refused rather than widened. The queue panel lists
+while history moved is refused rather than widened. A search rule, like a
+Groups category, has no such count: it matches when its turn comes, and its
+confirmation says so. The queue panel lists
 what runs, what waits (each can be taken off) and how the last few ended.
 A purge that stops on an error (atuin failing) drops the queue behind it
 and says so, rather than run the next one into the same trouble; one

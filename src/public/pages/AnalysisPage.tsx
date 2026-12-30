@@ -632,7 +632,7 @@ export function AnalysisPage() {
                     Removes about {confirming.count.toLocaleString()} commands on every
                     synced machine. There is no undo.
                   </p>
-                  {c.mechanism === "exact" && <QueuedScopeNote running={jobRunning} />}
+                  <QueuedScopeNote running={jobRunning} />
                   <div className="flex items-center gap-2 mt-3">
                     <button
                       onClick={() => void purge(c)}
