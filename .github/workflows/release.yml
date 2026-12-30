@@ -8,6 +8,11 @@
 # and :latest, builds every binary, and creates the GitHub release and the
 # v<version> tag. A push that does not change the version publishes :edge only.
 #
+# Binaries and images are compiled ahead of time (Bun AOT), which builds only
+# for the machine it runs on, so each platform has a runner of its own
+# (Linux x64 and arm64, macOS arm64 and Intel). macOS runners sometimes sit
+# queued until cancelled; re-running the failed jobs gets them through.
+#
 # Required repository secrets: DOCKERHUB_USERNAME, DOCKERHUB_TOKEN.
 # Optional repository variable: DOCKERHUB_IMAGE (default deckyfx/atuin-webui).
 name: Release
@@ -73,15 +78,86 @@ jobs:
       - run: bun run typecheck
       - run: bun test
 
+  # One image per architecture, each built on a runner of that architecture,
+  # so the builder compiles its binary ahead of time (AOT cannot
+  # cross-compile). Each pushes by digest; docker-manifest then joins them
+  # into the tagged multi-arch image.
   docker:
-    name: Docker image
+    name: Docker image (${{ matrix.platform }})
     needs: [version, check]
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
 
-      # No QEMU: the builder stage runs on the runner's own platform and
-      # cross-compiles, and the distroless runtime stage only copies files.
+      - id: platform
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: echo "pair=${PLATFORM//\//-}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.version.outputs.version }}
+
+      - id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          build-args: |
+            VERSION=${{ needs.version.outputs.version }}
+            REVISION=${{ github.sha }}
+            REQUIRE_AOT=1
+          # Build provenance and an SBOM, attached to the image in the registry.
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha,scope=${{ steps.platform.outputs.pair }}
+          cache-to: type=gha,scope=${{ steps.platform.outputs.pair }},mode=max
+
+      - name: Record the digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: digest-${{ steps.platform.outputs.pair }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  docker-manifest:
+    name: Docker image (tags)
+    needs: [version, docker]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digest-*
+          merge-multiple: true
+
       - uses: docker/setup-buildx-action@v4
 
       - uses: docker/login-action@v4
@@ -101,28 +177,23 @@ jobs:
             type=raw,value=${{ needs.version.outputs.version }},enable=${{ needs.version.outputs.release == 'true' }}
             type=raw,value=${{ needs.version.outputs.minor }},enable=${{ needs.version.outputs.release == 'true' }}
             type=raw,value=latest,enable=${{ needs.version.outputs.release == 'true' }}
-          labels: |
-            org.opencontainers.image.version=${{ needs.version.outputs.version }}
 
-      - uses: docker/build-push-action@v7
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            VERSION=${{ needs.version.outputs.version }}
-            REVISION=${{ github.sha }}
-          # Build provenance and an SBOM, attached to the image in the registry.
-          provenance: mode=max
-          sbom: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      - name: Join the per-architecture images under the tags
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          # shellcheck disable=SC2046
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf '${{ env.IMAGE }}@sha256:%s ' *)
+
+      - name: Inspect
+        run: docker buildx imagetools inspect "${{ env.IMAGE }}:${{ steps.meta.outputs.version }}"
 
       # Keeps the Docker Hub page in step with the README. Non-fatal: it needs
       # a token with the Read, Write, Delete scope, and a description that
       # failed to update is no reason to fail a release that already shipped.
+      - uses: actions/checkout@v7
+        if: needs.version.outputs.release == 'true'
       - name: Update Docker Hub description
         if: needs.version.outputs.release == 'true'
         continue-on-error: true
@@ -134,35 +205,50 @@ jobs:
           short-description: Web dashboard for Atuin shell history and its self-hosted sync server
           readme-filepath: ./README.md
 
+  # Each platform on a runner of its own, so each binary is compiled ahead of
+  # time: AOT builds only for the machine it runs on. Windows is the
+  # exception: AOT is not used there, so it is cross-compiled (trimmed).
   binaries:
-    name: Binaries
+    name: Binary (${{ matrix.target }})
     needs: [version, check]
     if: needs.version.outputs.release == 'true'
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { target: linux-x64, runner: ubuntu-latest, aot: true }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm, aot: true }
+          - { target: macos-arm64, runner: macos-latest, aot: true }
+          - { target: macos-x64, runner: macos-15-intel, aot: true }
+          - { target: windows-x64, runner: ubuntu-latest, aot: false }
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: package.json
       - run: bun install --frozen-lockfile
-      # Every target, cross-compiled from this one runner.
-      - run: bun run build.ts --skip-web
-      - name: Verify the binary reports the release version
-        run: test "$(./binaries/atuin-dashboard-linux-x64 --version)" = "${{ needs.version.outputs.version }}"
-      # The one target this runner can execute; see scripts/smoke-binary.ts.
-      - name: Smoke-test the linux-x64 binary
-        run: bun run scripts/smoke-binary.ts ./binaries/atuin-dashboard-linux-x64
+      - name: Build
+        env:
+          # Refuses to fall back to a trimmed build where AOT was expected.
+          BUILD_REQUIRE_AOT: ${{ matrix.aot && '1' || '0' }}
+        run: bun run build.ts --target=${{ matrix.target }} --skip-web
+      # On the runner that built it: its version, migrations and assets. The
+      # Windows binary cannot run on this runner, so it is only built.
+      - name: Smoke-test the binary
+        if: matrix.target != 'windows-x64'
+        run: bun run scripts/smoke-binary.ts ./binaries/atuin-dashboard-${{ matrix.target }}
       - uses: actions/upload-artifact@v7
         with:
-          name: binaries
-          path: binaries/
+          name: binary-${{ matrix.target }}
+          path: binaries/atuin-dashboard-*
           if-no-files-found: error
 
   github-release:
     name: GitHub release
     # After the image: the tag is what marks a version as released, so it is
     # only created once everything it names has actually been published.
-    needs: [version, docker, binaries]
+    needs: [version, docker-manifest, binaries]
     if: needs.version.outputs.release == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -170,8 +256,13 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: binaries
+          pattern: binary-*
           path: binaries
+          merge-multiple: true
+      # Over every binary at once: each was built on a different runner.
+      - name: Write SHA256SUMS
+        working-directory: binaries
+        run: sha256sum atuin-dashboard-* > SHA256SUMS
       - uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ needs.version.outputs.version }}
@@ -192,4 +283,5 @@ jobs:
             ## Binaries
 
             Self-contained executables for Linux, macOS and Windows are attached.
+            The Linux and macOS ones are compiled ahead of time (Bun AOT).
             Verify a download with `sha256sum -c SHA256SUMS --ignore-missing`.

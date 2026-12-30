@@ -12,7 +12,9 @@
  *   run a file path as SQL, or nothing at all);
  * - the page, its stylesheet and the favicon are served, the stylesheet with
  *   Tailwind's output in it (a build without the plugin serves it unstyled);
- * - /health answers.
+ * - /health answers, and an API route answers JSON: Elysia compiles its
+ *   handlers at run time (new Function), which an AOT build with trim must
+ *   still run.
  *
  * Exits non-zero on the first failure. Real history is never touched.
  */
@@ -88,6 +90,12 @@ try {
 
   const health = await fetch(`${origin}/health`);
   check(health.status === 200, "/health answers 200");
+  const session = await fetch(`${origin}/api/session`);
+  const sessionBody = (await session.json().catch(() => null)) as { authenticated?: unknown; mode?: unknown } | null;
+  check(
+    session.status === 200 && sessionBody?.authenticated === false && sessionBody.mode === "setup",
+    "/api/session answers JSON for a signed-out browser"
+  );
 
   const db = new Database(join(dashboardDir, "dashboard.db"), { readonly: true });
   const applied = (db.query("select count(*) as n from __drizzle_migrations").get() as { n: number }).n;
