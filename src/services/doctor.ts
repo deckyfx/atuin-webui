@@ -7,6 +7,8 @@ import { historyAvailable, readClientMeta } from "../db/history";
 import { getServerDb } from "../db";
 import { describeLocation } from "../lib/server-db-location";
 import { envConfig } from "../env-config";
+import { existsSync } from "node:fs";
+import { join, resolve } from "node:path";
 
 export type CheckStatus = "ok" | "warn" | "fail";
 
@@ -95,6 +97,19 @@ export async function atuinVersions(bin?: Awaited<ReturnType<typeof findAtuinBin
  * client's databases, a login session -- and each can be absent independently.
  * Reporting them individually turns "it's broken" into a specific next action.
  */
+/**
+ * `$HOME/.atuin/data` when it is not the configured data folder: atuin
+ * prefers that folder whenever it exists, ignoring the one the dashboard
+ * points it at (it says "… is ignored, because … exists"). It appears when
+ * atuin is run in the dashboard's home without the dashboard's settings.
+ */
+export function shadowingDataDir(home = Bun.env.HOME, configured = envConfig.CLIENT_DATA_DIR): string | null {
+  if (!home) return null;
+  const candidate = join(home, ".atuin", "data");
+  if (resolve(candidate) === resolve(configured)) return null;
+  return existsSync(candidate) ? candidate : null;
+}
+
 export class Doctor {
   static async run(): Promise<DoctorReport> {
     const checks: Check[] = [];
@@ -151,6 +166,20 @@ export class Doctor {
         : "No session token in meta.db. Log in to pull history from the sync server.",
       remedy: meta.loggedIn ? undefined : "login",
     });
+
+    // ── a newer atuin layout hiding the configured data ─────────────────────
+    const shadow = shadowingDataDir();
+    if (shadow) {
+      checks.push({
+        id: "data-dir-shadow",
+        label: "atuin data folder",
+        status: "fail",
+        detail:
+          `${shadow} exists, and atuin uses it instead of ${envConfig.CLIENT_DATA_DIR}: sync, deletes and purges ` +
+          "act on it while the checks above read the configured one. Something ran atuin here without the " +
+          "dashboard's settings. Move that folder aside (it is usually empty) and restart the dashboard.",
+      });
+    }
 
     // ── dashboard's own database ────────────────────────────────────────────
     let appDbOk = true;

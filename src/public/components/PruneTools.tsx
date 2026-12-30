@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Search, Trash2, X, CopyMinus, RefreshCw, Scissors, AlertTriangle, Sparkles, Check } from "lucide-react";
+import { Search, Trash2, X, CopyMinus, RefreshCw, AlertTriangle, Sparkles, Check } from "lucide-react";
 import { NOISE_VERBS } from "../lib/noise";
-import { describeVerbPurge, isVerbPurgeAnswer, type VerbPurgeAnswer } from "../lib/verb-purge-result";
-import { getJson, postJson, errorMessage, hasNumber, isArray, HttpError } from "../lib/http";
-import { usePurgeRunning } from "../stores/purge-job-store";
+import { getJson, postJson, errorMessage, hasNumber, isArray } from "../lib/http";
+import { purgeRunningTitle, usePurgeJobStore, usePurgeRunning } from "../stores/purge-job-store";
+import { usePruneDraft, type PruneSearchMode } from "../stores/prune-draft-store";
+import type { StartAnswer } from "../lib/purge-job";
+import type { PurgeJobSpec } from "../../services/purge-jobs";
 
 interface VerbCount {
   verb: string;
@@ -25,7 +27,7 @@ interface PreviewResult {
   sample: string[];
 }
 
-type SearchMode = "prefix" | "full-text" | "fuzzy";
+type SearchMode = PruneSearchMode;
 
 /** The shape sent to the prune endpoints. */
 interface SearchRule {
@@ -36,14 +38,24 @@ interface SearchRule {
 }
 
 /**
- * Batch pruning.
+ * Custom prunes, Cleanup's Custom tab (formerly the Batch Prune page): whole
+ * verbs, a search rule, and dedup.
  *
  * Deletion always goes through `atuin search --delete`, never SQL: the change
  * has to be appended to the encrypted record store to sync to other machines.
  * Preview runs the identical query without `--delete`, so what is shown is
- * exactly what will be removed.
+ * exactly what will be removed. A confirmed prune runs as a purge job,
+ * queued behind one that is running; its outcome shows here when it ends.
  */
-export function PrunePage() {
+export function PruneTools({
+  startJob,
+  refreshKey,
+}: {
+  /** Starts (or queues) a purge job, as the Cleanup page's usePurgeJob does. */
+  startJob: (spec: PurgeJobSpec) => Promise<StartAnswer>;
+  /** Changes when a purge job ended: the verb counts are read again. */
+  refreshKey: number;
+}) {
   const [verbs, setVerbs] = useState<VerbCount[]>([]);
   const [query, setQuery] = useState("");
   const [searchMode, setSearchMode] = useState<SearchMode>("prefix");
@@ -64,12 +76,14 @@ export function PrunePage() {
    */
   const [previewBusy, setPreviewBusy] = useState(false);
   const [mutating, setMutating] = useState(false);
-  // A purge job holds atuin: nothing here runs alongside it (the server
-  // answers 409 meanwhile), so the buttons wait for it too.
+  // A purge job holds atuin. Previews and confirmed prunes still go ahead:
+  // a prune queues behind the job. Only Sync waits for it.
   const purgeRunning = usePurgeRunning();
   /** This page's own request is out: what the "…ing" labels say. */
   const working = previewBusy || mutating;
-  const busy = working || purgeRunning !== null;
+  const busy = working;
+  /** The purge job this tab started (or queued), whose outcome it shows when it ends. */
+  const [followed, setFollowed] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [result, setResult] = useState<string | null>(null);
 
@@ -131,42 +145,26 @@ export function PrunePage() {
     ...(before ? { before } : {}),
   });
 
+  /** Says what became of a confirmed prune: started, or queued at a place. */
+  function started(answer: StartAnswer) {
+    if ("queued" in answer) {
+      setFollowed(answer.queued.id);
+      setResult(`Queued as number ${answer.position}: ${answer.queued.label}. It runs when the current purge ends.`);
+    } else {
+      setFollowed(answer.job.id);
+      setResult(`Started: ${answer.job.label}. Its progress is in the banner above.`);
+    }
+  }
+
   /** Sends the fingerprint of the scope the user actually saw, so a changed
-   *  duplicate set is rejected rather than silently deleted. */
+   *  duplicate set is refused (the job says so) rather than silently deleted. */
   async function runDedup(expectedFingerprint: string) {
     setMutating(true);
     try {
-      const body = await postJson<{ output?: string }>("/api/dedup", {
-        expectedFingerprint,
-      });
-      setResult(body.output || "Duplicates removed.");
+      started(await startJob({ kind: "dedup", expectedFingerprint }));
       setDedupConfirming(false);
       setDedupPreview(null);
-      loadVerbs();
     } catch (err) {
-      // 409 is a normal outcome, not a failure: history moved between the
-      // preview and the confirm, and the response carries the new scope. The
-      // stale preview must be replaced, never left on screen next to a
-      // confirm button.
-      if (err instanceof HttpError && err.status === 409) {
-        // Validated, not cast: this is a response body, and a malformed one
-        // would render "undefined duplicate entries" beside a confirm button.
-        const candidate = (err.body as { preview?: unknown })?.preview;
-        const fresh =
-          candidate &&
-          typeof (candidate as DedupPreview).removable === "number" &&
-          typeof (candidate as DedupPreview).groups === "number"
-            ? (candidate as DedupPreview)
-            : null;
-        setDedupPreview(fresh);
-        setDedupConfirming(false);
-        setResult(
-          fresh
-            ? `${err.message} Showing the updated scope — review and confirm again.`
-            : err.message
-        );
-        return;
-      }
       setDedupPreview(null);
       setDedupConfirming(false);
       setResult(`Dedup failed: ${errorMessage(err)}`);
@@ -234,12 +232,13 @@ export function PrunePage() {
     setMutating(true);
     try {
       if (previewedVerbs.length === 0) return;
-      let answer: VerbPurgeAnswer;
-      try {
-        answer = await postJson<VerbPurgeAnswer>("/api/prune/execute-verbs", {
+      started(
+        await startJob({
+          kind: "verbs",
           verbs: previewedVerbs,
           // The bare copies the confirmation counted, per verb: the server
-          // deletes those and no more, and refuses a verb whose count moved.
+          // deletes those and no more, and refuses a verb whose count moved
+          // (one queued for a while is checked when its turn comes).
           expected: (verbPreview?.perVerb ?? []).map((p) => ({
             verb: p.verb,
             bare: p.bare,
@@ -247,35 +246,27 @@ export function PrunePage() {
             // The separator forms (`verb;`) it listed: those and no others go.
             ...(p.joinedForms?.length ? { joined: p.joinedForms } : {}),
           })),
-        });
-      } catch (err) {
-        // Every verb refused is a 500 carrying the same per-verb answers:
-        // reported like any other outcome. Anything else is a real failure.
-        if (err instanceof HttpError && isVerbPurgeAnswer(err.body)) answer = err.body;
-        else throw err;
-      }
-      // Whatever happened, the preview it was confirmed against is stale now
-      // (some of it ran, or a count moved): drop it and the confirmation, so
-      // the next step is a fresh preview rather than resending the old counts.
-      setResult(describeVerbPurge(answer));
+        })
+      );
+      // The preview it was confirmed against goes with it: the next step is
+      // a fresh preview rather than resending the old counts.
       changePicked(new Set());
-      loadVerbs();
     } catch (err) {
-      // A rejected request or an unexpected answer: a purge that did not
-      // happen must never read as one that did.
+      // A rejected request: a purge that did not happen must never read as
+      // one that did.
       setResult(`Purge failed: ${errorMessage(err)}`);
     } finally {
       setMutating(false);
     }
   }
 
-  async function runPreview() {
-    if (!query.trim()) return;
+  async function runPreview(given?: SearchRule) {
+    const taken = given ?? rule();
+    if (!taken.query.trim()) return;
     setPreviewBusy(true);
     setResult(null);
     setConfirming(false);
     try {
-      const taken = rule();
       setPreview(
         await postJson<PreviewResult>("/api/prune/preview", taken, {
           // Both counts: the confirm renders "N entries" and "M distinct".
@@ -295,12 +286,10 @@ export function PrunePage() {
     setMutating(true);
     try {
       if (!previewedRule) return;
-      const body = await postJson<{ output?: string }>("/api/prune/execute", previewedRule);
-      setResult(`Deleted. ${body.output ?? ""}`.trim());
+      started(await startJob({ kind: "rule", rule: previewedRule }));
       setPreview(null);
       setPreviewedRule(null);
       setConfirming(false);
-      loadVerbs();
       setQuery("");
     } catch (err) {
       setResult(`Failed: ${errorMessage(err)}`);
@@ -308,6 +297,38 @@ export function PrunePage() {
       setMutating(false);
     }
   }
+
+  // A search sent from History ("Prune this search"): fill the rule with it
+  // and preview it straight away.
+  const draft = usePruneDraft((st) => st.draft);
+  useEffect(() => {
+    if (!draft) return;
+    const taken = usePruneDraft.getState().take();
+    if (!taken) return;
+    setQuery(taken.query);
+    setSearchMode(taken.searchMode);
+    setBefore("");
+    setPreview(null);
+    void runPreview({ query: taken.query, searchMode: taken.searchMode, filterMode: "global" });
+    // runPreview reads only its argument here.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draft]);
+
+  // The outcome of the prune this tab started, once its job has ended.
+  const recent = usePurgeJobStore((st) => st.recent);
+  useEffect(() => {
+    if (!followed) return;
+    const ended = recent.find((j) => j.id === followed);
+    if (!ended) return;
+    setFollowed(null);
+    setResult(ended.message ?? `${ended.label}: ${ended.status}.`);
+    loadVerbs();
+  }, [recent, followed, loadVerbs]);
+
+  // Any purge ending changes the counts the chips show.
+  useEffect(() => {
+    if (refreshKey > 0) loadVerbs();
+  }, [refreshKey, loadVerbs]);
 
   async function post(path: string) {
     setMutating(true);
@@ -323,12 +344,8 @@ export function PrunePage() {
   }
 
   return (
-    <div className="p-8 max-w-4xl">
-      <h1 className="text-2xl font-bold text-ink mb-1 flex items-center gap-2">
-        <Scissors size={22} className="text-ink-muted" />
-        Batch Prune
-      </h1>
-      <p className="text-ink-subtle text-sm mb-6">
+    <div>
+      <p className="text-ink-subtle text-xs mb-4">
         Deletions are appended as records and propagate to every synced machine.
       </p>
 
@@ -428,7 +445,7 @@ export function PrunePage() {
                       disabled={busy}
                       className="px-4 py-2 rounded-lg bg-danger text-surface text-sm font-medium disabled:opacity-40"
                     >
-                      {working ? "Deleting…" : "Yes, purge"}
+                      {working ? "Deleting…" : purgeRunning ? "Yes, queue it" : "Yes, purge"}
                     </button>
                     <button
                       onClick={() => setVerbConfirming(false)}
@@ -508,7 +525,7 @@ export function PrunePage() {
         </div>
 
         <button
-          onClick={runPreview}
+          onClick={() => void runPreview()}
           disabled={busy || !query.trim()}
           className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-hover text-ink text-sm font-medium disabled:opacity-40 hover:brightness-110"
         >
@@ -568,7 +585,7 @@ export function PrunePage() {
                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-danger text-surface text-sm font-medium disabled:opacity-40"
                   >
                     <Trash2 size={14} />
-                    Yes, delete
+                    {purgeRunning ? "Yes, queue it" : "Yes, delete"}
                   </button>
                   <button
                     onClick={() => setConfirming(false)}
@@ -601,12 +618,13 @@ export function PrunePage() {
         >
           <CopyMinus size={14} />
           {dedupConfirming
-            ? `Confirm: delete ${dedupPreview?.removable.toLocaleString() ?? ""} duplicates`
+            ? `Confirm: ${purgeRunning ? "queue" : "delete"} ${dedupPreview?.removable.toLocaleString() ?? ""} duplicates`
             : "Remove duplicates"}
         </button>
         <button
           onClick={() => post("/api/sync")}
-          disabled={busy}
+          disabled={busy || purgeRunning !== null}
+          title={purgeRunningTitle(purgeRunning)}
           className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-raised border border-line text-ink-muted text-sm hover:text-ink hover:bg-hover disabled:opacity-40"
         >
           <RefreshCw size={14} />

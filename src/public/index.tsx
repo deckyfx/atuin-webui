@@ -8,7 +8,6 @@ import { DashboardPage } from "./pages/DashboardPage";
 import { AnalysisPage } from "./pages/AnalysisPage";
 import { InsightsPage } from "./pages/InsightsPage";
 import { HistoryPage } from "./pages/HistoryPage";
-import { PrunePage } from "./pages/PrunePage";
 import { SecretsPage } from "./pages/SecretsPage";
 import { AuditPage } from "./pages/AuditPage";
 import { DoctorPage } from "./pages/DoctorPage";
@@ -37,7 +36,6 @@ function App() {
     analysis: <AnalysisPage />,
     insights: <InsightsPage />,
     history: <HistoryPage />,
-    prune: <PrunePage />,
     secrets: <SecretsPage />,
     audit: <AuditPage />,
     doctor: <DoctorPage />,

@@ -121,7 +121,7 @@ export function TopRibbon() {
         <a
           href="#analysis"
           className="flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1.5 text-xs text-ink-muted hover:text-ink hover:bg-hover"
-          title="Open Analysis to follow it, stop it, or see the queue"
+          title="Open Cleanup to follow it, stop it, or see the queue"
         >
           <Loader2 size={13} className="motion-safe:animate-spin" aria-hidden="true" />
           Purging {purgeRunning.label}
