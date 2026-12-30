@@ -73,6 +73,40 @@ describe("a whole-verb purge removes bare invocations too", () => {
   });
 });
 
+describe("the verb run straight into a separator goes with the verb", () => {
+  test("`unlock-key;` no longer keeps 58 bare `unlock-key`: both go", async () => {
+    const db = history(["unlock-key", "unlock-key", "unlock-key;", "unlock-key status"]);
+    const preview = await VerbPurge.preview("unlock-key", db);
+    expect(preview).toMatchObject({ total: 4, bare: 2, bareKept: 0, joined: 1 });
+    expect(preview.sample).toContain("unlock-key;");
+
+    const result = await one("unlock-key", db);
+    expect(result).toEqual({ verb: "unlock-key", ok: true, removed: 4, bareRemoved: 2, bareKept: 0 });
+    expect(live(db)).toEqual([]);
+  });
+
+  test("pipes, redirects, newlines and tabs count; the shorter of two goes after the longer", async () => {
+    const db = history(["git", "git;", "git; ls", "git|less", "git>out", "git\tstatus", "git\nlog"]);
+    expect((await VerbPurge.preview("git", db)).joined).toBe(6);
+    expect((await one("git", db)).removed).toBe(7);
+    expect(live(db)).toEqual([]);
+  });
+
+  test("a longer word still keeps the bare verb, though the separator forms go", async () => {
+    const db = history(["ls", "ls|less", "ls -la", "lsof"]);
+    expect(await VerbPurge.preview("ls", db)).toMatchObject({ total: 2, bare: 0, bareKept: 1, joined: 1 });
+    expect(await one("ls", db)).toMatchObject({ ok: true, removed: 2, bareKept: 1 });
+    expect(live(db)).toEqual(["ls", "lsof"]);
+  });
+
+  test("a case variant run into a separator is not the verb's: it stays, and keeps the bare verb", async () => {
+    const db = history(["make", "MAKE;"]);
+    expect(await VerbPurge.preview("make", db)).toMatchObject({ bare: 0, bareKept: 1, joined: 0 });
+    await one("make", db);
+    expect(live(db)).toEqual(["MAKE;", "make"]);
+  });
+});
+
 describe("a batch purges what was previewed, whatever order it runs in", () => {
   // `lsof` blocks the bare `ls` (atuin's `ls` prefix would take it). The
   // preview, taken before anything is deleted, says the bare `ls` stays;

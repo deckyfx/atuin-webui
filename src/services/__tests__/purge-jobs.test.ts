@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { PurgeJobs, type PurgeJobState } from "../purge-jobs";
+import { PurgeJobs, QUEUE_MAX, type PurgeJobState } from "../purge-jobs";
 import { ExactDelete, type ExactDeleteResult } from "../exact-delete";
 import { AuditStore } from "../../stores/audit-store";
 import { HistoryStore } from "../../stores/history-store";
@@ -40,18 +40,29 @@ beforeEach(() => {
     }),
     spyOn(AuditStore, "complete").mockResolvedValue(undefined),
     spyOn(HistoryStore, "categories").mockReturnValue([AGENT_RUN, TRIVIAL]),
+    // Every command deletable unless a test says otherwise (guarding).
+    spyOn(HistoryStore, "deletableAmong").mockImplementation(async (commands) => [...commands]),
   ];
 });
 afterEach(() => {
   for (const r of restore) r.mockRestore();
 });
 
-/** commandsIn listing `commands` (of `distinct` in the category), after `delayMs`. */
-function listing(commands: string[], distinct = commands.length, delayMs = 0) {
-  const spy = spyOn(HistoryStore, "commandsIn").mockImplementation(async () => {
+/** candidatesIn listing `commands`, after `delayMs`. */
+function listing(commands: string[], delayMs = 0) {
+  const spy = spyOn(HistoryStore, "candidatesIn").mockImplementation(async () => {
     if (delayMs) await Bun.sleep(delayMs);
-    return { commands: [...commands], distinct };
+    return [...commands];
   });
+  restore.push(spy);
+  return spy;
+}
+
+/** deletableAmong leaving out `blocked` (a longer command protects them). */
+function guarding(blocked: Set<string>) {
+  const spy = spyOn(HistoryStore, "deletableAmong").mockImplementation(async (commands) =>
+    commands.filter((c) => !blocked.has(c))
+  );
   restore.push(spy);
   return spy;
 }
@@ -112,25 +123,125 @@ describe("a purge job", () => {
   });
 
   test("says how many it left because a longer command protects them", async () => {
-    listing(["a", "b", "c"], 5);
-    deleting();
+    listing(["a", "b", "c", "d", "e"]);
+    guarding(new Set(["b", "d"]));
+    const run = deleting();
     const jobs = new PurgeJobs();
     jobs.start({ kind: "category", category: "agent-run" }, "owner");
     const job = await settled(jobs);
-    expect(job).toMatchObject({ status: "done", deleted: 3, blocked: 2 });
+    expect(job).toMatchObject({ status: "done", deleted: 3, blocked: 2, distinctLeft: 0 });
     expect(job.message).toContain("2 left");
+    // Left out before the delete, so never refused by it (which would stop the job).
+    expect(run.mock.calls.flatMap((c) => [...c[0]])).toEqual(["a", "c", "e"]);
   });
 
-  test("runs one at a time", async () => {
+  test("checks the guard a batch at a time, right before each batch", async () => {
+    listing(many(120));
+    const guard = guarding(new Set());
+    deleting();
+    const jobs = new PurgeJobs();
+    jobs.start({ kind: "category", category: "agent-run" }, "owner");
+    await settled(jobs);
+    expect(guard.mock.calls.map((c) => c[0].length)).toEqual([50, 50, 20]);
+  });
+
+  test("goes on past a batch the guard leaves wholly out", async () => {
+    const all = many(60);
+    listing(all);
+    guarding(new Set(all.slice(0, 50)));
+    const run = deleting();
+    const jobs = new PurgeJobs();
+    jobs.start({ kind: "category", category: "agent-run" }, "owner");
+    const job = await settled(jobs);
+    expect(job).toMatchObject({ status: "done", deleted: 10, blocked: 50, distinctLeft: 0 });
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  test("queues a purge started while another runs, and starts it when that one ends", async () => {
     listing(["a", "b"]);
+    restore.push(spyOn(HistoryStore, "nearDuplicateRemovals").mockResolvedValue(["x", "y"]));
+    const run = deleting(() => false, 10);
+    const jobs = new PurgeJobs();
+    const first = jobs.start({ kind: "category", category: "agent-run" }, "owner");
+    expect(first).toMatchObject({ ok: true, job: { status: "running" } });
+    const second = jobs.start({ kind: "near-duplicates", threshold: 0.9 }, "owner");
+    expect(second).toMatchObject({ ok: true, queued: { label: "Near-duplicates", actor: "owner" }, position: 1 });
+    expect(jobs.overview().queue).toHaveLength(1);
+    // One at a time still: nothing else writes while either runs.
+    expect(jobs.acquireWriter()).toBeNull();
+
+    const last = await settled(jobs);
+    expect(last).toMatchObject({ label: "Near-duplicates", status: "done", deleted: 2 });
+    // The queued purge keeps the id it was queued under.
+    expect(last.id).toBe((second as { queued: { id: string } }).queued.id);
+    expect(run.mock.calls.flatMap((c) => [...c[0]])).toEqual(["a", "b", "x", "y"]);
+    const { queue, recent } = jobs.overview();
+    expect(queue).toEqual([]);
+    expect(recent.map((j) => j.label)).toEqual(["Near-duplicates", "Agent-run commands"]);
+  });
+
+  test("refuses the same purge twice, and more than the queue holds", async () => {
+    listing(["a"]);
+    deleting(() => false, 50);
+    const jobs = new PurgeJobs();
+    jobs.start({ kind: "category", category: "agent-run" }, "owner");
+    expect(jobs.start({ kind: "category", category: "agent-run" }, "owner")).toMatchObject({ ok: false, status: 409 });
+    for (let i = 0; i < QUEUE_MAX; i++) {
+      expect(jobs.start({ kind: "measure", measure: "length", min: 100 + i }, "owner").ok).toBe(true);
+    }
+    expect(jobs.start({ kind: "measure", measure: "length", min: 100 }, "owner")).toMatchObject({ ok: false, status: 409 });
+    expect(jobs.start({ kind: "measure", measure: "chain", min: 2 }, "owner")).toMatchObject({
+      ok: false,
+      status: 409,
+      message: expect.stringContaining("already queued"),
+    });
+    // Refusals still come before queueing: a bad spec is never queued.
+    expect(jobs.start({ kind: "measure", measure: "length", min: 5 }, "owner")).toMatchObject({ ok: false, status: 422 });
+    for (const q of jobs.overview().queue) jobs.cancel(q.id);
+    await settled(jobs);
+  });
+
+  test("takes a queued purge off the queue, which then never runs", async () => {
+    listing(["a"]);
+    const near = spyOn(HistoryStore, "nearDuplicateRemovals").mockResolvedValue(["x"]);
+    restore.push(near);
     deleting(() => false, 20);
     const jobs = new PurgeJobs();
-    expect(jobs.start({ kind: "category", category: "agent-run" }, "owner").ok).toBe(true);
-    const second = jobs.start({ kind: "near-duplicates", threshold: 0.9 }, "owner");
-    expect(second).toMatchObject({ ok: false, status: 409 });
-    expect(jobs.busy).toBe(true);
-    await settled(jobs);
-    expect(jobs.busy).toBe(false);
+    jobs.start({ kind: "category", category: "agent-run" }, "owner");
+    const queued = jobs.start({ kind: "near-duplicates", threshold: 0.9 }, "owner") as { queued: { id: string } };
+    expect(jobs.cancel(queued.queued.id)).toBe("removed");
+    expect(jobs.cancel(queued.queued.id)).toBeNull();
+    const job = await settled(jobs);
+    expect(job.label).toBe("Agent-run commands");
+    expect(near).not.toHaveBeenCalled();
+  });
+
+  test("goes on with the queue after a purge the user stopped", async () => {
+    listing(["a", "b", "c"]);
+    restore.push(spyOn(HistoryStore, "nearDuplicateRemovals").mockResolvedValue(["x"]));
+    deleting(() => false, 15);
+    const jobs = new PurgeJobs();
+    const first = jobs.start({ kind: "category", category: "agent-run" }, "owner") as { job: { id: string } };
+    jobs.start({ kind: "near-duplicates", threshold: 0.9 }, "owner");
+    expect(jobs.cancel(first.job.id)).toBe("cancelling");
+    const last = await settled(jobs);
+    expect(last).toMatchObject({ label: "Near-duplicates", status: "done" });
+    expect(jobs.overview().recent[1]!.status).toBe("cancelled");
+  });
+
+  test("drops the queue when a purge stops in trouble, and says so", async () => {
+    listing(many(3));
+    const near = spyOn(HistoryStore, "nearDuplicateRemovals").mockResolvedValue(["x"]);
+    restore.push(near);
+    deleting(() => true, 5); // every delete refused: the batch stops the job
+    const jobs = new PurgeJobs();
+    jobs.start({ kind: "category", category: "agent-run" }, "owner");
+    jobs.start({ kind: "near-duplicates", threshold: 0.9 }, "owner");
+    const job = await settled(jobs);
+    expect(job).toMatchObject({ label: "Agent-run commands", status: "stopped" });
+    expect(job.message).toContain("The queued purge was not started.");
+    expect(jobs.overview().queue).toEqual([]);
+    expect(near).not.toHaveBeenCalled();
   });
 
   test("stops between commands when asked, keeping what it did", async () => {
@@ -138,9 +249,9 @@ describe("a purge job", () => {
     deleting(() => false, 15);
     const jobs = new PurgeJobs();
     const started = jobs.start({ kind: "category", category: "agent-run" }, "owner");
-    if (!started.ok) throw new Error("did not start");
+    if (!started.ok || !("job" in started)) throw new Error("did not start");
     await Bun.sleep(20);
-    expect(jobs.cancel(started.job.id)).toBe(true);
+    expect(jobs.cancel(started.job.id)).toBe("cancelling");
     const job = await settled(jobs);
     expect(job.status).toBe("cancelled");
     expect(job.deleted).toBeGreaterThan(0);
@@ -151,11 +262,11 @@ describe("a purge job", () => {
   });
 
   test("ends as cancelled when asked while it is still listing", async () => {
-    listing([], 0, 30);
+    listing([], 30);
     const run = deleting();
     const jobs = new PurgeJobs();
     const started = jobs.start({ kind: "category", category: "agent-run" }, "owner");
-    if (!started.ok) throw new Error("did not start");
+    if (!started.ok || !("job" in started)) throw new Error("did not start");
     jobs.cancel(started.job.id);
     expect((await settled(jobs)).status).toBe("cancelled");
     expect(run).not.toHaveBeenCalled();
@@ -176,7 +287,7 @@ describe("a purge job", () => {
     const run = deleting(() => false, 2);
     const jobs = new PurgeJobs();
     const started = jobs.start({ kind: "category", category: "agent-run" }, "owner");
-    if (!started.ok) throw new Error("did not start");
+    if (!started.ok || !("job" in started)) throw new Error("did not start");
     jobs.subscribe(started.job.id, (state) => {
       if (state.deleted > 0) throw new Error("connection gone");
     });
@@ -198,7 +309,7 @@ describe("a purge job", () => {
     deleting(() => false, 5);
     const jobs = new PurgeJobs();
     const started = jobs.start({ kind: "category", category: "agent-run" }, "owner");
-    if (!started.ok) throw new Error("did not start");
+    if (!started.ok || !("job" in started)) throw new Error("did not start");
     const seen: PurgeJobState[] = [];
     const unsubscribe = jobs.subscribe(started.job.id, (s) => seen.push(s));
     expect(unsubscribe).not.toBeNull();
@@ -219,7 +330,7 @@ describe("a purge job", () => {
   });
 
   test("reports a failure to list commands as a failed job, not a crash", async () => {
-    restore.push(spyOn(HistoryStore, "commandsIn").mockRejectedValue(new Error("database is locked")));
+    restore.push(spyOn(HistoryStore, "candidatesIn").mockRejectedValue(new Error("database is locked")));
     const jobs = new PurgeJobs();
     jobs.start({ kind: "category", category: "agent-run" }, "owner");
     const job = await settled(jobs);
@@ -237,6 +348,31 @@ describe("a purge job", () => {
     expect(job).toMatchObject({ status: "done", deleted: 2, blocked: 0, label: "Near-duplicates" });
     expect(near.mock.calls[0]![0]).toBe(0.85);
     expect(audits[0]!.rule).toMatchObject({ nearDuplicates: 0.85 });
+  });
+
+  test("purges by a measure from its own listing, at the cut-off given", async () => {
+    const measured = spyOn(HistoryStore, "measuredCandidates").mockResolvedValue(["long one", "long two"]);
+    restore.push(measured);
+    deleting();
+    const jobs = new PurgeJobs();
+    const started = jobs.start({ kind: "measure", measure: "length", min: 800 }, "owner");
+    expect(started).toMatchObject({ ok: true, job: { label: "Long commands (800+ characters)" } });
+    const job = await settled(jobs);
+    expect(job).toMatchObject({ status: "done", deleted: 2 });
+    expect(measured.mock.calls[0]![0].id).toBe("length");
+    expect(measured.mock.calls[0]![1]).toBe(800);
+    expect(audits[0]!.rule).toMatchObject({ mode: "exact", measure: "length", min: 800 });
+  });
+
+  test("refuses a measure cut-off below its floor, and an unknown measure", () => {
+    const jobs = new PurgeJobs();
+    expect(jobs.start({ kind: "measure", measure: "length", min: 99 }, "owner")).toMatchObject({ ok: false, status: 422 });
+    expect(jobs.start({ kind: "measure", measure: "chain", min: 0 }, "owner")).toMatchObject({ ok: false, status: 422 });
+    expect(jobs.start({ kind: "measure", measure: "length", min: 150.5 }, "owner")).toMatchObject({ ok: false, status: 422 });
+    expect(
+      jobs.start({ kind: "measure", measure: "width" as "length", min: 200 }, "owner")
+    ).toMatchObject({ ok: false, status: 404 });
+    expect(jobs.current()).toBeNull();
   });
 
   test("keeps the uncertainty warning when a cancel coincides with a delete atuin may have half done", async () => {
@@ -260,10 +396,9 @@ describe("a purge job", () => {
     // Five eligible, a cap of three: the job takes three and says more are left.
     const all = many(5);
     restore.push(
-      spyOn(HistoryStore, "commandsIn").mockImplementation(async (_id, limit) => ({
-        commands: all.slice(0, Math.min(limit ?? all.length, all.length)),
-        distinct: all.length + 5,
-      }))
+      spyOn(HistoryStore, "candidatesIn").mockImplementation(async (_id, limit) =>
+        all.slice(0, Math.min(limit ?? all.length, all.length))
+      )
     );
     deleting();
     const jobs = new PurgeJobs();
@@ -277,10 +412,9 @@ describe("a purge job", () => {
   test("does not claim more are left when the listing is exactly full", async () => {
     const all = many(3);
     restore.push(
-      spyOn(HistoryStore, "commandsIn").mockImplementation(async (_id, limit) => ({
-        commands: all.slice(0, Math.min(limit ?? all.length, all.length)),
-        distinct: all.length,
-      }))
+      spyOn(HistoryStore, "candidatesIn").mockImplementation(async (_id, limit) =>
+        all.slice(0, Math.min(limit ?? all.length, all.length))
+      )
     );
     deleting();
     const jobs = new PurgeJobs();

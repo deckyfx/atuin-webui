@@ -19,6 +19,12 @@ export interface VerbPreview extends PreviewResult {
    * otherwise. Sent back with the purge so only those copies are deleted.
    */
   bareCopies: string | null;
+  /**
+   * Entries that are the verb run straight into a separator (`verb;`,
+   * `verb|less`): they go too, by exact match, before the bare half. Included
+   * in `total`.
+   */
+  joined: number;
 }
 
 /**
@@ -69,15 +75,17 @@ export class VerbPurge {
   static async preview(verb: string, db: HistoryDb = getHistoryDb()): Promise<VerbPreview> {
     const withArgs = await AtuinCli.previewVerb(verb);
     const bare = await ExactDelete.bareVerbScope(withArgs.verb, db);
+    const joined = await ExactDelete.joinedForms(withArgs.verb, db);
     const removable = bare.overmatches === 0 ? bare.matched : 0;
     return {
       ...withArgs,
-      total: withArgs.total + removable,
-      unique: withArgs.unique + (removable > 0 ? 1 : 0),
-      sample: removable > 0 ? [withArgs.verb, ...withArgs.sample] : withArgs.sample,
+      total: withArgs.total + joined.rows + removable,
+      unique: withArgs.unique + joined.commands.length + (removable > 0 ? 1 : 0),
+      sample: [...(removable > 0 ? [withArgs.verb] : []), ...joined.commands, ...withArgs.sample],
       bare: removable,
       bareKept: bare.matched - removable,
       bareCopies: removable > 0 ? await ExactDelete.exactCopies(withArgs.verb, db) : null,
+      joined: joined.rows,
     };
   }
 
@@ -171,7 +179,34 @@ export class VerbPurge {
       );
     }
     if (!res.ok) return failed((res.stderr || "").trim() || `atuin exited ${res.exitCode}.`);
-    const removedWithArgs = res.nothingMatched ? 0 : withArgs;
+    let removedWithArgs = res.nothingMatched ? 0 : withArgs;
+
+    // The verb run straight into a separator (`verb;`, `verb|less`): an
+    // invocation the spaced prefix missed, and one that would block the bare
+    // delete below. Each by exact match, guarded like any other; one that is
+    // refused stays, and then so does the bare verb (its delete refuses too).
+    try {
+      const joined = await ExactDelete.joinedForms(name, history);
+      if (joined.commands.length > 0) {
+        const { results, removedRows } = await ExactDelete.run(joined.commands, { db: history });
+        removedWithArgs += removedRows;
+        if (results.some((r) => r.outcomeUnknown)) {
+          return {
+            ...failed(
+              `Removed ${removedWithArgs} with arguments; atuin failed while removing \`${name}\` run into a separator ` +
+                "and may have removed more. Preview again before retrying.",
+              removedWithArgs
+            ),
+            outcomeUnknown: true,
+          };
+        }
+      }
+    } catch (err) {
+      return failed(
+        `Removed ${removedWithArgs} with arguments; could not read the forms run into a separator. ${err instanceof Error ? err.message : ""}`.trim(),
+        removedWithArgs
+      );
+    }
 
     if (bare.count === 0) {
       // Confirmed to stay. Counted for the report only: a failure to count

@@ -28,6 +28,7 @@ import { OidcLinkStore } from "../stores/oidc-link-store";
 import { APP_VERSION } from "../version";
 import { InsightsStore } from "../stores/insights-store";
 import { insightsGuard, insightsQuerySchema, topCommandsQuerySchema } from "./insights-params";
+import { measureOf, refuseCutoff } from "../lib/measures";
 
 /** Body schema for a batch-selection rule. Mirrors {@link SearchRule}. */
 /**
@@ -744,6 +745,8 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         return { message: started.message, ...(started.current ? { job: started.current } : {}) };
       }
       set.status = 202;
+      // Queued behind the running purge: it starts when that one ends.
+      if ("queued" in started) return { queued: started.queued, position: started.position };
       return { job: started.job };
     },
     {
@@ -751,11 +754,18 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         t.Object({ kind: t.Literal("category"), category: t.String({ minLength: 1, maxLength: 64 }) }),
         // As /history/near-duplicates: below 0.5 the clusters stop being duplicates.
         t.Object({ kind: t.Literal("near-duplicates"), threshold: t.Number({ minimum: 0.5, maximum: 1 }) }),
+        // Each measure's own floor and ceiling are checked by start() (422).
+        t.Object({
+          kind: t.Literal("measure"),
+          measure: t.Union([t.Literal("length"), t.Literal("chain")]),
+          min: t.Integer({ minimum: 1 }),
+        }),
       ]),
     }
   )
-  // The running job, or the last to finish, so a reloaded page can attach.
-  .get("/jobs/current", () => ({ job: purgeJobs.current() }))
+  // The running job, or the last to finish, so a reloaded page can attach;
+  // with what is queued and what finished lately, for the queue panel.
+  .get("/jobs/current", () => purgeJobs.overview())
   .get(
     "/jobs/:id/events",
     ({ params, request, set }) => {
@@ -769,9 +779,11 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .post(
     "/jobs/:id/cancel",
     ({ params, set }) => {
-      if (purgeJobs.cancel(params.id)) return { cancelling: true };
+      const outcome = purgeJobs.cancel(params.id);
+      if (outcome === "cancelling") return { cancelling: true };
+      if (outcome === "removed") return { removed: true };
       set.status = 409;
-      return { message: "That purge is not running." };
+      return { message: "That purge is not running or queued." };
     },
     { params: t.Object({ id: t.String({ minLength: 1, maxLength: 64 }) }) }
   )
@@ -792,6 +804,29 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       commands: await HistoryStore.nearDuplicateRemovals(query.threshold ?? 0.9, MAX_COMMAND_BATCH),
     }),
     { query: t.Object({ threshold: t.Optional(t.Numeric({ minimum: 0.5, maximum: 1 })) }) }
+  )
+  // Analysis's slider purges (lib/measures): what a cut-off takes, before
+  // the page offers to purge it.
+  .get(
+    "/history/measure/:measure",
+    async ({ params, query, set }) => {
+      const measure = measureOf(params.measure);
+      if (!measure) {
+        set.status = 404;
+        return { message: `Unknown measure: ${params.measure}` };
+      }
+      const min = query.min ?? measure.initial;
+      const refused = refuseCutoff(measure, min);
+      if (refused) {
+        set.status = 422;
+        return { message: refused };
+      }
+      return await HistoryStore.measured(measure, min);
+    },
+    {
+      params: t.Object({ measure: t.String({ minLength: 1, maxLength: 32 }) }),
+      query: t.Object({ min: t.Optional(t.Numeric()) }),
+    }
   )
   .get("/history/hosts", async () => await HistoryStore.byHost())
   .get("/history/verbs", async () => await HistoryStore.topVerbs(20))

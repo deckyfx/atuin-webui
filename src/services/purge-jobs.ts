@@ -2,6 +2,7 @@ import { describePurgeStop, purgeStop, type PurgeStop } from "../lib/purge-stop"
 import { HistoryStore } from "../stores/history-store";
 import { runExactBatch, type ExactBatchAnswer } from "./exact-batch";
 import type { ExactDeleteResult } from "./exact-delete";
+import { describeCutoff, measureOf, refuseCutoff, type MeasureId } from "../lib/measures";
 
 /**
  * Purges that delete commands one at a time, run on the server.
@@ -31,7 +32,9 @@ import type { ExactDeleteResult } from "./exact-delete";
 /** What a job purges. */
 export type PurgeJobSpec =
   | { kind: "category"; category: string }
-  | { kind: "near-duplicates"; threshold: number };
+  | { kind: "near-duplicates"; threshold: number }
+  /** Every command at or above `min` on a measure (lib/measures): its length, its `&&` count. */
+  | { kind: "measure"; measure: MeasureId; min: number };
 
 export type PurgeJobStatus = "running" | "done" | "stopped" | "cancelled" | "failed";
 
@@ -59,9 +62,10 @@ export interface PurgeJobState {
   /** Of those, how many it has not reached yet. */
   distinctLeft: number;
   /**
-   * Commands in the category it left out from the start because they cannot
-   * be removed one at a time (a longer command starts the same way, and
-   * atuin's delete would take it too). 0 for near-duplicates.
+   * Listed commands it left out because they cannot be removed one at a
+   * time (a longer command starts the same way, and atuin's delete would
+   * take it too). Counted as it goes: each batch is checked right before it
+   * is deleted.
    */
   blocked: number;
   /** More were eligible than one job lists (LISTING_MAX): running it again takes the rest. */
@@ -70,6 +74,35 @@ export interface PurgeJobState {
   stop: PurgeStop | null;
   /** The outcome in words, once finished. */
   message: string | null;
+}
+
+/** A purge waiting for the running one to end. */
+export interface QueuedPurge {
+  id: string;
+  spec: PurgeJobSpec;
+  label: string;
+  actor: string;
+  queuedAt: number;
+}
+
+/** What the queue panel shows: the running job (or the last to finish), what waits, what finished lately. */
+export interface PurgeJobsOverview {
+  job: PurgeJobState | null;
+  queue: QueuedPurge[];
+  recent: PurgeJobState[];
+}
+
+/** The most purges that may wait at once. */
+export const QUEUE_MAX = 10;
+
+/** Finished jobs kept for the queue panel. */
+const RECENT_MAX = 5;
+
+/** A spec's guards and label, worked out when it is started or queued. */
+interface Resolved {
+  label: string;
+  everyCopy?: string;
+  atuinAuthor?: string;
 }
 
 /** Commands per batch: the page's own size, and one audit entry each. */
@@ -94,6 +127,10 @@ export class PurgeJobs {
   /** The most commands one job lists; a field so a test can make it small. */
   private listingMax = LISTING_MAX;
   private readonly listeners = new Set<Listener>();
+  /** Purges started while another ran, in order; each starts as the one before it ends. */
+  private queue: Array<QueuedPurge & { resolved: Resolved }> = [];
+  /** The latest finished jobs, newest first. */
+  private recent: PurgeJobState[] = [];
   private lastEmit = 0;
   private pending: ReturnType<typeof setTimeout> | null = null;
 
@@ -124,13 +161,44 @@ export class PurgeJobs {
     return this.job ? { ...this.job } : null;
   }
 
+  /** The running job (or the last to finish), the queue and the latest outcomes. */
+  overview(): PurgeJobsOverview {
+    return {
+      job: this.current(),
+      queue: this.queue.map(({ resolved: _resolved, ...item }) => ({ ...item })),
+      recent: this.recent.map((job) => ({ ...job })),
+    };
+  }
+
   /**
-   * Starts a job, or says why not: another is running (409), the category
-   * is unknown (404) or is not purged one command at a time (422).
+   * Starts a job, queues it behind the running one, or says why not: the
+   * category is unknown (404) or is not purged one command at a time (422),
+   * the same purge already waits or runs, the queue is full, or something
+   * else is writing to atuin (409).
    */
-  start(spec: PurgeJobSpec, actor: string): { ok: true; job: PurgeJobState } | StartRefusal {
+  start(
+    spec: PurgeJobSpec,
+    actor: string
+  ): { ok: true; job: PurgeJobState } | { ok: true; queued: QueuedPurge; position: number } | StartRefusal {
+    const resolved = resolve(spec);
+    if (!resolved.ok) return resolved;
     if (this.busy) {
-      return { ok: false, status: 409, message: "Another purge is running. Wait for it, or stop it.", current: this.current()! };
+      const key = specKey(spec);
+      if (specKey(this.job!.spec) === key || this.queue.some((q) => specKey(q.spec) === key)) {
+        return { ok: false, status: 409, message: `${resolved.label} is already running or queued.`, current: this.current()! };
+      }
+      if (this.queue.length >= QUEUE_MAX) {
+        return {
+          ok: false,
+          status: 409,
+          message: `${QUEUE_MAX} purges are already queued. Wait for some to finish.`,
+          current: this.current()!,
+        };
+      }
+      const item = { id: crypto.randomUUID(), spec, label: resolved.label, actor, queuedAt: Date.now(), resolved };
+      this.queue.push(item);
+      const { resolved: _resolved, ...queued } = item;
+      return { ok: true, queued: { ...queued }, position: this.queue.length };
     }
     if (this.writers > 0) {
       return {
@@ -139,29 +207,16 @@ export class PurgeJobs {
         message: "Something else is writing to atuin right now (a sync or a delete). Try again in a moment.",
       };
     }
-    let label: string;
-    let everyCopy: string | undefined;
-    let atuinAuthor: string | undefined;
-    if (spec.kind === "category") {
-      const category = HistoryStore.categories().find((c) => c.id === spec.category);
-      if (!category) return { ok: false, status: 404, message: `Unknown category: ${spec.category}` };
-      if (category.purge.kind !== "exact") {
-        return { ok: false, status: 422, message: `${category.label} is not purged one command at a time.` };
-      }
-      label = category.label;
-      // The category's per-copy rule (Agent-run: every copy an agent's),
-      // re-checked right before each delete, as for a page's batch.
-      everyCopy = category.copyPredicate;
-      atuinAuthor = category.atuinAuthor;
-    } else {
-      label = "Near-duplicates";
-    }
+    return { ok: true, job: this.launch(spec, actor, resolved) };
+  }
 
+  /** Makes `spec` the running job and starts it. */
+  private launch(spec: PurgeJobSpec, actor: string, resolved: Resolved, id: string = crypto.randomUUID()): PurgeJobState {
     this.cancelled = false;
     this.job = {
-      id: crypto.randomUUID(),
+      id,
       spec,
-      label,
+      label: resolved.label,
       actor,
       status: "running",
       startedAt: Date.now(),
@@ -179,18 +234,24 @@ export class PurgeJobs {
       message: null,
     };
     const job = this.job;
-    void this.run(job, { everyCopy, atuinAuthor });
-    return { ok: true, job: { ...job } };
+    void this.run(job, { everyCopy: resolved.everyCopy, atuinAuthor: resolved.atuinAuthor });
+    return { ...job };
   }
 
   /**
-   * Asks the running job `id` to stop after the command in progress. False
-   * when it is not the running job.
+   * Asks the running job `id` to stop after the command in progress
+   * ("cancelling"; what is queued behind it still runs), or takes queued
+   * purge `id` off the queue ("removed"). Null when `id` is neither.
    */
-  cancel(id: string): boolean {
-    if (!this.busy || this.job?.id !== id) return false;
-    this.cancelled = true;
-    return true;
+  cancel(id: string): "cancelling" | "removed" | null {
+    if (this.busy && this.job?.id === id) {
+      this.cancelled = true;
+      return "cancelling";
+    }
+    const at = this.queue.findIndex((q) => q.id === id);
+    if (at === -1) return null;
+    this.queue.splice(at, 1);
+    return "removed";
   }
 
   /**
@@ -213,24 +274,36 @@ export class PurgeJobs {
       // One more than the cap, to tell a listing that is exactly full from
       // one that left some out.
       const asked = this.listingMax + 1;
+      // Every candidate, quickly: the guard against a longer command that
+      // starts the same way is applied a batch at a time below, so the job
+      // shows progress from the start instead of after one long query.
+      const spec = job.spec;
       const listed =
-        job.spec.kind === "category"
-          ? await HistoryStore.commandsIn(job.spec.category, asked)
-          : { commands: await HistoryStore.nearDuplicateRemovals(job.spec.threshold, asked), distinct: null };
+        spec.kind === "category"
+          ? await HistoryStore.candidatesIn(spec.category, asked)
+          : spec.kind === "measure"
+            ? // Checked by start(): a job only exists for a known measure.
+              await HistoryStore.measuredCandidates(measureOf(spec.measure)!, spec.min, asked)
+            : await HistoryStore.nearDuplicateRemovals(spec.threshold, asked);
       if (this.cancelled) return this.finish(job, "cancelled");
-      const pending = listed.commands.slice(0, this.listingMax);
+      const pending = listed.slice(0, this.listingMax);
       job.total = pending.length;
       job.distinctLeft = pending.length;
-      // A full listing may have stopped at the cap: what it left out is not
-      // known to be protected, only not listed.
-      job.truncated = listed.commands.length > this.listingMax;
-      job.blocked =
-        listed.distinct === null || job.truncated ? 0 : Math.max(listed.distinct - pending.length, 0);
+      job.truncated = listed.length > this.listingMax;
       this.emit(job, true);
 
       for (let at = 0; at < pending.length; at += PURGE_BATCH) {
         if (this.cancelled) return this.finish(job, "cancelled");
-        const commands = pending.slice(at, at + PURGE_BATCH);
+        const slice = pending.slice(at, at + PURGE_BATCH);
+        // Checked now, against the history as it is now: left out rather
+        // than refused by the delete, which would stop the job.
+        const commands = await HistoryStore.deletableAmong(slice);
+        job.blocked += slice.length - commands.length;
+        if (commands.length === 0) {
+          job.distinctLeft = Math.max(pending.length - at - slice.length, 0);
+          this.emit(job);
+          continue;
+        }
 
         // Counted live as each command finishes, then replaced by the
         // batch's own tally, which is what the audit log records.
@@ -241,7 +314,7 @@ export class PurgeJobs {
           rule: {
             mode: "exact",
             requested: commands.length,
-            ...(job.spec.kind === "category" ? { category: job.spec.category } : { nearDuplicates: job.spec.threshold }),
+            ...auditScope(job.spec),
             job: job.id,
           },
           commands,
@@ -258,7 +331,7 @@ export class PurgeJobs {
         settle(job, before, body);
         // The commands this batch reached, whatever came of them: all of it,
         // or fewer when a cancel stopped it partway.
-        const reached = body.deleted + body.alreadyGone + body.refused.length;
+        const reached = slice.length - commands.length + body.deleted + body.alreadyGone + body.refused.length;
         job.distinctLeft = Math.max(pending.length - at - reached, 0);
         job.batches += 1;
         this.emit(job, true);
@@ -295,11 +368,23 @@ export class PurgeJobs {
     } else if (status === "cancelled") {
       job.message = `Stopped after ${removed}.`;
     } else if (status === "stopped" && job.stop) {
-      const noun = job.spec.kind === "category" ? "commands" : "near-duplicates";
+      const noun = job.spec.kind === "near-duplicates" ? "near-duplicates" : "commands";
       job.message = describePurgeStop(job.stop, job.deleted, lastBatch, noun).text;
+    }
+    // What is queued runs next, unless this one ended in trouble (atuin
+    // failing, refusing, or recording what it deleted): the next would most
+    // likely meet the same, so the queue is dropped and says so.
+    const next = status === "done" || status === "cancelled" ? this.queue.shift() : undefined;
+    if (!next && this.queue.length > 0) {
+      const n = this.queue.length;
+      job.message = `${job.message ?? `${job.label}: ${status}.`} ${n === 1 ? "The queued purge was" : `The ${n} queued purges were`} not started.`;
+      this.queue = [];
     }
     this.emit(job, true);
     this.listeners.clear();
+    this.recent = [{ ...job }, ...this.recent].slice(0, RECENT_MAX);
+    // Started straight away, so no other writer slips in between.
+    if (next) this.launch(next.spec, next.actor, next.resolved, next.id);
   }
 
   /** Sends `job` to the listeners: now when `force`, else at most every EMIT_EVERY_MS. */
@@ -327,6 +412,52 @@ export class PurgeJobs {
     const wait = EMIT_EVERY_MS - (Date.now() - this.lastEmit);
     if (wait <= 0) send();
     else this.pending = setTimeout(send, wait);
+  }
+}
+
+/** A spec's label and guards, or why it cannot run. */
+function resolve(spec: PurgeJobSpec): ({ ok: true } & Resolved) | StartRefusal {
+  if (spec.kind === "category") {
+    const category = HistoryStore.categories().find((c) => c.id === spec.category);
+    if (!category) return { ok: false, status: 404, message: `Unknown category: ${spec.category}` };
+    if (category.purge.kind !== "exact") {
+      return { ok: false, status: 422, message: `${category.label} is not purged one command at a time.` };
+    }
+    // The category's per-copy rule (Agent-run: every copy an agent's),
+    // re-checked right before each delete, as for a page's batch.
+    return { ok: true, label: category.label, everyCopy: category.copyPredicate, atuinAuthor: category.atuinAuthor };
+  }
+  if (spec.kind === "measure") {
+    const measure = measureOf(spec.measure);
+    if (!measure) return { ok: false, status: 404, message: `Unknown measure: ${spec.measure}` };
+    const refused = refuseCutoff(measure, spec.min);
+    if (refused) return { ok: false, status: 422, message: refused };
+    return { ok: true, label: `${measure.label} (${describeCutoff(measure, spec.min)})` };
+  }
+  return { ok: true, label: "Near-duplicates" };
+}
+
+/** Two specs that purge the same thing have the same key. */
+function specKey(spec: PurgeJobSpec): string {
+  switch (spec.kind) {
+    case "category":
+      return `category:${spec.category}`;
+    case "measure":
+      return `measure:${spec.measure}:${spec.min}`;
+    case "near-duplicates":
+      return `near-duplicates:${spec.threshold}`;
+  }
+}
+
+/** What a job's audit entries name as the scope of each batch. */
+function auditScope(spec: PurgeJobSpec): Record<string, string | number> {
+  switch (spec.kind) {
+    case "category":
+      return { category: spec.category };
+    case "measure":
+      return { measure: spec.measure, min: spec.min };
+    case "near-duplicates":
+      return { nearDuplicates: spec.threshold };
   }
 }
 

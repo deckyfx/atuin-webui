@@ -35,7 +35,8 @@ beforeEach(() => {
     spyOn(AuditStore, "complete").mockResolvedValue(undefined),
     spyOn(HistoryStore, "categories").mockReturnValue([MULTILINE]),
     // Listed once per job.
-    spyOn(HistoryStore, "commandsIn").mockResolvedValue({ commands: ["one", "two", "three"], distinct: 3 }),
+    spyOn(HistoryStore, "candidatesIn").mockResolvedValue(["one", "two", "three"]),
+    spyOn(HistoryStore, "deletableAmong").mockImplementation(async (commands) => [...commands]),
     // A slow delete, so a test can act while the job is running.
     spyOn(ExactDelete, "run").mockImplementation(async (commands, options) => {
       const results: ExactDeleteResult[] = [];
@@ -63,6 +64,34 @@ async function start(): Promise<string> {
 }
 
 describe("purge job routes", () => {
+  test("start a purge by measure, and refuse a cut-off below its floor", async () => {
+    restore.push(spyOn(HistoryStore, "measuredCandidates").mockResolvedValue(["a long one"]));
+    const low = await call("/api/jobs", json("POST", { kind: "measure", measure: "length", min: 50 }));
+    expect(low.status).toBe(422);
+    const unknown = await call("/api/jobs", json("POST", { kind: "measure", measure: "width", min: 500 }));
+    expect(unknown.status).toBe(422); // not in the schema's union
+    const res = await call("/api/jobs", json("POST", { kind: "measure", measure: "chain", min: 2 }));
+    expect(res.status).toBe(202);
+    expect(((await res.json()) as { job: { label: string } }).job.label).toBe("Chained commands (2+ &&)");
+  });
+
+  test("count what a measure's cut-off takes, defaulting to its starting cut-off", async () => {
+    const measured = spyOn(HistoryStore, "measured").mockImplementation(async (_m, min) => ({
+      min,
+      count: 4,
+      distinct: 3,
+      multiline: 1,
+      sample: ["x"],
+    }));
+    restore.push(measured);
+    const res = await call("/api/history/measure/length?min=800");
+    expect(await res.json()).toMatchObject({ min: 800, count: 4, distinct: 3 });
+    await call("/api/history/measure/chain");
+    expect(measured.mock.calls[1]![1]).toBe(3);
+    expect((await call("/api/history/measure/length?min=10")).status).toBe(422);
+    expect((await call("/api/history/measure/width?min=500")).status).toBe(404);
+  });
+
   test("start a job, then report it as current until it is done", async () => {
     const id = await start();
     const current = (await (await call("/api/jobs/current")).json()) as { job: { id: string; status: string } };
@@ -89,13 +118,19 @@ describe("purge job routes", () => {
     expect(states.at(-1)).toMatchObject({ status: "done", deleted: 3 });
   });
 
-  test("hold other deletes and a second job while one runs", async () => {
+  test("hold other deletes while one runs, and queue a second job behind it", async () => {
+    restore.push(spyOn(HistoryStore, "nearDuplicateRemovals").mockResolvedValue([]));
     await start();
     const del = await call("/api/history/delete-batch", json("POST", { commands: ["x"] }));
     expect(del.status).toBe(409);
     const second = await call("/api/jobs", json("POST", { kind: "near-duplicates", threshold: 0.9 }));
-    expect(second.status).toBe(409);
-    expect(((await second.json()) as { job?: unknown }).job).toBeDefined();
+    expect(second.status).toBe(202);
+    const body = (await second.json()) as { queued: { id: string; label: string }; position: number };
+    expect(body).toMatchObject({ queued: { label: "Near-duplicates" }, position: 1 });
+    const overview = (await (await call("/api/jobs/current")).json()) as { queue: Array<{ id: string }> };
+    expect(overview.queue.map((q) => q.id)).toEqual([body.queued.id]);
+    // A queued purge is taken off with the same cancel.
+    expect(await (await call(`/api/jobs/${body.queued.id}/cancel`, json("POST"))).json()).toEqual({ removed: true });
   });
 
   test("stop a running job on request, and refuse to stop one that is not running", async () => {

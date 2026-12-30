@@ -51,6 +51,7 @@ export function TopRibbon() {
   const loadStatus = useStatusStore((s) => s.load);
   const [syncing, setSyncing] = useState(false);
   const purgeRunning = usePurgeRunning();
+  const queued = usePurgeJobStore((s) => s.queue.length);
 
   // The ribbon is mounted on every page, so it owns the one status request;
   // the brand header reads the version from the same response.
@@ -120,12 +121,13 @@ export function TopRibbon() {
         <a
           href="#analysis"
           className="flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1.5 text-xs text-ink-muted hover:text-ink hover:bg-hover"
-          title="Open Analysis to follow or stop it"
+          title="Open Analysis to follow it, stop it, or see the queue"
         >
           <Loader2 size={13} className="motion-safe:animate-spin" aria-hidden="true" />
           Purging {purgeRunning.label}
           {purgeRunning.total > 0 &&
             ` · ${(purgeRunning.total - purgeRunning.distinctLeft).toLocaleString()}/${purgeRunning.total.toLocaleString()}`}
+          {queued > 0 && <span className="text-ink-subtle">{` · +${queued} queued`}</span>}
         </a>
       )}
 

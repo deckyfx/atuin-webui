@@ -1,15 +1,22 @@
 import { create } from "zustand";
-import type { PurgeJobState } from "../../services/purge-jobs";
+import type { PurgeJobsOverview, PurgeJobState, QueuedPurge } from "../../services/purge-jobs";
 import { getJson } from "../lib/http";
 
 /** How often the running job is re-read while one runs and no page streams it. */
 const POLL_MS = 3_000;
+
+/** How soon after a job ends the store looks again: the next queued one starts at once. */
+const NEXT_MS = 300;
 
 interface PurgeJobStore {
   /** The purge job running on the server, as far as this tab knows; null when none. */
   running: PurgeJobState | null;
   /** The last job seen to finish, with its outcome: what a page following it by polling reports. */
   finished: PurgeJobState | null;
+  /** Purges waiting for the running one, in order, as of the last read. */
+  queue: QueuedPurge[];
+  /** The latest finished purges, newest first, as of the last read. */
+  recent: PurgeJobState[];
   /** Records a job's state, from the page streaming it or from {@link refresh}. */
   publish(job: PurgeJobState | null): void;
   /**
@@ -43,10 +50,17 @@ let refreshes = 0;
 export const usePurgeJobStore = create<PurgeJobStore>((set, get) => ({
   running: null,
   finished: null,
+  queue: [],
+  recent: [],
   publish(job) {
     generation++;
-    if (job && job.status !== "running") set({ running: null, finished: job });
-    else set({ running: job });
+    if (job && job.status !== "running") {
+      set({ running: null, finished: job });
+      // What was queued behind it has started: read it, rather than wait
+      // for whoever streams the next job to say so.
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => get().refresh(), NEXT_MS);
+    } else set({ running: job });
   },
   refresh(retries = 0) {
     if (timer) {
@@ -58,7 +72,7 @@ export const usePurgeJobStore = create<PurgeJobStore>((set, get) => ({
     const again = () => {
       timer = setTimeout(() => get().refresh(), POLL_MS);
     };
-    return getJson<{ job: PurgeJobState | null }>("/api/jobs/current")
+    return getJson<PurgeJobsOverview>("/api/jobs/current")
       .then((body) => {
         // A newer refresh is out: its answer decides, and it reschedules.
         if (mine !== refreshes) return;
@@ -69,8 +83,24 @@ export const usePurgeJobStore = create<PurgeJobStore>((set, get) => ({
           if (get().running) again();
           return;
         }
-        get().publish(body.job);
-        if (body.job?.status === "running") again();
+        set({ queue: body.queue ?? [], recent: body.recent ?? [] });
+        // The job this tab followed ended and the next queued one took its
+        // place between two reads: record how it ended (the page reports it)
+        // before the next one replaces it.
+        const was = get().running;
+        if (was && body.job?.id !== was.id) {
+          const ended = (body.recent ?? []).find((j) => j.id === was.id);
+          if (ended) set({ finished: ended });
+        }
+        // Set here, not through publish(): a read that finds no job running
+        // must not schedule another read (publish looks again after a job
+        // ends, for the next queued one).
+        generation++;
+        if (body.job?.status === "running") {
+          set({ running: body.job });
+          again();
+        } else if (body.job) set({ running: null, finished: body.job });
+        else set({ running: null });
       })
       .catch(() => {
         if (mine !== refreshes) return;
