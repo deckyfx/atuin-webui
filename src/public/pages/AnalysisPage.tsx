@@ -60,7 +60,7 @@ function PurgeJobBanner({
     <div role="status" aria-live="polite" className="rounded-xl border border-line bg-raised p-4 flex items-start justify-between gap-4">
       <div className="min-w-0 text-sm">
         <p className="font-medium text-ink inline-flex items-center gap-2">
-          <Loader2 size={14} className="animate-spin text-ink-muted" aria-hidden="true" />
+          <Loader2 size={14} className="motion-safe:animate-spin text-ink-muted" aria-hidden="true" />
           Purging {job.label}
         </p>
         <p className="text-xs text-ink-muted mt-1">
@@ -277,6 +277,9 @@ export function AnalysisPage() {
 
       {purgeJob.running && (
         <PurgeJobBanner
+          // One per job: a banner left "Stopping…" for one must not carry
+          // over to the next.
+          key={purgeJob.running.id}
           job={purgeJob.running}
           connection={purgeJob.connection}
           onStop={() =>

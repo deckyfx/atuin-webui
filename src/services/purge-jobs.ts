@@ -64,6 +64,8 @@ export interface PurgeJobState {
    * atuin's delete would take it too). 0 for near-duplicates.
    */
   blocked: number;
+  /** More were eligible than one job lists (LISTING_MAX): running it again takes the rest. */
+  truncated: boolean;
   /** Why a stopped job stopped. */
   stop: PurgeStop | null;
   /** The outcome in words, once finished. */
@@ -87,6 +89,10 @@ export type StartRefusal = { ok: false; status: 404 | 409 | 422; message: string
 export class PurgeJobs {
   private job: PurgeJobState | null = null;
   private cancelled = false;
+  /** Other actions writing to atuin right now (a sync, a delete); see {@link acquireWriter}. */
+  private writers = 0;
+  /** The most commands one job lists; a field so a test can make it small. */
+  private listingMax = LISTING_MAX;
   private readonly listeners = new Set<Listener>();
   private lastEmit = 0;
   private pending: ReturnType<typeof setTimeout> | null = null;
@@ -94,6 +100,23 @@ export class PurgeJobs {
   /** Whether a job is deleting right now. Other deletes wait for it. */
   get busy(): boolean {
     return this.job?.status === "running";
+  }
+
+  /**
+   * Admits another action that writes to atuin (a sync, a delete, an atuin
+   * update): a release function to call when it is done, or null while a job
+   * runs. Taken before the action starts and checked by {@link start}, so a
+   * job and the other writers exclude each other whichever comes first.
+   */
+  acquireWriter(): (() => void) | null {
+    if (this.busy) return null;
+    this.writers += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.writers -= 1;
+    };
   }
 
   /** The running job, or else the last one to finish; null before any. */
@@ -108,6 +131,13 @@ export class PurgeJobs {
   start(spec: PurgeJobSpec, actor: string): { ok: true; job: PurgeJobState } | StartRefusal {
     if (this.busy) {
       return { ok: false, status: 409, message: "Another purge is running. Wait for it, or stop it.", current: this.current()! };
+    }
+    if (this.writers > 0) {
+      return {
+        ok: false,
+        status: 409,
+        message: "Something else is writing to atuin right now (a sync or a delete). Try again in a moment.",
+      };
     }
     let label: string;
     let everyCopy: string | undefined;
@@ -144,6 +174,7 @@ export class PurgeJobs {
       total: 0,
       distinctLeft: 0,
       blocked: 0,
+      truncated: false,
       stop: null,
       message: null,
     };
@@ -179,15 +210,22 @@ export class PurgeJobs {
     try {
       // Listed once: the job goes through what was there when it started,
       // so a command recorded meanwhile is never deleted unseen.
+      // One more than the cap, to tell a listing that is exactly full from
+      // one that left some out.
+      const asked = this.listingMax + 1;
       const listed =
         job.spec.kind === "category"
-          ? await HistoryStore.commandsIn(job.spec.category, LISTING_MAX)
-          : { commands: await HistoryStore.nearDuplicateRemovals(job.spec.threshold, LISTING_MAX), distinct: null };
+          ? await HistoryStore.commandsIn(job.spec.category, asked)
+          : { commands: await HistoryStore.nearDuplicateRemovals(job.spec.threshold, asked), distinct: null };
       if (this.cancelled) return this.finish(job, "cancelled");
-      const pending = listed.commands;
+      const pending = listed.commands.slice(0, this.listingMax);
       job.total = pending.length;
       job.distinctLeft = pending.length;
-      job.blocked = listed.distinct === null ? 0 : Math.max(listed.distinct - pending.length, 0);
+      // A full listing may have stopped at the cap: what it left out is not
+      // known to be protected, only not listed.
+      job.truncated = listed.commands.length > this.listingMax;
+      job.blocked =
+        listed.distinct === null || job.truncated ? 0 : Math.max(listed.distinct - pending.length, 0);
       this.emit(job, true);
 
       for (let at = 0; at < pending.length; at += PURGE_BATCH) {
@@ -225,11 +263,11 @@ export class PurgeJobs {
         job.batches += 1;
         this.emit(job, true);
 
-        // A cancel mid-batch leaves part of it unprocessed: say so as a
-        // cancel, not as one of purgeStop's reasons.
-        if (this.cancelled) return this.finish(job, "cancelled");
         // No "repeated": each batch is a new slice of the listing.
         const stop = purgeStop(body, commands, null);
+        // A cancel mid-batch is reported as one, unless atuin failed partway
+        // through a delete meanwhile: that warning must not be lost.
+        if (this.cancelled && stop !== "uncertain") return this.finish(job, "cancelled");
         if (stop) {
           job.stop = stop;
           return this.finish(job, "stopped", commands.length);
@@ -252,7 +290,8 @@ export class PurgeJobs {
         (job.refused > 0 ? ` ${job.refused.toLocaleString()} refused; the audit log says why.` : "") +
         (job.blocked > 0
           ? ` ${job.blocked.toLocaleString()} left: a longer command starts the same way, so deleting one would take the other too.`
-          : "");
+          : "") +
+        (job.truncated ? " More were eligible than one purge lists: run it again for the rest." : "");
     } else if (status === "cancelled") {
       job.message = `Stopped after ${removed}.`;
     } else if (status === "stopped" && job.stop) {

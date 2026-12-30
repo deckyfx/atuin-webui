@@ -135,6 +135,8 @@ describe("purge job routes", () => {
         ["/api/prune/execute-verbs", { verbs: ["ls"] }],
         ["/api/dedup", { expectedFingerprint: "f" }],
         ["/api/sync", undefined],
+        // The router takes the trailing-slash form for the same route.
+        ["/api/sync/", undefined],
         ["/api/doctor/update-atuin", { version: "18.29.0" }],
         ["/api/doctor/install-atuin", {}],
         ["/api/history/delete-batch", { commands: ["x"] }],
@@ -143,6 +145,35 @@ describe("purge job routes", () => {
         const res = await call(path, json("POST", body));
         expect([path, res.status]).toEqual([path, 409]);
       }
+    } finally {
+      for (const r of inert) r.mockRestore();
+    }
+  });
+
+  test("do not start a job while another writer is still running, and free it when that writer ends, even by failing", async () => {
+    let finishSync!: () => void;
+    const inert: Array<{ mockRestore(): void }> = [
+      spyOn(AtuinCli, "sync").mockImplementation(
+        () => new Promise((done) => (finishSync = () => done({ ok: true, stdout: "", stderr: "", exitCode: 0 })))
+      ),
+    ];
+    try {
+      const sync = call("/api/sync", json("POST"));
+      await Bun.sleep(10);
+      const blocked = await call("/api/jobs", json("POST", { kind: "category", category: "multiline" }));
+      expect(blocked.status).toBe(409);
+      expect(((await blocked.json()) as { message: string }).message).toContain("writing to atuin");
+      finishSync();
+      await sync;
+      // A writer whose handler fails gives its slot back as well.
+      inert.push(spyOn(ExactDelete, "run").mockRejectedValue(new Error("boom")));
+      const failed = await call("/api/history/delete-batch", json("POST", { commands: ["x"] }));
+      expect(failed.status).toBeGreaterThanOrEqual(500);
+      await Bun.sleep(10);
+      // Proven by a job being admitted: a leaked slot would answer 409.
+      const admitted = await call("/api/jobs", json("POST", { kind: "category", category: "multiline" }));
+      expect(admitted.status).toBe(202);
+      for (let i = 0; i < 200 && purgeJobs.busy; i++) await Bun.sleep(5);
     } finally {
       for (const r of inert) r.mockRestore();
     }

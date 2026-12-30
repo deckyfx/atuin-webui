@@ -25,8 +25,17 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
   const source = useRef<EventSource | null>(null);
   const finished = useRef(onFinish);
   finished.current = onFinish;
+  /** Jobs already reported: a job's end comes by its stream or by polling, and is reported once. */
+  const reported = useRef(new Set<string>());
+  const report = useCallback((state: PurgeJobState) => {
+    if (reported.current.has(state.id)) return;
+    reported.current.add(state.id);
+    finished.current(state);
+  }, []);
   /** False once the page using this has gone: nothing attaches after that. */
   const mounted = useRef(true);
+  /** The job the open stream belongs to; null with no stream. */
+  const attachedId = useRef<string | null>(null);
 
   const detach = useCallback(() => {
     source.current?.close();
@@ -39,6 +48,7 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
       source.current?.close();
       const events = new EventSource(`/api/jobs/${encodeURIComponent(id)}/events`);
       source.current = events;
+      attachedId.current = id;
       setConnection("live");
       events.addEventListener("state", (e) => {
         const state = JSON.parse((e as MessageEvent<string>).data) as PurgeJobState;
@@ -48,26 +58,31 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
         setConnection("live");
         if (state.status !== "running") {
           events.close();
-          if (source.current === events) source.current = null;
+          if (source.current === events) {
+            source.current = null;
+            attachedId.current = null;
+          }
           setConnection("idle");
-          finished.current(state);
+          report(state);
         }
       });
       events.onerror = () => {
         if (events.readyState === EventSource.CLOSED) {
-          // Not retried: the server answered that this job is gone (it ended
-          // before a restart). Read what is current instead.
-          if (source.current === events) source.current = null;
+          // Not reopened: the server answered that the stream is gone (the
+          // job ended before a restart) or failing. From here the shared
+          // store's polling follows the job, banner and Stop included (see
+          // `running` below), until it ends; a new job gets a stream again.
+          if (source.current !== events) return;
+          source.current = null;
+          attachedId.current = null;
           setConnection("idle");
-          getJson<{ job: PurgeJobState | null }>("/api/jobs/current")
-            .then((body) => setJob(body.job?.id === id ? body.job : null))
-            .catch(() => setJob(null));
+          void usePurgeJobStore.getState().refresh();
         } else {
           setConnection("reconnecting");
         }
       };
     },
-    []
+    [report]
   );
 
   // A reloaded page attaches to the job still running, if there is one.
@@ -91,11 +106,26 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
       const streaming = source.current !== null;
       source.current?.close();
       source.current = null;
+      attachedId.current = null;
       // Leaving mid-purge: the store goes back to polling, so the top bar and
       // the other pages' buttons follow the job to its end.
       if (streaming) usePurgeJobStore.getState().refresh();
     };
   }, [attach]);
+
+  // A purge started elsewhere (another tab, an API key) that the shared store
+  // has learnt of: follow it here too, banner and Stop included. Replaces a
+  // stream that belongs to another job (an older one, still reconnecting).
+  // Runs when the job changes, so a job whose stream closed for good is left
+  // to polling rather than reopened.
+  const shared = usePurgeJobStore((s) => s.running);
+  const sharedId = shared?.id ?? null;
+  useEffect(() => {
+    if (sharedId === null || attachedId.current === sharedId || !mounted.current) return;
+    const shared = usePurgeJobStore.getState().running;
+    if (shared) setJob(shared);
+    attach(sharedId);
+  }, [sharedId, attach]);
 
   /** Starts a purge and follows it. Rejects with the server's reason, such as another job running. */
   const start = useCallback(
@@ -106,7 +136,11 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
       // The page may have gone while the request was out: the job runs on,
       // unwatched by it.
       usePurgeJobStore.getState().publish(body.job);
-      if (!mounted.current) return body.job;
+      if (!mounted.current) {
+        // Nobody streams it here: the store polls it to its end instead.
+        usePurgeJobStore.getState().refresh();
+        return body.job;
+      }
       setJob(body.job);
       attach(body.job.id);
       return body.job;
@@ -114,12 +148,28 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
     [attach]
   );
 
+  // A job followed by polling (its stream closed for good) that ends: the
+  // store kept its outcome, reported as for a streamed one.
+  const polledId = useRef<string | null>(null);
+  const finishedJob = usePurgeJobStore((st) => st.finished);
+  useEffect(() => {
+    const was = polledId.current;
+    polledId.current = connection === "idle" ? sharedId : null;
+    if (was === null || sharedId === was || connection !== "idle") return;
+    if (finishedJob?.id === was) {
+      setJob(finishedJob);
+      report(finishedJob);
+    }
+  }, [sharedId, connection, finishedJob, report]);
+
+  // Streamed state while a stream is open; the store's polled state otherwise.
+  const running = connection === "idle" ? shared : job?.status === "running" ? job : shared;
+
   /** Asks the running job to stop after the command in progress. */
   const cancel = useCallback(async () => {
-    if (job?.status !== "running") return;
-    await postJson(`/api/jobs/${encodeURIComponent(job.id)}/cancel`);
-  }, [job]);
+    if (!running) return;
+    await postJson(`/api/jobs/${encodeURIComponent(running.id)}/cancel`);
+  }, [running]);
 
-  const running = job?.status === "running" ? job : null;
   return { job, running, connection, start, cancel, detach };
 }
