@@ -49,6 +49,18 @@ const AUTHORS: readonly AuthorKey[] = ["human", "agent"];
 const SORTS: readonly SortKey[] = ["time", "duration"];
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 
+/**
+ * A real `yyyy-mm-dd` day. The pattern alone admits 2026-02-31, which a date
+ * input shows as empty while the bound rolls over to 3 March and still filters.
+ */
+function isCalendarDate(value: string): boolean {
+  if (!DATE.test(value)) return false;
+  const [y, m, d] = value.split("-").map(Number) as [number, number, number];
+  const day = new Date(Date.UTC(2000, 0, 1));
+  day.setUTCFullYear(y, m - 1, d);
+  return day.getUTCFullYear() === y && day.getUTCMonth() === m - 1 && day.getUTCDate() === d;
+}
+
 /** URL query key of each filter. */
 const KEYS: Record<keyof HistoryFilterState, string> = {
   search: "search",
@@ -82,7 +94,7 @@ export function filtersToQuery(filters: HistoryFilterState): Record<string, stri
 export function filtersFromQuery(query: Readonly<Record<string, string>>): HistoryFilterState {
   const pick = <T extends string>(value: string | undefined, allowed: readonly T[], fallback: T): T =>
     allowed.find((a) => a === value) ?? fallback;
-  const date = (value: string | undefined) => (value && DATE.test(value) ? value : "");
+  const date = (value: string | undefined) => (value && isCalendarDate(value) ? value : "");
   return {
     search: query[KEYS.search] ?? "",
     match: pick(query[KEYS.match], MATCHES, DEFAULT_FILTERS.match),

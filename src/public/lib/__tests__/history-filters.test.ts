@@ -23,6 +23,13 @@ describe("History filters in the URL", () => {
     expect(filtersFromQuery({ match: "regex", status: "maybe", from: "yesterday", sort: "name" })).toEqual(DEFAULT_FILTERS);
   });
 
+  test("take only real calendar days, leap days included", () => {
+    expect(filtersFromQuery({ from: "2026-02-31" }).fromDate).toBe("");
+    expect(filtersFromQuery({ to: "2026-13-01" }).toDate).toBe("");
+    expect(filtersFromQuery({ from: "2028-02-29" }).fromDate).toBe("2028-02-29");
+    expect(filtersFromQuery({ from: "2026-02-29" }).fromDate).toBe("");
+  });
+
   test("link to History with the given filters", () => {
     expect(historyHref({ status: "failed" })).toBe("#history?status=failed");
     expect(historyHref({})).toBe("#history");
