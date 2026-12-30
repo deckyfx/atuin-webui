@@ -47,6 +47,21 @@ export function atuinPathPins(): Record<string, string> {
 }
 import { resolveAtuinBin } from "./atuin-binary";
 
+/**
+ * The environment the binary runs with, short of its session id: only these
+ * variables, so config.toml's `$VAR`s expand against them and nothing else.
+ */
+export function atuinChildEnv(options: RunOptions = {}): Record<string, string> {
+  return {
+    PATH: Bun.env.PATH ?? "/usr/bin:/bin",
+    HOME: Bun.env.HOME ?? "",
+    ATUIN_CONFIG_DIR: envConfig.CLIENT_CONFIG_DIR,
+    XDG_DATA_HOME: envConfig.XDG_DATA_HOME,
+    ...(options.configuredDb ? {} : atuinPathPins()),
+    ...atuinSettingOverrides(),
+  };
+}
+
 /** How one invocation of the binary is set up. */
 interface RunOptions {
   /**
@@ -259,15 +274,7 @@ export class AtuinCli {
 
   private static async env(options: RunOptions): Promise<Record<string, string>> {
     await ensureClientDirs();
-    return {
-      PATH: Bun.env.PATH ?? "/usr/bin:/bin",
-      HOME: Bun.env.HOME ?? "",
-      ATUIN_SESSION: await this.session(),
-      ATUIN_CONFIG_DIR: envConfig.CLIENT_CONFIG_DIR,
-      XDG_DATA_HOME: envConfig.XDG_DATA_HOME,
-      ...(options.configuredDb ? {} : atuinPathPins()),
-      ...atuinSettingOverrides(),
-    };
+    return { ...atuinChildEnv(options), ATUIN_SESSION: await this.session() };
   }
 
   /**
@@ -669,6 +676,11 @@ export class AtuinCli {
   /** Test seam: the dedup arguments this binary would receive. */
   static async dedupArgs0(): Promise<string[]> {
     return this.dedupArgs();
+  }
+
+  /** Resolves the dedup flag probe now, so a later {@link dedup} starts deleting at once. */
+  static async prepareDedup(): Promise<void> {
+    await this.dedupWantsFlags();
   }
 
   /** Deletes duplicate entries sharing command, cwd and hostname. */

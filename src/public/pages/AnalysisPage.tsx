@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { ChartPie, Trash2, Eye, AlertTriangle, X, Info, Loader2, WifiOff } from "lucide-react";
+import { Eraser, Trash2, Eye, AlertTriangle, X, Info, Loader2, WifiOff, Layers, SlidersHorizontal, Scissors } from "lucide-react";
 import { Card, Skeleton } from "../components/Card";
-import { getJson, postJson, errorMessage, hasNumber } from "../lib/http";
+import { getJson, errorMessage, hasNumber } from "../lib/http";
+import type { SearchRule } from "../../services/atuin-cli";
 import { usePurgeJob, type JobConnection, type PurgeJobState, type StartAnswer } from "../lib/purge-job";
 import { useToastStore, type ToastKind } from "../stores/toast-store";
 import { estimateDuration } from "../lib/estimate-duration";
@@ -9,6 +10,8 @@ import { MeasureCard } from "../components/MeasureCard";
 import { MEASURES } from "../../lib/measures";
 import { QueuePanel, QueuedScopeNote } from "../components/QueuePanel";
 import { usePurgeJobStore } from "../stores/purge-job-store";
+import { toHash, useRouteStore } from "../stores/route-store";
+import { PruneTools } from "../components/PruneTools";
 
 interface Category {
   id: string;
@@ -37,10 +40,26 @@ interface Analysis {
   categories: Category[];
 }
 
+/** Cleanup's tabs, each a sub-route (#analysis/groups …); Groups when none is named. */
+const TABS = [
+  { id: "groups", label: "Groups", icon: Layers, sub: "What the history is made of, by kind, each with a purge." },
+  {
+    id: "thresholds",
+    label: "Thresholds",
+    icon: SlidersHorizontal,
+    sub: "Purges by a cut-off you set: length, chained commands, similarity.",
+  },
+  { id: "custom", label: "Custom", icon: Scissors, sub: "Whole commands, a search of your own, exact duplicates." },
+] as const;
+
+type TabId = (typeof TABS)[number]["id"];
+
 /** The toast a finished purge job ends with. */
 function jobToast(job: PurgeJobState): { kind: ToastKind; text: string } {
   const text = job.message ?? `${job.label}: ${job.status}.`;
-  if (job.status === "done") return { kind: "success", text };
+  // Done, but with some refused (a verb whose count moved): kept on screen,
+  // as an error is, so the reasons can be read.
+  if (job.status === "done") return { kind: job.refused > 0 ? "error" : "success", text };
   if (job.status === "failed") return { kind: "error", text };
   if (job.status === "stopped" && (job.stop === "refused" || job.stop === "uncertain")) return { kind: "error", text };
   return { kind: "info", text };
@@ -205,6 +224,8 @@ export function AnalysisPage() {
   const jobRunning = purgeJob.running !== null;
   const queued = usePurgeJobStore((st) => st.queue.length);
   const finishedLately = usePurgeJobStore((st) => st.recent.length);
+  const tabParam = useRouteStore((st) => st.route.rest[0]);
+  const tab: TabId = TABS.some((t) => t.id === tabParam) ? (tabParam as TabId) : "groups";
 
   /** Says where a purge went when it was queued rather than started. */
   function sayIfQueued(answer: StartAnswer) {
@@ -223,48 +244,36 @@ export function AnalysisPage() {
     }
   }
 
-  /** Runs the purge the server said this category supports. */
+  /**
+   * Runs the purge the server said this category supports, as a purge job:
+   * started now, or queued behind the one running. Its banner and toast
+   * take it from there.
+   */
   async function purge(c: Category) {
     setBusy(c.id);
     try {
-      let removed = 0;
-
+      let answer: StartAnswer;
       if (c.mechanism === "dedup") {
-        const pre = await getJson<{ removable: number; fingerprint: string }>(
-          "/api/dedup/preview",
-          { expect: hasNumber("removable") }
-        );
-        await postJson("/api/dedup", { expectedFingerprint: pre.fingerprint });
-        removed = pre.removable;
+        // Held to the duplicate set as it is now: one that has changed by the
+        // time its turn comes is refused, and the toast says so.
+        const pre = await getJson<{ fingerprint: string }>("/api/dedup/preview", { expect: hasNumber("removable") });
+        answer = await purgeJob.start({ kind: "dedup", expectedFingerprint: pre.fingerprint });
       } else if (c.mechanism === "verbs") {
-        const plan = await getJson<{ purge: { verbs: string[] } }>(
-          `/api/history/analysis/${c.id}/plan`
-        );
-        const body = await postJson<{ removed: number }>("/api/prune/execute-verbs", {
-          verbs: plan.purge.verbs,
-        });
-        removed = body.removed ?? 0;
+        const plan = await getJson<{ purge: { verbs: string[] } }>(`/api/history/analysis/${c.id}/plan`);
+        answer = await purgeJob.start({ kind: "verbs", verbs: plan.purge.verbs });
       } else if (c.mechanism === "rule") {
-        const plan = await getJson<{ purge: { rule: unknown } }>(
-          `/api/history/analysis/${c.id}/plan`
-        );
-        await postJson("/api/prune/execute", plan.purge.rule);
-        removed = c.count;
+        const plan = await getJson<{ purge: { rule: SearchRule } }>(`/api/history/analysis/${c.id}/plan`);
+        answer = await purgeJob.start({ kind: "rule", rule: plan.purge.rule });
       } else if (c.mechanism === "exact") {
-        // One command at a time (atuin cannot match "is multi-line"), so it
-        // runs as a job on the server, which re-checks the category's
-        // per-copy rule right before each delete. Its banner and toast take
-        // it from here.
-        sayIfQueued(await purgeJob.start({ kind: "category", category: c.id }));
-        setConfirming(null);
+        // One command at a time (atuin cannot match "is multi-line"); the
+        // server re-checks the category's per-copy rule right before each
+        // delete.
+        answer = await purgeJob.start({ kind: "category", category: c.id });
+      } else {
         return;
       }
-
-      push("success", `Removed ${removed.toLocaleString()} from ${c.label}.`);
+      sayIfQueued(answer);
       setConfirming(null);
-      // The measure cards count again too: this purge may have taken some of theirs.
-      setPurged((n) => n + 1);
-      load();
     } catch (err) {
       push("error", errorMessage(err, "Purge failed."));
     } finally {
@@ -313,8 +322,8 @@ export function AnalysisPage() {
     <div className="max-w-4xl min-w-0 space-y-6">
       <header>
         <h1 className="text-2xl font-bold text-ink flex items-center gap-2">
-          <ChartPie size={22} className="text-ink-muted" />
-          What the history is made of
+          <Eraser size={22} className="text-ink-muted" />
+          Cleanup
         </h1>
         <p className="text-ink-muted text-sm mt-1">
           {analysis
@@ -353,39 +362,84 @@ export function AnalysisPage() {
         </p>
       )}
 
-      {!analysis && !loadError && <Skeleton height={320} />}
-
       {analysis && (
+        <Card title="Composition" sub="Each command is counted once, in the order below">
+        <div className="flex h-3 rounded-full overflow-hidden bg-hover mb-4">
+          {/* Stacked, so each row once: a category's rows minus those an
+              earlier one already claimed. The cards show the full counts. */}
+          {analysis.categories.map((c, i) => (
+            <span
+              key={c.id}
+              title={`${c.label}: ${(c.count - c.overlap).toLocaleString()}`}
+              style={{ width: `${pct(c.count - c.overlap)}%`, backgroundColor: `var(--c-series-${(i % 3) + 1})` }}
+            />
+          ))}
+          <span style={{ width: `${pct(analysis.remaining)}%` }} className="bg-brand/40" />
+        </div>
+        <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-ink-muted">
+          {analysis.categories.map((c, i) => (
+            <span key={c.id} className="inline-flex items-center gap-1.5">
+              <span
+                className="h-2 w-2 rounded-sm"
+                style={{ backgroundColor: `var(--c-series-${(i % 3) + 1})` }}
+              />
+              {c.label} {pct(c.count - c.overlap).toFixed(1)}%
+            </span>
+          ))}
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2 w-2 rounded-sm bg-brand/40" />
+            Real work {pct(analysis.remaining).toFixed(1)}%
+          </span>
+        </div>
+      </Card>
+      )}
+
+      <nav aria-label="Kinds of cleanup" className="flex gap-1 border-b border-line">
+        {TABS.map((t) => (
+          <a
+            key={t.id}
+            href={toHash("analysis", [t.id])}
+            aria-current={tab === t.id ? "page" : undefined}
+            className={`-mb-px inline-flex items-center gap-1.5 border-b-2 px-3 py-2 text-sm ${
+              tab === t.id
+                ? "border-brand text-ink font-medium"
+                : "border-transparent text-ink-muted hover:text-ink hover:border-line"
+            }`}
+          >
+            <t.icon size={14} aria-hidden="true" />
+            {t.label}
+          </a>
+        ))}
+      </nav>
+      <p className="text-xs text-ink-subtle -mt-3">{TABS.find((t) => t.id === tab)!.sub}</p>
+
+      {tab === "custom" ? (
+        <PruneTools
+          refreshKey={purged}
+          startJob={async (spec) => {
+            const answer = await purgeJob.start(spec);
+            sayIfQueued(answer);
+            return answer;
+          }}
+        />
+      ) : !analysis ? (
+        !loadError && <Skeleton height={320} />
+      ) : tab === "thresholds" ? (
         <>
-          <Card title="Composition" sub="Each command is counted once, in the order below">
-            <div className="flex h-3 rounded-full overflow-hidden bg-hover mb-4">
-              {/* Stacked, so each row once: a category's rows minus those an
-                  earlier one already claimed. The cards show the full counts. */}
-              {analysis.categories.map((c, i) => (
-                <span
-                  key={c.id}
-                  title={`${c.label}: ${(c.count - c.overlap).toLocaleString()}`}
-                  style={{ width: `${pct(c.count - c.overlap)}%`, backgroundColor: `var(--c-series-${(i % 3) + 1})` }}
-                />
-              ))}
-              <span style={{ width: `${pct(analysis.remaining)}%` }} className="bg-brand/40" />
-            </div>
-            <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-ink-muted">
-              {analysis.categories.map((c, i) => (
-                <span key={c.id} className="inline-flex items-center gap-1.5">
-                  <span
-                    className="h-2 w-2 rounded-sm"
-                    style={{ backgroundColor: `var(--c-series-${(i % 3) + 1})` }}
-                  />
-                  {c.label} {pct(c.count - c.overlap).toFixed(1)}%
-                </span>
-              ))}
-              <span className="inline-flex items-center gap-1.5">
-                <span className="h-2 w-2 rounded-sm bg-brand/40" />
-                Real work {pct(analysis.remaining).toFixed(1)}%
-              </span>
-            </div>
-          </Card>
+          {Object.values(MEASURES).map((m) => (
+            <MeasureCard
+              key={m.id}
+              measure={m}
+              jobRunning={jobRunning}
+              refreshKey={purged}
+              onPurge={async (min) => {
+                // As Multi-line scripts: one command at a time, as a job on
+                // the server (queued behind one running). Its banner and
+                // toast take it from here.
+                sayIfQueued(await purgeJob.start({ kind: "measure", measure: m.id, min }));
+              }}
+            />
+          ))}
 
           <Card
             title="Near-duplicates"
@@ -498,22 +552,9 @@ export function AnalysisPage() {
               </div>
             )}
           </Card>
-
-          {Object.values(MEASURES).map((m) => (
-            <MeasureCard
-              key={m.id}
-              measure={m}
-              jobRunning={jobRunning}
-              refreshKey={purged}
-              onPurge={async (min) => {
-                // As Multi-line scripts: one command at a time, as a job on
-                // the server (queued behind one running). Its banner and
-                // toast take it from here.
-                sayIfQueued(await purgeJob.start({ kind: "measure", measure: m.id, min }));
-              }}
-            />
-          ))}
-
+        </>
+      ) : (
+        <>
           {analysis.categories.map((c) => (
             <div key={c.id} className="rounded-xl border border-line bg-raised p-5">
               <div className="flex items-start justify-between gap-4">
@@ -559,9 +600,8 @@ export function AnalysisPage() {
                   {c.purgeable && c.count > 0 && (
                     <button
                       onClick={() => setConfirming({ id: c.id, count: c.count })}
-                      // A one-at-a-time purge queues behind a running one;
-                      // the others wait for it to end.
-                      disabled={busy !== null || (jobRunning && c.mechanism !== "exact")}
+                      // Queued behind a running purge, if there is one.
+                      disabled={busy !== null}
                       className="inline-flex items-center gap-1.5 rounded-lg border border-danger/40 bg-danger-soft px-2.5 py-1.5 text-xs font-medium text-danger disabled:opacity-50 hover:brightness-110"
                     >
                       <Trash2 size={13} />
@@ -592,14 +632,14 @@ export function AnalysisPage() {
                     Removes about {confirming.count.toLocaleString()} commands on every
                     synced machine. There is no undo.
                   </p>
-                  {c.mechanism === "exact" && <QueuedScopeNote running={jobRunning} />}
+                  <QueuedScopeNote running={jobRunning} />
                   <div className="flex items-center gap-2 mt-3">
                     <button
                       onClick={() => void purge(c)}
-                      disabled={busy !== null || (jobRunning && c.mechanism !== "exact")}
+                      disabled={busy !== null}
                       className="rounded-lg bg-danger px-3 py-1.5 text-xs font-medium text-surface disabled:opacity-50"
                     >
-                      {busy === c.id ? "Removing…" : jobRunning && c.mechanism === "exact" ? "Yes, queue it" : "Yes, purge"}
+                      {busy === c.id ? "Starting…" : jobRunning ? "Yes, queue it" : "Yes, purge"}
                     </button>
                     <button
                       onClick={() => setConfirming(null)}

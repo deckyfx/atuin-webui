@@ -3,6 +3,9 @@ import { HistoryStore, likePatternFits } from "../stores/history-store";
 import { runExactBatch, type ExactBatchAnswer } from "./exact-batch";
 import type { ExactDeleteResult } from "./exact-delete";
 import { describeCutoff, measureOf, refuseCutoff, type MeasureId } from "../lib/measures";
+import { pruneByRule, pruneDuplicates, pruneVerbs, STOPPED_BEFORE_DELETE, type ExpectedBare } from "./prune-runs";
+import type { SearchRule } from "./atuin-cli";
+import { describeVerbPurge } from "../lib/verb-purge-result";
 
 /**
  * Purges that delete commands one at a time, run on the server.
@@ -34,7 +37,15 @@ export type PurgeJobSpec =
   | { kind: "category"; category: string }
   | { kind: "near-duplicates"; threshold: number }
   /** Every command at or above `min` on a measure (lib/measures): its length, its `&&` count. */
-  | { kind: "measure"; measure: MeasureId; min: number };
+  | { kind: "measure"; measure: MeasureId; min: number }
+  /**
+   * The one-call purges, queued like the rest (services/prune-runs): what a
+   * search rule matches, whole verbs (held to the bare counts the caller
+   * confirmed, if given), and dedup (held to the duplicate set it previewed).
+   */
+  | { kind: "rule"; rule: SearchRule }
+  | { kind: "verbs"; verbs: string[]; expected?: ExpectedBare[] }
+  | { kind: "dedup"; expectedFingerprint: string };
 
 export type PurgeJobStatus = "running" | "done" | "stopped" | "cancelled" | "failed";
 
@@ -282,6 +293,8 @@ export class PurgeJobs {
   }
 
   private async run(job: PurgeJobState, guard: { everyCopy?: string; atuinAuthor?: string }): Promise<void> {
+    const spec = job.spec;
+    if (spec.kind === "rule" || spec.kind === "verbs" || spec.kind === "dedup") return this.runPrune(job, spec);
     try {
       // Listed once: the job goes through what was there when it started,
       // so a command recorded meanwhile is never deleted unseen.
@@ -291,7 +304,6 @@ export class PurgeJobs {
       // Every candidate, quickly: the guard against a longer command that
       // starts the same way is applied a batch at a time below, so the job
       // shows progress from the start instead of after one long query.
-      const spec = job.spec;
       const listed =
         spec.kind === "category"
           ? await HistoryStore.candidatesIn(spec.category, asked)
@@ -369,11 +381,71 @@ export class PurgeJobs {
     }
   }
 
+  /**
+   * A one-call purge: a single step, then its outcome. A refusal that
+   * deleted nothing (a preview gone stale while it waited, an empty query)
+   * stops it without dropping the queue; atuin failing does.
+   */
+  private async runPrune(
+    job: PurgeJobState,
+    spec: Extract<PurgeJobSpec, { kind: "rule" | "verbs" | "dedup" }>
+  ): Promise<void> {
+    job.total = 1;
+    job.distinctLeft = 1;
+    this.emit(job, true);
+    // Stop is honoured before the delete starts and between verbs; an atuin
+    // call already running is let finish.
+    const shouldStop = () => this.cancelled;
+    try {
+      const answer =
+        spec.kind === "rule"
+          ? await pruneByRule(spec.rule, job.actor, shouldStop)
+          : spec.kind === "verbs"
+            ? await pruneVerbs(spec.verbs, spec.expected, job.actor, shouldStop)
+            : await pruneDuplicates(spec.expectedFingerprint, job.actor, shouldStop);
+      if (answer.status === STOPPED_BEFORE_DELETE) return this.finish(job, "cancelled");
+      job.batches = 1;
+      job.distinctLeft = 0;
+      const body = answer.body as {
+        removed?: unknown;
+        message?: unknown;
+        results?: Array<{ ok: boolean; outcomeUnknown?: boolean; cliFailed?: boolean; verb: string; removed: number; message?: string }>;
+      };
+      const removed = typeof body.removed === "number" ? body.removed : 0;
+      job.deleted = removed;
+      job.removedRows = removed;
+      if (spec.kind === "verbs" && Array.isArray(body.results)) {
+        job.refused = body.results.filter((r) => !r.ok).length;
+        job.message = describeVerbPurge({ removed, results: body.results });
+        // atuin may have removed more than it reported: trouble, not a refusal.
+        // atuin failing (or maybe having removed more than it reported) is
+        // trouble, and drops the queue, even beside verbs that went through.
+        if (body.results.some((r) => r.outcomeUnknown || r.cliFailed)) return this.finish(job, "failed");
+        if (this.cancelled && body.results.length < spec.verbs.length) return this.finish(job, "cancelled");
+        // Every verb refused because its scope moved since the preview, and
+        // nothing removed: a stale preview, so the queue goes on.
+        if (answer.status >= 300 && removed === 0) return this.finish(job, "stopped");
+        return this.finish(job, answer.status < 300 ? "done" : "failed");
+      }
+      if (answer.status < 300) {
+        job.message = `Removed ${removed.toLocaleString()} entries (${job.label}).`;
+        return this.finish(job, "done");
+      }
+      job.message = typeof body.message === "string" ? body.message : `${job.label}: refused.`;
+      // atuin failing (a rule it could not preview is a 503) is trouble; a
+      // stale preview refused (409, 422) is not.
+      return this.finish(job, answer.status >= 500 ? "failed" : "stopped");
+    } catch (err) {
+      job.message = `The purge failed: ${err instanceof Error ? err.message : String(err)}`;
+      this.finish(job, "failed");
+    }
+  }
+
   private finish(job: PurgeJobState, status: Exclude<PurgeJobStatus, "running">, lastBatch = PURGE_BATCH): void {
     job.status = status;
     job.finishedAt = Date.now();
     const removed = job.deleted.toLocaleString();
-    if (status === "done") {
+    if (status === "done" && job.message === null) {
       job.message =
         `Removed ${removed} commands (${job.removedRows.toLocaleString()} entries) from ${job.label}.` +
         (job.refused > 0 ? ` ${job.refused.toLocaleString()} refused; the audit log says why.` : "") +
@@ -393,7 +465,10 @@ export class PurgeJobs {
     // What is queued runs next, unless this one ended in trouble (atuin
     // failing, refusing, or recording what it deleted): the next would most
     // likely meet the same, so the queue is dropped and says so.
-    const next = status === "done" || status === "cancelled" ? this.queue.shift() : undefined;
+    // A one-call purge refused before deleting anything (stopped, with no
+    // stop reason) is no sign of trouble for the next.
+    const fine = status === "done" || status === "cancelled" || (status === "stopped" && job.stop === null);
+    const next = fine ? this.queue.shift() : undefined;
     if (!next && this.queue.length > 0) {
       const n = this.queue.length;
       job.message = `${job.message ?? `${job.label}: ${status}.`} ${n === 1 ? "The queued purge was" : `The ${n} queued purges were`} not started.`;
@@ -453,6 +528,20 @@ function resolve(spec: PurgeJobSpec): ({ ok: true } & Resolved) | StartRefusal {
     if (refused) return { ok: false, status: 422, message: refused };
     return { ok: true, label: `${measure.label} (${describeCutoff(measure, spec.min)})` };
   }
+  if (spec.kind === "rule") {
+    if (!spec.rule.query.trim()) return { ok: false, status: 422, message: "Refusing to run a delete with an empty query." };
+    // As the CLI runs it: full-text when no mode is given (AtuinCli.searchArgs).
+    const mode = spec.rule.searchMode ?? "full-text";
+    const how = mode === "full-text" ? "containing" : mode === "prefix" ? "starting with" : "fuzzily matching";
+    const before = spec.rule.before ? `, older than ${spec.rule.before}` : "";
+    return { ok: true, label: `Commands ${how} “${spec.rule.query}”${before}` };
+  }
+  if (spec.kind === "verbs") {
+    const shown = spec.verbs.slice(0, 4).join(", ");
+    const more = spec.verbs.length > 4 ? ` +${spec.verbs.length - 4} more` : "";
+    return { ok: true, label: `Verbs: ${shown}${more}` };
+  }
+  if (spec.kind === "dedup") return { ok: true, label: "Exact duplicates" };
   return { ok: true, label: "Near-duplicates" };
 }
 
@@ -465,6 +554,24 @@ function specKey(spec: PurgeJobSpec): string {
       return `measure:${spec.measure}:${spec.min}`;
     case "near-duplicates":
       return `near-duplicates:${spec.threshold}`;
+    case "rule":
+      // Every field that changes what the rule reaches, defaults as the CLI
+      // applies them, so the same purge spelled two ways is one purge.
+      return `rule:${JSON.stringify([
+        spec.rule.query,
+        spec.rule.searchMode ?? "full-text",
+        spec.rule.filterMode ?? "global",
+        spec.rule.cwd ?? "",
+        spec.rule.exit ?? null,
+        [...(spec.rule.author ?? [])].sort(),
+        spec.rule.before ?? "",
+        spec.rule.after ?? "",
+        spec.rule.limit ?? null,
+      ])}`;
+    case "verbs":
+      return `verbs:${JSON.stringify([...spec.verbs].map((v) => v.trim()).sort())}`;
+    case "dedup":
+      return "dedup";
   }
 }
 
@@ -477,6 +584,11 @@ function auditScope(spec: PurgeJobSpec): Record<string, string | number> {
       return { measure: spec.measure, min: spec.min };
     case "near-duplicates":
       return { nearDuplicates: spec.threshold };
+    // Not batched: each audits itself (services/prune-runs).
+    case "rule":
+    case "verbs":
+    case "dedup":
+      return {};
   }
 }
 

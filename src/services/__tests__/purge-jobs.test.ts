@@ -4,6 +4,8 @@ import { ExactDelete, type ExactDeleteResult } from "../exact-delete";
 import { AuditStore } from "../../stores/audit-store";
 import { HistoryStore } from "../../stores/history-store";
 import type { ResolvedCategory } from "../../lib/categories";
+import * as pruneRuns from "../prune-runs";
+import { AtuinCli } from "../atuin-cli";
 
 const AGENT_RUN: ResolvedCategory = {
   id: "agent-run",
@@ -452,5 +454,201 @@ describe("a purge job", () => {
     const job = await settled(jobs);
     expect(job).toMatchObject({ status: "done", deleted: 3, truncated: false });
     expect(job.message).not.toContain("run it again");
+  });
+});
+
+describe("one-call purges in the queue", () => {
+  const verbResult = (verb: string, ok: boolean, removed: number, extra: Record<string, unknown> = {}) => ({
+    verb,
+    ok,
+    removed,
+    bareRemoved: 0,
+    bareKept: 0,
+    ...extra,
+  });
+
+  test("run a search-rule purge as a job, audited by the prune itself", async () => {
+    const rule = spyOn(pruneRuns, "pruneByRule").mockResolvedValue({
+      status: 200,
+      body: { success: true, output: "", removed: 12 },
+    });
+    restore.push(rule);
+    const jobs = new PurgeJobs();
+    const started = jobs.start({ kind: "rule", rule: { query: "cd", searchMode: "prefix", filterMode: "global" } }, "owner");
+    expect(started).toMatchObject({ ok: true, job: { label: "Commands starting with “cd”" } });
+    const job = await settled(jobs);
+    expect(job).toMatchObject({ status: "done", deleted: 12, total: 1, distinctLeft: 0 });
+    expect(job.message).toBe("Removed 12 entries (Commands starting with “cd”).");
+    expect(rule.mock.calls[0]![1]).toBe("owner");
+  });
+
+  test("refuse an empty search rule before queueing it", () => {
+    const jobs = new PurgeJobs();
+    expect(jobs.start({ kind: "rule", rule: { query: "  ", searchMode: "prefix", filterMode: "global" } }, "owner")).toMatchObject({
+      ok: false,
+      status: 422,
+    });
+  });
+
+  test("describe a verb purge as Batch Prune does, refusals included", async () => {
+    restore.push(
+      spyOn(pruneRuns, "pruneVerbs").mockResolvedValue({
+        status: 200,
+        body: { removed: 40, results: [verbResult("cd", true, 40), verbResult("ls", false, 0, { message: "count moved" })] },
+      })
+    );
+    const jobs = new PurgeJobs();
+    jobs.start({ kind: "verbs", verbs: ["cd", "ls"], expected: [{ verb: "cd", bare: 0 }, { verb: "ls", bare: 0 }] }, "owner");
+    const job = await settled(jobs);
+    expect(job).toMatchObject({ status: "done", deleted: 40, refused: 1, label: "Verbs: cd, ls" });
+    expect(job.message).toContain("Purged 40 entries; 1 command(s) refused");
+    expect(job.message).toContain("ls: count moved");
+  });
+
+  test("treat the same verbs in another order as the same purge", async () => {
+    listing(["a"]);
+    deleting(() => false, 30);
+    const jobs = new PurgeJobs();
+    jobs.start({ kind: "category", category: "agent-run" }, "owner");
+    expect(jobs.start({ kind: "verbs", verbs: ["cd", "ls"] }, "owner").ok).toBe(true);
+    expect(jobs.start({ kind: "verbs", verbs: ["ls", "cd"] }, "owner")).toMatchObject({ ok: false, status: 409 });
+    for (const q of jobs.overview().queue) jobs.cancel(q.id);
+    // Let the running one end before the spies are restored.
+    await settled(jobs);
+  });
+
+  test("go on with the queue when a stale preview refuses a dedup, and stop it when atuin fails", async () => {
+    restore.push(
+      spyOn(pruneRuns, "pruneDuplicates").mockResolvedValue({ status: 409, body: { message: "The duplicate set changed." } })
+    );
+    const rule = spyOn(pruneRuns, "pruneByRule").mockResolvedValue({ status: 500, body: { message: "atuin crashed" } });
+    restore.push(rule);
+    const verbs = spyOn(pruneRuns, "pruneVerbs");
+    restore.push(verbs);
+    listing(["a"]);
+    deleting(() => false, 20);
+    const jobs = new PurgeJobs();
+    jobs.start({ kind: "category", category: "agent-run" }, "owner");
+    jobs.start({ kind: "dedup", expectedFingerprint: "f" }, "owner");
+    jobs.start({ kind: "rule", rule: { query: "x", searchMode: "prefix", filterMode: "global" } }, "owner");
+    jobs.start({ kind: "verbs", verbs: ["cd"] }, "owner");
+    const last = await settled(jobs);
+    // dedup refused (stale) without deleting: the rule still ran; atuin failed
+    // on it, so the verb purge behind it never started.
+    expect(last).toMatchObject({ label: "Commands starting with “x”", status: "failed" });
+    expect(last.message).toContain("The queued purge was not started.");
+    expect(jobs.overview().recent[1]).toMatchObject({ label: "Exact duplicates", status: "stopped", message: "The duplicate set changed." });
+    expect(verbs).not.toHaveBeenCalled();
+  });
+
+  test("stop a rule purge cancelled while it previews before it deletes, and go on with the queue", async () => {
+    restore.push(
+      spyOn(AtuinCli, "previewDelete").mockImplementation(async () => {
+        await Bun.sleep(30);
+        return { total: 5, unique: 1, sample: ["x 1"] };
+      })
+    );
+    const del = spyOn(AtuinCli, "deleteMatching");
+    restore.push(del);
+    restore.push(
+      spyOn(pruneRuns, "pruneDuplicates").mockResolvedValue({ status: 200, body: { success: true, output: "", removed: 2 } })
+    );
+    const jobs = new PurgeJobs();
+    const started = jobs.start({ kind: "rule", rule: { query: "x", searchMode: "prefix", filterMode: "global" } }, "owner") as {
+      job: { id: string };
+    };
+    jobs.start({ kind: "dedup", expectedFingerprint: "f" }, "owner");
+    expect(jobs.cancel(started.job.id)).toBe("cancelling");
+    const last = await settled(jobs);
+    expect(del).not.toHaveBeenCalled();
+    expect(audits).toHaveLength(0);
+    expect(jobs.overview().recent[1]).toMatchObject({ label: "Commands starting with “x”", status: "cancelled", deleted: 0 });
+    expect(last).toMatchObject({ label: "Exact duplicates", status: "done" });
+  });
+
+  test("drop the queue when atuin failed on one verb, though another went through", async () => {
+    restore.push(
+      spyOn(pruneRuns, "pruneVerbs").mockResolvedValue({
+        status: 200,
+        body: { removed: 4, results: [verbResult("cd", true, 4), verbResult("ls", false, 0, { cliFailed: true, message: "boom" })] },
+      })
+    );
+    const dedup = spyOn(pruneRuns, "pruneDuplicates");
+    restore.push(dedup);
+    const jobs = new PurgeJobs();
+    jobs.start({ kind: "verbs", verbs: ["cd", "ls"] }, "owner");
+    jobs.start({ kind: "dedup", expectedFingerprint: "f" }, "owner");
+    const job = await settled(jobs);
+    expect(job).toMatchObject({ status: "failed" });
+    expect(job.message).toContain("The queued purge was not started.");
+    expect(dedup).not.toHaveBeenCalled();
+  });
+
+  test("go on with the queue when every verb's scope moved and nothing was removed", async () => {
+    restore.push(
+      spyOn(pruneRuns, "pruneVerbs").mockResolvedValue({
+        status: 500,
+        body: { removed: 0, results: [verbResult("pwd", false, 0, { message: "count moved" })] },
+      })
+    );
+    restore.push(
+      spyOn(pruneRuns, "pruneDuplicates").mockResolvedValue({ status: 200, body: { success: true, output: "", removed: 1 } })
+    );
+    const jobs = new PurgeJobs();
+    jobs.start({ kind: "verbs", verbs: ["pwd"] }, "owner");
+    jobs.start({ kind: "dedup", expectedFingerprint: "f" }, "owner");
+    const last = await settled(jobs);
+    expect(last).toMatchObject({ label: "Exact duplicates", status: "done" });
+    expect(jobs.overview().recent[1]).toMatchObject({ label: "Verbs: pwd", status: "stopped" });
+  });
+
+  test("label and key a rule as the CLI runs it: full-text by default, every field counted", async () => {
+    listing(["a"]);
+    deleting(() => false, 30);
+    const jobs = new PurgeJobs();
+    jobs.start({ kind: "category", category: "agent-run" }, "owner");
+    expect(jobs.start({ kind: "rule", rule: { query: "cd" } }, "owner")).toMatchObject({
+      ok: true,
+      queued: { label: "Commands containing “cd”" },
+    });
+    // The same rule spelled with its defaults is the same purge...
+    expect(jobs.start({ kind: "rule", rule: { query: "cd", searchMode: "full-text", filterMode: "global" } }, "owner")).toMatchObject({
+      ok: false,
+      status: 409,
+    });
+    // ...one with another exit code is not.
+    expect(jobs.start({ kind: "rule", rule: { query: "cd", exit: 1 } }, "owner").ok).toBe(true);
+    for (const q of jobs.overview().queue) jobs.cancel(q.id);
+    await settled(jobs);
+  });
+
+  test("count a rule atuin could not preview as atuin failing, and drop the queue", async () => {
+    restore.push(
+      spyOn(pruneRuns, "pruneByRule").mockResolvedValue({
+        status: 503,
+        body: { message: "Refusing to delete: could not preview the scope first." },
+      })
+    );
+    const dedup = spyOn(pruneRuns, "pruneDuplicates");
+    restore.push(dedup);
+    const jobs = new PurgeJobs();
+    jobs.start({ kind: "rule", rule: { query: "x" } }, "owner");
+    jobs.start({ kind: "dedup", expectedFingerprint: "f" }, "owner");
+    const job = await settled(jobs);
+    expect(job).toMatchObject({ status: "failed" });
+    expect(job.message).toContain("The queued purge was not started.");
+    expect(dedup).not.toHaveBeenCalled();
+  });
+
+  test("count a verb purge atuin may have half done as trouble", async () => {
+    restore.push(
+      spyOn(pruneRuns, "pruneVerbs").mockResolvedValue({
+        status: 200,
+        body: { removed: 3, results: [verbResult("cd", false, 3, { outcomeUnknown: true, message: "?" })] },
+      })
+    );
+    const jobs = new PurgeJobs();
+    jobs.start({ kind: "verbs", verbs: ["cd"] }, "owner");
+    expect((await settled(jobs)).status).toBe("failed");
   });
 });

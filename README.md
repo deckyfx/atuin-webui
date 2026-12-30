@@ -9,7 +9,7 @@ A web dashboard for [Atuin](https://atuin.sh) shell history and its self-hosted
 sync server.
 
 - **Your history**: totals, daily activity, most-run commands, per-machine breakdown.
-- **Analysis and Insights**: command categories, near-duplicates, time-of-day
+- **Cleanup and Insights**: command categories, near-duplicates, time-of-day
   and weekday patterns, failure rates, and human vs AI-agent commands.
 - **Search and clean up**: filter history by host, session, directory, date
   and author, see a command in its session context, delete in batches, prune by
@@ -36,11 +36,11 @@ sync or encryption.
 | | |
 |---|---|
 | ![History: searchable, host-filterable list of commands with directory, duration and exit code](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/history.webp) | ![Analysis: history composition by category, and near-duplicate clusters at a chosen similarity](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/analysis.webp) |
-| **History.** Search, filter by machine, select commands and delete them in a batch after a preview, up to 100 commands per delete. | **Analysis.** What the history is made of (agent output, agent-run commands, multi-line scripts, exact duplicates, trivial lookups, `cd`, interrupted commands) and near-duplicates at an adjustable similarity, each with a purge. |
+| **History.** Search, filter by machine, select commands and delete them in a batch after a preview, up to 100 commands per delete. "Prune this search" opens the search as a prune rule on Cleanup, previewed. | **Cleanup.** Three tabs. Groups: what the history is made of (agent output, agent-run commands, multi-line scripts, exact duplicates, trivial lookups, `cd`, interrupted commands), each with a purge. Thresholds: long commands, chained commands and near-duplicates, at a cut-off you set. Custom: the former Batch Prune. Purges queue, and a panel shows the queue. |
 | ![Insights: KPIs, commands by local hour and weekday, and the human/agent split](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/insights.webp) | ![Secrets: commands holding a credential, grouped by pattern, with every value masked](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/secrets.webp) |
 | **Insights.** Busiest day and hour, unique-command share, time spent in commands, an hour × weekday heatmap and failure rates, bucketed in your own timezone (DST-correct). Split by human vs AI-agent commands where atuin recorded the author. Most-run commands are normalised like `atuin stats` (as of atuin v18.27), honouring your `[stats]` config, except that the empty "command" `atuin stats` counts between the bars of `a \|\| b` is left out. Equal counts rank by name, as v18.27 does; older clients list them in no set order, so which ties make the cut can differ. | **Secrets.** Scans history with atuin's own secret patterns, the ones a current client refuses to record, and lists the commands where a pattern captures a value: a bare mention such as `echo $AWS_SECRET_ACCESS_KEY` is not listed, and `kubectl` secret commands are not fully supported: their common, everyday forms are detected, unusual spellings may not be. It lets you purge matches through the same preview → confirm → audit flow. Each command is shown up to the first credential atuin's patterns recognise and masked from there on, server-side; the rest is never sent to the browser. The text before that point gets only name-based masks (`MY_TOKEN=…`, `--password …`), so a secret the patterns do not recognise there can still show. |
 | ![Batch Prune: a rule previewed before deletion, showing the matching commands and the entry count](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/prune-preview.webp) | ![Doctor: every check passing, with the paths in use](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/doctor.webp) |
-| **Batch Prune.** One-click purges of the noisiest commands, rules by prefix, substring or fuzzy match with an optional age limit, and duplicate removal. The preview runs the same `atuin search` the delete will. | **Doctor.** The atuin binary, the client's history database, the sync login, the dashboard's own database and the sync-server database, each checked separately. |
+| **Cleanup › Custom** (formerly Batch Prune). One-click purges of the noisiest commands, rules by prefix, substring or fuzzy match with an optional age limit, and duplicate removal. The preview runs the same `atuin search` the delete will. | **Doctor.** The atuin binary, the client's history database, the sync login, the dashboard's own database and the sync-server database, each checked separately, and a warning when a stray `~/.atuin/data` hides the configured data (atuin prefers it). |
 | ![Users: sync-server accounts with session and record counts](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/users.webp) | ![Activity: records synced to the server per day](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/activity.webp) |
 | **Users and Sessions.** Accounts on the sync server with their session and record counts. Deleting a user shows what goes with it first; sessions can be revoked. | **Activity.** Records written to the server's store per day, for the last 30 days. |
 
@@ -344,7 +344,7 @@ change goes through the `atuin` binary (`atuin search --delete`,
 syncs to your other machines and survives `atuin store rebuild`. Each
 history deletion shows its scope first and is recorded in the audit log.
 
-**Exact duplicates** (Analysis) are removed by atuin's own
+**Exact duplicates** (Cleanup) are removed by atuin's own
 `atuin history dedup`, which merges copies of a command run in the same
 directory on the same machine and keeps the newest. Copies of a command run
 in different directories or on different machines are not duplicates to it,
@@ -354,8 +354,8 @@ and stay.
 `pwd` or `cd` removes it with arguments (`pwd -P`) and on its own (`pwd`),
 but leaves `pwdx` alone. When a longer command starts the same way, the bare
 copies stay, because atuin's delete would take that one too. Which bare
-copies go is decided before anything is deleted (from the preview, on Batch
-Prune), so purging `lsof` in the same batch does not free the bare `ls`. The
+copies go is decided before anything is deleted (from the preview, on
+Cleanup's Custom tab), so purging `lsof` in the same batch does not free the bare `ls`. The
 command run straight into a separator, such as `unlock-key;`, `ls|less` or
 `make>log` (also a newline or tab), is the same command: it goes with the
 rest, by exact match and before the bare copies, so it no longer keeps them.
@@ -365,7 +365,7 @@ stays, and so do the bare copies. Only an exact spelling counts: `LS;` is
 another command, and still keeps a bare `ls`; a form it blocks (`LS|less`
 for `ls|less`) stays too, and the preview says so.
 
-**Agent-run commands** (Analysis) are the commands atuin recorded as run by an
+**Agent-run commands** (Cleanup) are the commands atuin recorded as run by an
 AI agent, and only those no human ever typed: deleting removes every copy of
 a command, so one you also ran yourself is never offered. Right before each
 command is deleted the dashboard checks again that no live copy is a
@@ -388,15 +388,26 @@ matching command recorded while it waits goes too, and every confirmation
 says so (this tab may not know another browser has started a purge). Each command is re-checked right before its delete: a command a longer one
 starts the same way is left out batch by batch, so the job shows progress
 from the first second. The page shows a progress bar and a time estimate,
-and can be closed or reloaded: open Analysis again and it picks the job up
-where it is. Stop ends it after the command in progress. One purge runs at a
-time; starting another while one runs queues it (up to 10, the same purge
-once), and it starts as soon as the one before it ends. The queue panel on
-Analysis lists what runs, what waits (each can be taken off) and how the
-last few ended. A purge that stops on an error (atuin failing or refusing)
-drops the queue behind it and says so, rather than run the next one into the
-same trouble. Other deletes (and sync, and updating atuin) wait for the
-purges. The audit log gets one
+and can be closed or reloaded: open Cleanup again and it picks the job up
+where it is. Stop ends it after the command in progress.
+
+**Every Cleanup purge goes through one queue.** One purge runs at a time;
+starting another while one runs queues it (up to 10, the same purge once),
+and it starts as soon as the one before it ends. That holds for the
+one-call purges too (a search rule, whole verbs, dedup): a verb purge is
+still held to the bare counts its preview showed, and dedup to the
+duplicate set it previewed, checked when its turn comes, so one that waited
+while history moved is refused rather than widened. A verb purge's
+with-arguments half (`ls -la`) is not held that way: each verb matches
+when its turn in the purge comes, so one recorded meanwhile goes too, and
+it is deleted before the bare copies are checked: a refused bare half
+leaves that deletion done. A search rule, like a Groups category, has no such count
+either: it matches when its turn comes. Each confirmation says what waits. The queue panel lists
+what runs, what waits (each can be taken off) and how the last few ended.
+A purge that stops on an error (atuin failing) drops the queue behind it
+and says so, rather than run the next one into the same trouble; one
+refused before deleting anything (a stale preview) does not. Other deletes
+(and sync, and updating atuin) wait for the purges. The audit log gets one
 entry per 50 commands, completed as each batch finishes. A dashboard restart
 ends a running purge; the entry for the batch it was in stays pending, and
 its sample lists the commands that batch was working through. Starting again
@@ -409,7 +420,7 @@ counts what it takes and samples the commands just over it, and the purge
 applies that cut-off. It can remove fewer than counted: the check before each
 delete leaves some out (see above), and one purge lists at most 100,000.
 
-**Analysis counts each category by its own rule.** Categories overlap: a
+**Cleanup counts each category by its own rule.** Categories overlap: a
 heredoc an agent ran is Agent-run and Multi-line both. Each card's number is
 the category's scope, the rows its sample is drawn from and its purge works
 on, and says how many of those rows a group above also holds. A purge can

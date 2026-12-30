@@ -8,6 +8,7 @@ import {
   X,
   AlertTriangle,
   ListTree,
+  Scissors,
 } from "lucide-react";
 import { useToastStore } from "../stores/toast-store";
 import { getJson, postJson, errorMessage, isAbort, isArray, hasNumber, HttpError } from "../lib/http";
@@ -21,6 +22,8 @@ import { highlightSegments } from "../lib/highlight";
 import { TableRegion } from "../components/TableRegion";
 import { SessionContext } from "../components/SessionContext";
 import { purgeRunningTitle, usePurgeRunning } from "../stores/purge-job-store";
+import { usePruneDraft } from "../stores/prune-draft-store";
+import { useRouteStore } from "../stores/route-store";
 
 interface HistoryRow {
   id: string;
@@ -240,6 +243,7 @@ export function describeHistoryDeleteFailure(err: unknown): string {
 export const MAX_BATCH = 100;
 
 export function HistoryPage() {
+  const navigate = useRouteStore((st) => st.navigate);
   const [data, setData] = useState<HistoryPageData | null>(null);
   const [search, setSearch] = useState("");
   const [host, setHost] = useState("");
@@ -560,6 +564,23 @@ export function HistoryPage() {
             className="w-full bg-raised border border-line rounded-lg pl-9 pr-4 py-2 text-sm text-ink placeholder-ink-subtle focus:outline-none focus:border-brand/60"
           />
         </div>
+        {search.trim() && (
+          <button
+            type="button"
+            onClick={() => {
+              // History matches anywhere in the command, as the prune rule's
+              // Contains does; the Custom tab previews it through atuin, so
+              // what it shows is what atuin would delete.
+              usePruneDraft.getState().send({ query: search.trim(), searchMode: "full-text" });
+              navigate("analysis", "custom");
+            }}
+            title="Open Cleanup's Custom tab with this search as a prune rule, previewed"
+            className="shrink-0 inline-flex items-center gap-1.5 rounded-lg border border-line px-3 py-2 text-sm text-ink-muted hover:text-ink hover:bg-hover"
+          >
+            <Scissors size={14} aria-hidden="true" />
+            Prune this search…
+          </button>
+        )}
         <select
           value={host}
           onChange={(e) => {

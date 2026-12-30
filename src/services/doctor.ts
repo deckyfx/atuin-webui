@@ -1,4 +1,4 @@
-import { AtuinCli } from "./atuin-cli";
+import { AtuinCli, atuinChildEnv } from "./atuin-cli";
 import { binaryVersion, defaultAtuinVersion, findAtuinBin, managedBinPath, resolveTarget, type BinSource } from "./atuin-binary";
 import { latestAtuinRelease, syncServerVersion } from "./atuin-versions";
 import { clientKeyId } from "./atuin-key";
@@ -7,6 +7,8 @@ import { historyAvailable, readClientMeta } from "../db/history";
 import { getServerDb } from "../db";
 import { describeLocation } from "../lib/server-db-location";
 import { envConfig } from "../env-config";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { join, resolve } from "node:path";
 
 export type CheckStatus = "ok" | "warn" | "fail";
 
@@ -95,6 +97,70 @@ export async function atuinVersions(bin?: Awaited<ReturnType<typeof findAtuinBin
  * client's databases, a login session -- and each can be absent independently.
  * Reporting them individually turns "it's broken" into a specific next action.
  */
+/**
+ * `$HOME/.atuin/data` when it is not the configured data folder: atuin
+ * prefers that folder whenever it exists, ignoring the one the dashboard
+ * points it at (it says "… is ignored, because … exists"). It appears when
+ * atuin is run in the dashboard's home without the dashboard's settings.
+ */
+export function shadowingDataDir(
+  home = Bun.env.HOME,
+  configured = envConfig.CLIENT_DATA_DIR,
+  explicitDataDir = configuredDataDir(),
+  configDir = envConfig.CLIENT_CONFIG_DIR,
+  // What atuin itself expands config.toml's variables against.
+  env: Record<string, string | undefined> = atuinChildEnv({ configuredDb: true })
+): DataDirShadow | null {
+  // What atuin uses: a `data_dir` set in config.toml first, then the home
+  // folder's when it exists, then the one the dashboard points it at.
+  let used: DataDirShadow | null = null;
+  if (explicitDataDir !== null) {
+    // `$VAR` and `${VAR}` expand as atuin expands them (an unset one stays as written), then `~/`.
+    const expanded = explicitDataDir.replace(
+      /\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)/g,
+      (written, braced: string | undefined, bare: string | undefined) => env[braced ?? bare ?? ""] ?? written
+    );
+    const path = home && expanded.startsWith("~/") ? join(home, expanded.slice(2)) : expanded;
+    // A relative one is relative to the folder holding config.toml, as atuin reads it.
+    used = { path: resolve(configDir, path), source: "config" };
+  } else if (home && existsSync(join(home, ".atuin", "data"))) {
+    used = { path: join(home, ".atuin", "data"), source: "home" };
+  }
+  if (!used) return null;
+  // The same folder by another path (a symlink to the configured one) is
+  // not a second store.
+  return canonical(used.path) === canonical(configured) ? null : used;
+}
+
+/** The data folder atuin uses instead of the configured one, and why. */
+export interface DataDirShadow {
+  path: string;
+  /** `config`: config.toml's data_dir names it; `home`: $HOME/.atuin/data exists. */
+  source: "config" | "home";
+}
+
+/**
+ * The `data_dir` the client's config.toml sets, or null when it sets none
+ * (or there is no readable, valid config.toml).
+ */
+export function configuredDataDir(configDir = envConfig.CLIENT_CONFIG_DIR): string | null {
+  try {
+    const value = (Bun.TOML.parse(readFileSync(join(configDir, "config.toml"), "utf8")) as Record<string, unknown>).data_dir;
+    return typeof value === "string" && value.trim() ? value.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+/** `path` with symlinks resolved, or only normalised when it cannot be (missing). */
+function canonical(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
 export class Doctor {
   static async run(): Promise<DoctorReport> {
     const checks: Check[] = [];
@@ -151,6 +217,26 @@ export class Doctor {
         : "No session token in meta.db. Log in to pull history from the sync server.",
       remedy: meta.loggedIn ? undefined : "login",
     });
+
+    // ── a newer atuin layout hiding the configured data ─────────────────────
+    const shadow = shadowingDataDir();
+    if (shadow) {
+      checks.push({
+        id: "data-dir-shadow",
+        label: "atuin data folder",
+        status: "fail",
+        detail:
+          shadow.source === "home"
+            ? `${shadow.path} exists, and atuin uses it instead of ${envConfig.CLIENT_DATA_DIR}: sync, the key, and the ` +
+              "records deletes write for your other machines live there, while the dashboard reads and deletes from " +
+              "the configured history. Something ran atuin here without the " +
+              "dashboard's settings. Move that folder aside (it is usually empty) and restart the dashboard."
+            : `config.toml sets data_dir to ${shadow.path}, so atuin uses it instead of ${envConfig.CLIENT_DATA_DIR}: ` +
+              "sync, the key, and the records deletes write for your other machines live there, while the dashboard " +
+              "reads and deletes from the configured history. Remove data_dir " +
+              "from config.toml, or point the dashboard's data folder at it.",
+      });
+    }
 
     // ── dashboard's own database ────────────────────────────────────────────
     let appDbOk = true;

@@ -41,12 +41,12 @@ const STATUS_WORDS: Record<PurgeJobState["status"], string> = {
  * another browser may have started one since this tab last looked, and the
  * server queues behind it all the same.
  */
-export function QueuedScopeNote({ running }: { running: boolean }) {
+export function QueuedScopeNote({ running, scope }: { running: boolean; scope?: string }) {
   return (
     <p className="text-xs text-danger mt-1.5">
       {running ? "Another purge is running, so this one waits." : "If another purge is running by then, this one waits."}{" "}
-      A purge that waits applies the rule when it starts, so a matching command recorded meanwhile goes too, and the
-      count can differ.
+      {scope ??
+        "A purge that waits applies the rule when it starts, so a matching command recorded meanwhile goes too, and the count can differ."}
     </p>
   );
 }

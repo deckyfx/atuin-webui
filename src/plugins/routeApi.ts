@@ -8,7 +8,7 @@ import { ExactDelete, MAX_COMMAND_BATCH } from "../services/exact-delete";
 import { runExactBatch, type ExactBatchRequest } from "../services/exact-batch";
 import { purgeJobs, type PurgeJobState } from "../services/purge-jobs";
 import type { SearchRule } from "../services/atuin-cli";
-import { readClientMeta, historyAvailable, HistoryUnavailableError, getHistoryDb, readClientSession } from "../db/history";
+import { readClientMeta, historyAvailable, HistoryUnavailableError, readClientSession } from "../db/history";
 import { AuditStore, redactCommand } from "../stores/audit-store";
 import { SecretStore } from "../stores/secret-store";
 import { SyncHealthStore } from "../stores/sync-health-store";
@@ -19,7 +19,7 @@ import { clientKeyId } from "../services/atuin-key";
 import { compareVersions } from "../lib/semver";
 import { envConfig } from "../env-config";
 import { Account, actorOf, type Authentication } from "../services/account";
-import { VerbPurge, type BareDecision } from "../services/verb-purge";
+import { VerbPurge } from "../services/verb-purge";
 import { ApiKeys, MAX_KEY_NAME } from "../services/api-keys";
 import { MAX_DISPLAY_NAME, Profile } from "../services/profile";
 import { sessionPlugin } from "./routeSession";
@@ -29,6 +29,7 @@ import { APP_VERSION } from "../version";
 import { InsightsStore } from "../stores/insights-store";
 import { insightsGuard, insightsQuerySchema, topCommandsQuerySchema } from "./insights-params";
 import { measureOf, refuseCutoff } from "../lib/measures";
+import { pruneByRule, pruneDuplicates, pruneVerbs } from "../services/prune-runs";
 
 /** Body schema for a batch-selection rule. Mirrors {@link SearchRule}. */
 /**
@@ -44,6 +45,29 @@ const verbListSchema = t.Object({
     maxItems: 50,
   }),
 });
+
+/** What a verb preview said each verb's bare half removes (its perVerb `bare`; 0 keeps them). */
+const expectedBareSchema = t.Array(
+  t.Object({
+    verb: t.String({ minLength: 1 }),
+    bare: t.Integer({ minimum: 0 }),
+    // The preview's `bareCopies`; required when `bare` is not 0.
+    bareCopies: t.Optional(t.String({ pattern: "^[0-9a-f]{64}$" })),
+    // The preview's `joinedForms`: each separator form, its count and
+    // copies. A form not listed is not deleted.
+    joined: t.Optional(
+      t.Array(
+        t.Object({
+          command: t.String({ minLength: 1 }),
+          total: t.Integer({ minimum: 1 }),
+          copies: t.String({ pattern: "^[0-9a-f]{64}$" }),
+        }),
+        { maxItems: 10_000 }
+      )
+    ),
+  }),
+  { maxItems: 50 }
+);
 
 const ruleSchema = t.Object({
   query: t.String(),
@@ -760,6 +784,11 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
           measure: t.Union([t.Literal("length"), t.Literal("chain")]),
           min: t.Integer({ minimum: 1 }),
         }),
+        // The one-call purges, as /prune/execute, /prune/execute-verbs and
+        // /dedup take them: queued behind a running purge, or run at once.
+        t.Object({ kind: t.Literal("rule"), rule: ruleSchema }),
+        t.Object({ kind: t.Literal("verbs"), ...verbListSchema.properties, expected: t.Optional(expectedBareSchema) }),
+        t.Object({ kind: t.Literal("dedup"), expectedFingerprint: t.String({ minLength: 1 }) }),
       ]),
     }
   )
@@ -848,51 +877,9 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .post(
     "/prune/execute",
     async ({ body, set, auth }) => {
-      const rule = body as SearchRule;
-      if (!rule.query.trim()) {
-        // An empty query matches everything; require an explicit rule.
-        set.status = 400;
-        return { message: "Refusing to run a delete with an empty query." };
-      }
-      // Capture what is about to go: the deletion propagates to every synced
-      // machine and the dashboard cannot undo it.
-      let matched: { total: number; unique: number; sample: string[] };
-      try {
-        matched = await AtuinCli.previewDelete(rule);
-      } catch (err) {
-        // No preview, no delete: an irreversible deletion of unknown scope is
-        // exactly what the preview exists to prevent.
-        set.status = 503;
-        return {
-          message: `Refusing to delete: could not preview the scope first. ${
-            err instanceof Error ? err.message : ""
-          }`.trim(),
-        };
-      }
-
-      const auditId = await AuditStore.begin({
-        action: "delete",
-        profile: envConfig.PROFILE,
-        actor: actorOf(auth),
-        rule,
-        matchedCount: matched.total,
-        sample: matched.sample,
-      });
-
-      const res = await AtuinCli.deleteMatching(rule);
-      await AuditStore.complete(auditId, {
-        succeeded: res.ok,
-        // Zero on failure: the row opened with the previewed count, and a
-        // delete that errored removed nothing.
-        matchedCount: res.ok ? matched.total : 0,
-        output: (res.stdout || res.stderr).trim(),
-      });
-
-      if (!res.ok) {
-        set.status = 500;
-        return { message: res.stderr.trim() || "Delete failed." };
-      }
-      return { success: true, output: res.stdout.trim() };
+      const answer = await pruneByRule(body as SearchRule, actorOf(auth));
+      set.status = answer.status;
+      return answer.body;
     },
     { body: ruleSchema }
   )
@@ -925,100 +912,16 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .post(
     "/prune/execute-verbs",
     async ({ body, set, auth }) => {
-      // The bare half of each verb is decided before anything is deleted:
-      // as the preview the caller confirmed said (Batch Prune sends it),
-      // else as it stands now for the whole batch (Analysis). Either way an
-      // earlier verb's delete cannot widen a later one; see VerbPurge.plan.
-      let bare: Map<string, BareDecision>;
-      if (body.expected) {
-        bare = new Map(
-          body.expected.map((e) => [
-            e.verb.trim(),
-            {
-              count: e.bare,
-              ...(e.bareCopies ? { copies: e.bareCopies } : {}),
-              // The separator forms the preview listed: only these go.
-              ...(e.joined?.length ? { joined: e.joined } : {}),
-            },
-          ])
-        );
-        const uncounted = body.verbs.filter((v) => !bare.has(v.trim())).length;
-        // Which bare copies, not only how many: without the fingerprint a
-        // copy synced in for a previewed one would pass the count check.
-        const unbound = [...bare.values()].filter((d) => d.count > 0 && d.copies === undefined).length;
-        if (uncounted > 0 || unbound > 0) {
-          set.status = 422;
-          return { message: `${uncounted + unbound} of the verbs have no previewed scope. Preview again before purging.` };
-        }
-        // Opened before the audit row, so a missing history.db is a 503
-        // with nothing left pending in the log.
-        getHistoryDb();
-      } else {
-        // Analysis confirmed a category, whose count and sample never list
-        // the separator forms (`cd; rm x`): those stay out of this purge.
-        bare = await VerbPurge.plan(body.verbs, getHistoryDb(), { joined: false });
-      }
-
-      // Sequential: each delete appends to the record store, and concurrent
-      // writers would contend on the same sqlite file.
-      const auditId = await AuditStore.begin({
-        action: "purge-verbs",
-        profile: envConfig.PROFILE,
-        actor: actorOf(auth),
-        rule: { verbs: body.verbs, mode: "verb-prefix+bare", bare: Object.fromEntries(bare) },
-      });
-
-      const results = await VerbPurge.runAll(body.verbs, { bare });
-
-      const removed = results.reduce((n, r) => n + r.removed, 0);
-      const kept = results.filter((r) => r.bareKept !== null && r.bareKept > 0);
-      // Kept on purpose but not countable: said, rather than left out.
-      const uncounted = results.filter((r) => r.ok && r.bareKept === null);
-      await AuditStore.complete(auditId, {
-        succeeded: results.every((r) => r.ok),
-        matchedCount: removed,
-        output: [
-          ...results.filter((r) => !r.ok).map((r) => `${r.verb}: ${r.message}`),
-          ...kept.map((r) => `${r.verb}: ${r.bareKept} bare kept (a longer command starts the same way).`),
-          ...uncounted.map((r) => `${r.verb}: ${r.message ?? "bare copies kept; count unknown."}`),
-        ].join("\n"),
-      });
-
-      if (results.length > 0 && results.every((r) => !r.ok)) {
-        // Consistent with /dedup and /history/delete-batch: nothing was
-        // removed and every verb was refused, so the status line says so.
-        set.status = 500;
-      }
-      return { removed, results };
+      const answer = await pruneVerbs(body.verbs, body.expected, actorOf(auth));
+      set.status = answer.status;
+      return answer.body;
     },
     {
       body: t.Object({
         ...verbListSchema.properties,
         // What the confirmed preview said each verb's bare half removes
         // (its perVerb `bare`; 0 keeps them).
-        expected: t.Optional(
-          t.Array(
-            t.Object({
-              verb: t.String({ minLength: 1 }),
-              bare: t.Integer({ minimum: 0 }),
-              // The preview's `bareCopies`; required when `bare` is not 0.
-              bareCopies: t.Optional(t.String({ pattern: "^[0-9a-f]{64}$" })),
-              // The preview's `joinedForms`: each separator form, its count
-              // and copies. A form not listed is not deleted.
-              joined: t.Optional(
-                t.Array(
-                  t.Object({
-                    command: t.String({ minLength: 1 }),
-                    total: t.Integer({ minimum: 1 }),
-                    copies: t.String({ pattern: "^[0-9a-f]{64}$" }),
-                  }),
-                  { maxItems: 10_000 }
-                )
-              ),
-            }),
-            { maxItems: 50 }
-          )
-        ),
+        expected: t.Optional(expectedBareSchema),
       }),
     }
   )
@@ -1036,40 +939,9 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .post(
     "/dedup",
     async ({ body, set, auth }) => {
-      // Revalidated against what the caller actually saw: history keeps
-      // arriving, and dedup run against a newer database would delete entries
-      // that were never previewed.
-      const current = await HistoryStore.duplicatePreview(0);
-      // Compared by fingerprint, not by count: a different duplicate set can
-      // have the same removable total, and the count alone would wave through
-      // a deletion of entries the user never previewed.
-      if (body.expectedFingerprint !== current.fingerprint) {
-        set.status = 409;
-        return {
-          message:
-            "The duplicate set changed since it was previewed. Review the new scope and confirm again.",
-          preview: current,
-        };
-      }
-
-      const auditId = await AuditStore.begin({
-        action: "dedup",
-        profile: envConfig.PROFILE,
-        actor: actorOf(auth),
-        matchedCount: current.removable,
-      });
-      const res = await AtuinCli.dedup();
-      await AuditStore.complete(auditId, {
-        succeeded: res.ok,
-        output: (res.stdout || res.stderr).trim(),
-      });
-      if (!res.ok) {
-        // A 2xx with success:false reads as "done" to anything that checks the
-        // status line, including the browser helper.
-        set.status = 500;
-        return { message: (res.stderr || res.stdout).trim() || "Dedup failed." };
-      }
-      return { success: true, output: res.stdout.trim() };
+      const answer = await pruneDuplicates(body.expectedFingerprint, actorOf(auth));
+      set.status = answer.status;
+      return answer.body;
     },
     { body: t.Object({ expectedFingerprint: t.String({ minLength: 1 }) }) }
   )

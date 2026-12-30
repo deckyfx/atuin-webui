@@ -101,6 +101,11 @@ export interface VerbPurgeResult {
    * copies; `removed` counts only what is known. Preview before retrying.
    */
   outcomeUnknown?: boolean;
+  /**
+   * atuin itself failed (could not preview, or its delete errored): trouble,
+   * not a refusal of a scope that moved.
+   */
+  cliFailed?: boolean;
 }
 
 /**
@@ -173,7 +178,7 @@ export class VerbPurge {
    */
   static async runAll(
     verbs: readonly string[],
-    options: { db?: HistoryDb; bare?: ReadonlyMap<string, BareDecision> } = {}
+    options: { db?: HistoryDb; bare?: ReadonlyMap<string, BareDecision>; shouldStop?: () => boolean } = {}
   ): Promise<VerbPurgeResult[]> {
     let plan: ReadonlyMap<string, BareDecision>;
     try {
@@ -184,7 +189,11 @@ export class VerbPurge {
     }
     const results: VerbPurgeResult[] = [];
     for (const verb of verbs) {
-      results.push(await this.run(verb, plan.get(verb.trim()) ?? { count: 0 }, options.db));
+      // Asked between verbs, never inside one: a verb's halves go together.
+      if (options.shouldStop?.()) break;
+      const result = await this.run(verb, plan.get(verb.trim()) ?? { count: 0 }, options.db, options.shouldStop);
+      if (!result) break;
+      results.push(result);
     }
     return results;
   }
@@ -198,7 +207,12 @@ export class VerbPurge {
    * so a bare copy that arrived since, or a neighbour that now blocks it,
    * refuses the bare half instead of widening or quietly shrinking it.
    */
-  static async run(verb: string, bare: BareDecision, db?: HistoryDb): Promise<VerbPurgeResult> {
+  static async run(
+    verb: string,
+    bare: BareDecision,
+    db?: HistoryDb,
+    shouldStop?: () => boolean
+  ): Promise<VerbPurgeResult | null> {
     const failed = (message: string, removed = 0): VerbPurgeResult => ({
       verb,
       ok: false,
@@ -217,8 +231,10 @@ export class VerbPurge {
       name = preview.verb;
       withArgs = preview.total;
     } catch (err) {
-      return failed(`Skipped: could not preview scope. ${err instanceof Error ? err.message : ""}`.trim());
+      return { ...failed(`Skipped: could not preview scope. ${err instanceof Error ? err.message : ""}`.trim()), cliFailed: true };
     }
+    // Stopped while it previewed: nothing of this verb deleted, and no result.
+    if (shouldStop?.()) return null;
 
     let res: Awaited<ReturnType<typeof AtuinCli.deleteVerb>>;
     try {
@@ -228,11 +244,14 @@ export class VerbPurge {
       // rejection here must not take the batch's completed verbs with it:
       // runAll's results are what the audit log records. Whether atuin ran
       // at all is unknown, so the message says so.
-      return failed(
-        `The delete raised before reporting; atuin may or may not have run. ${err instanceof Error ? err.message : String(err)}`
-      );
+      return {
+        ...failed(
+          `The delete raised before reporting; atuin may or may not have run. ${err instanceof Error ? err.message : String(err)}`
+        ),
+        cliFailed: true,
+      };
     }
-    if (!res.ok) return failed((res.stderr || "").trim() || `atuin exited ${res.exitCode}.`);
+    if (!res.ok) return { ...failed((res.stderr || "").trim() || `atuin exited ${res.exitCode}.`), cliFailed: true };
     let removedWithArgs = res.nothingMatched ? 0 : withArgs;
 
     // The verb run straight into a separator (`verb;`, `verb|less`): an

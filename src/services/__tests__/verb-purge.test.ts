@@ -102,6 +102,36 @@ describe("the verb run straight into a separator goes with the verb", () => {
     expect(live(db)).toEqual(["cd", "cd; important"]);
   });
 
+  test("a stop asked between verbs leaves the verbs after it untouched", async () => {
+    const db = history(["pwd -P", "whoami -a"]);
+    const plan = await VerbPurge.plan(["pwd", "whoami"], db);
+    // Stop pressed once `pwd` is gone.
+    const shouldStop = () => !live(db).includes("pwd -P");
+    const results = await VerbPurge.runAll(["pwd", "whoami"], { db, bare: plan, shouldStop });
+    expect(results.map((r) => r.verb)).toEqual(["pwd"]);
+    expect(live(db)).toEqual(["whoami -a"]);
+  });
+
+  test("a stop asked while a verb previews deletes nothing of it, and leaves it out of the results", async () => {
+    const db = history(["pwd -P", "pwd"]);
+    const plan = await VerbPurge.plan(["pwd"], db);
+    let previewed = false;
+    const preview = spyOn(AtuinCli, "previewVerb").mockImplementation(async (verb: string) => {
+      previewed = true;
+      return { verb, total: 1, unique: 1, sample: ["pwd -P"] };
+    });
+    spies.push(preview);
+    const results = await VerbPurge.runAll(["pwd"], { db, bare: plan, shouldStop: () => previewed });
+    expect(results).toEqual([]);
+    expect(live(db)).toEqual(["pwd", "pwd -P"]);
+  });
+
+  test("atuin failing to delete is flagged as atuin's failure, not a refusal", async () => {
+    const db = history(["pwd -P"]);
+    spies.push(spyOn(AtuinCli, "deleteVerb").mockResolvedValue({ ok: false, stdout: "", stderr: "boom", exitCode: 1 }));
+    expect(await one("pwd", db)).toMatchObject({ ok: false, cliFailed: true, message: "boom" });
+  });
+
   test("a longer word still keeps the bare verb, though the separator forms go", async () => {
     const db = history(["ls", "ls|less", "ls -la", "lsof"]);
     expect(await VerbPurge.preview("ls", db)).toMatchObject({ total: 2, bare: 0, bareKept: 1, joined: 1 });
