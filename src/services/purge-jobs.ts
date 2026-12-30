@@ -432,7 +432,9 @@ export class PurgeJobs {
         return this.finish(job, "done");
       }
       job.message = typeof body.message === "string" ? body.message : `${job.label}: refused.`;
-      return this.finish(job, answer.status >= 500 && answer.status !== 503 ? "failed" : "stopped");
+      // atuin failing (a rule it could not preview is a 503) is trouble; a
+      // stale preview refused (409, 422) is not.
+      return this.finish(job, answer.status >= 500 ? "failed" : "stopped");
     } catch (err) {
       job.message = `The purge failed: ${err instanceof Error ? err.message : String(err)}`;
       this.finish(job, "failed");

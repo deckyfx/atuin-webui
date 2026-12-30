@@ -34,6 +34,12 @@ describe("shadowingDataDir", () => {
       source: "config",
     });
     expect(shadowingDataDir(home, configured, "~/elsewhere")).toEqual({ path: join(home, "elsewhere"), source: "config" });
+    // Relative to the folder holding config.toml, as atuin reads it: the same store.
+    expect(shadowingDataDir(home, configured, "../../data/atuin", join(home, "client", "config", "atuin"))).toBeNull();
+    expect(shadowingDataDir(home, configured, "data", join(home, "client", "config", "atuin"))).toEqual({
+      path: join(home, "client", "config", "atuin", "data"),
+      source: "config",
+    });
     const configDir = mkdtempSync(join(tmpdir(), "doctor-shadow-config-"));
     try {
       expect(configuredDataDir(configDir)).toBeNull();

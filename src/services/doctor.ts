@@ -106,14 +106,16 @@ export async function atuinVersions(bin?: Awaited<ReturnType<typeof findAtuinBin
 export function shadowingDataDir(
   home = Bun.env.HOME,
   configured = envConfig.CLIENT_DATA_DIR,
-  explicitDataDir = configuredDataDir()
+  explicitDataDir = configuredDataDir(),
+  configDir = envConfig.CLIENT_CONFIG_DIR
 ): DataDirShadow | null {
   // What atuin uses: a `data_dir` set in config.toml first, then the home
   // folder's when it exists, then the one the dashboard points it at.
   let used: DataDirShadow | null = null;
   if (explicitDataDir !== null) {
     const path = home && explicitDataDir.startsWith("~/") ? join(home, explicitDataDir.slice(2)) : explicitDataDir;
-    used = { path, source: "config" };
+    // A relative one is relative to the folder holding config.toml, as atuin reads it.
+    used = { path: resolve(configDir, path), source: "config" };
   } else if (home && existsSync(join(home, ".atuin", "data"))) {
     used = { path: join(home, ".atuin", "data"), source: "home" };
   }
@@ -218,11 +220,13 @@ export class Doctor {
         status: "fail",
         detail:
           shadow.source === "home"
-            ? `${shadow.path} exists, and atuin uses it instead of ${envConfig.CLIENT_DATA_DIR}: sync, deletes and purges ` +
-              "act on it while the checks above read the configured one. Something ran atuin here without the " +
+            ? `${shadow.path} exists, and atuin uses it instead of ${envConfig.CLIENT_DATA_DIR}: sync, the key, and the ` +
+              "records deletes write for your other machines live there, while the dashboard reads and deletes from " +
+              "the configured history. Something ran atuin here without the " +
               "dashboard's settings. Move that folder aside (it is usually empty) and restart the dashboard."
             : `config.toml sets data_dir to ${shadow.path}, so atuin uses it instead of ${envConfig.CLIENT_DATA_DIR}: ` +
-              "sync, deletes and purges act on it while the checks above read the configured one. Remove data_dir " +
+              "sync, the key, and the records deletes write for your other machines live there, while the dashboard " +
+              "reads and deletes from the configured history. Remove data_dir " +
               "from config.toml, or point the dashboard's data folder at it.",
       });
     }

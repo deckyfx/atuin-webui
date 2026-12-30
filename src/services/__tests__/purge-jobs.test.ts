@@ -505,7 +505,7 @@ describe("one-call purges in the queue", () => {
     expect(job.message).toContain("ls: count moved");
   });
 
-  test("treat the same verbs in another order as the same purge", () => {
+  test("treat the same verbs in another order as the same purge", async () => {
     listing(["a"]);
     deleting(() => false, 30);
     const jobs = new PurgeJobs();
@@ -513,6 +513,8 @@ describe("one-call purges in the queue", () => {
     expect(jobs.start({ kind: "verbs", verbs: ["cd", "ls"] }, "owner").ok).toBe(true);
     expect(jobs.start({ kind: "verbs", verbs: ["ls", "cd"] }, "owner")).toMatchObject({ ok: false, status: 409 });
     for (const q of jobs.overview().queue) jobs.cancel(q.id);
+    // Let the running one end before the spies are restored.
+    await settled(jobs);
   });
 
   test("go on with the queue when a stale preview refuses a dedup, and stop it when atuin fails", async () => {
@@ -600,7 +602,7 @@ describe("one-call purges in the queue", () => {
     expect(jobs.overview().recent[1]).toMatchObject({ label: "Verbs: pwd", status: "stopped" });
   });
 
-  test("label and key a rule as the CLI runs it: full-text by default, every field counted", () => {
+  test("label and key a rule as the CLI runs it: full-text by default, every field counted", async () => {
     listing(["a"]);
     deleting(() => false, 30);
     const jobs = new PurgeJobs();
@@ -617,6 +619,25 @@ describe("one-call purges in the queue", () => {
     // ...one with another exit code is not.
     expect(jobs.start({ kind: "rule", rule: { query: "cd", exit: 1 } }, "owner").ok).toBe(true);
     for (const q of jobs.overview().queue) jobs.cancel(q.id);
+    await settled(jobs);
+  });
+
+  test("count a rule atuin could not preview as atuin failing, and drop the queue", async () => {
+    restore.push(
+      spyOn(pruneRuns, "pruneByRule").mockResolvedValue({
+        status: 503,
+        body: { message: "Refusing to delete: could not preview the scope first." },
+      })
+    );
+    const dedup = spyOn(pruneRuns, "pruneDuplicates");
+    restore.push(dedup);
+    const jobs = new PurgeJobs();
+    jobs.start({ kind: "rule", rule: { query: "x" } }, "owner");
+    jobs.start({ kind: "dedup", expectedFingerprint: "f" }, "owner");
+    const job = await settled(jobs);
+    expect(job).toMatchObject({ status: "failed" });
+    expect(job.message).toContain("The queued purge was not started.");
+    expect(dedup).not.toHaveBeenCalled();
   });
 
   test("count a verb purge atuin may have half done as trouble", async () => {

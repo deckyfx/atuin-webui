@@ -671,6 +671,11 @@ export class AtuinCli {
     return this.dedupArgs();
   }
 
+  /** Resolves the dedup flag probe now, so a later {@link dedup} starts deleting at once. */
+  static async prepareDedup(): Promise<void> {
+    await this.dedupWantsFlags();
+  }
+
   /** Deletes duplicate entries sharing command, cwd and hostname. */
   static async dedup(): Promise<CommandResult> {
     return this.run(await this.dedupArgs());

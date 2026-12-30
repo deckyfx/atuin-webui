@@ -460,7 +460,7 @@ export function PruneTools({
                     {/* The with-arguments half matches when it runs; the bare and separator copies hold to the preview. */}
                     <QueuedScopeNote
                       running={purgeRunning !== null}
-                      scope="A purge that waits removes the commands with arguments that match when it starts, recorded meanwhile included; the bare and separator copies stay held to this preview."
+                      scope="A purge that waits removes the commands with arguments that match when each verb's turn comes, recorded meanwhile included; the bare and separator copies stay held to this preview, and if they moved only that half is refused."
                     />
                   </>
                 )}

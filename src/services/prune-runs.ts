@@ -188,6 +188,9 @@ export async function pruneDuplicates(
     };
   }
 
+  // The flag probe can be an atuin call of its own: made before the last
+  // Stop check, so a Stop pressed during it still deletes nothing.
+  await AtuinCli.prepareDedup();
   if (shouldStop?.()) return stoppedAnswer();
   const auditId = await AuditStore.begin({
     action: "dedup",
