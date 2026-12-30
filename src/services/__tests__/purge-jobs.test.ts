@@ -238,4 +238,39 @@ describe("a purge job", () => {
     expect(near.mock.calls[0]![0]).toBe(0.85);
     expect(audits[0]!.rule).toMatchObject({ nearDuplicates: 0.85 });
   });
+
+  test("keeps the uncertainty warning when a cancel coincides with a delete atuin may have half done", async () => {
+    listing(["a", "b"]);
+    const jobs = new PurgeJobs();
+    restore.push(
+      spyOn(ExactDelete, "run").mockImplementation(async (commands, options) => {
+        jobs.cancel(jobs.current()!.id);
+        const result: ExactDeleteResult = { command: commands[0]!, ok: false, removed: 0, outcomeUnknown: true, message: "?" };
+        options?.onResult?.(result);
+        return { results: [result], removedRows: 0 };
+      })
+    );
+    jobs.start({ kind: "category", category: "agent-run" }, "owner");
+    const job = await settled(jobs);
+    expect(job).toMatchObject({ status: "stopped", stop: "uncertain" });
+    expect(job.message).toContain("may have removed more");
+  });
+
+  test("does not count commands past the listing cap as protected", async () => {
+    // A cap of the listing's own size: everything listed is "at the cap".
+    const all = many(3);
+    restore.push(
+      spyOn(HistoryStore, "commandsIn").mockImplementation(async (_id, limit) => ({
+        commands: all.slice(0, Math.min(limit ?? all.length, all.length)),
+        distinct: all.length + 5,
+      }))
+    );
+    deleting();
+    const jobs = new PurgeJobs();
+    (jobs as unknown as { listingMax: number }).listingMax = 3;
+    jobs.start({ kind: "category", category: "agent-run" }, "owner");
+    const job = await settled(jobs);
+    expect(job).toMatchObject({ status: "done", deleted: 3, truncated: true, blocked: 0 });
+    expect(job.message).toContain("run it again");
+  });
 });

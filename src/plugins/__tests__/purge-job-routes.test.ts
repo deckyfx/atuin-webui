@@ -147,4 +147,32 @@ describe("purge job routes", () => {
       for (const r of inert) r.mockRestore();
     }
   });
+
+  test("do not start a job while another writer is still running, and free it when that writer ends, even by failing", async () => {
+    let finishSync!: () => void;
+    const inert: Array<{ mockRestore(): void }> = [
+      spyOn(AtuinCli, "sync").mockImplementation(
+        () => new Promise((done) => (finishSync = () => done({ ok: true, stdout: "", stderr: "", exitCode: 0 })))
+      ),
+    ];
+    try {
+      const sync = call("/api/sync", json("POST"));
+      await Bun.sleep(10);
+      const blocked = await call("/api/jobs", json("POST", { kind: "category", category: "multiline" }));
+      expect(blocked.status).toBe(409);
+      expect(((await blocked.json()) as { message: string }).message).toContain("writing to atuin");
+      finishSync();
+      await sync;
+      // A writer whose handler fails gives its slot back as well.
+      inert.push(spyOn(ExactDelete, "run").mockRejectedValue(new Error("boom")));
+      const failed = await call("/api/history/delete-batch", json("POST", { commands: ["x"] }));
+      expect(failed.status).toBeGreaterThanOrEqual(500);
+      await Bun.sleep(10);
+      const probe = purgeJobs.acquireWriter();
+      expect(probe).not.toBeNull();
+      probe?.();
+    } finally {
+      for (const r of inert) r.mockRestore();
+    }
+  });
 });

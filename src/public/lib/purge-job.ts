@@ -62,6 +62,8 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
           getJson<{ job: PurgeJobState | null }>("/api/jobs/current")
             .then((body) => setJob(body.job?.id === id ? body.job : null))
             .catch(() => setJob(null));
+          // And for every page: the shared state must not keep a job that is gone.
+          usePurgeJobStore.getState().refresh();
         } else {
           setConnection("reconnecting");
         }
@@ -97,6 +99,16 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
     };
   }, [attach]);
 
+  // A purge started elsewhere (another tab, an API key) that the shared store
+  // has learnt of: follow it here too, banner and Stop included.
+  const sharedId = usePurgeJobStore((s) => s.running?.id ?? null);
+  useEffect(() => {
+    if (sharedId === null || source.current !== null || !mounted.current) return;
+    const shared = usePurgeJobStore.getState().running;
+    if (shared) setJob(shared);
+    attach(sharedId);
+  }, [sharedId, attach]);
+
   /** Starts a purge and follows it. Rejects with the server's reason, such as another job running. */
   const start = useCallback(
     async (spec: PurgeJobSpec) => {
@@ -106,7 +118,11 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
       // The page may have gone while the request was out: the job runs on,
       // unwatched by it.
       usePurgeJobStore.getState().publish(body.job);
-      if (!mounted.current) return body.job;
+      if (!mounted.current) {
+        // Nobody streams it here: the store polls it to its end instead.
+        usePurgeJobStore.getState().refresh();
+        return body.job;
+      }
       setJob(body.job);
       attach(body.job.id);
       return body.job;

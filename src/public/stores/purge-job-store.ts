@@ -21,6 +21,12 @@ let timer: ReturnType<typeof setTimeout> | null = null;
  * one started) cannot replace the newer state a page published.
  */
 let generation = 0;
+/**
+ * Numbers each refresh. Only the newest one's answer counts: two overlapping
+ * refreshes (mount and focus) see the same generation, and an older "no job"
+ * answer arriving first must not end the tracking of a job a newer one saw.
+ */
+let refreshes = 0;
 
 /**
  * Whether a purge job is running, for every page: the top bar shows it, and
@@ -40,11 +46,14 @@ export const usePurgeJobStore = create<PurgeJobStore>((set, get) => ({
       timer = null;
     }
     const started = generation;
+    const mine = ++refreshes;
     const again = () => {
       timer = setTimeout(() => get().refresh(), POLL_MS);
     };
     getJson<{ job: PurgeJobState | null }>("/api/jobs/current")
       .then((body) => {
+        // A newer refresh is out: its answer decides, and it reschedules.
+        if (mine !== refreshes) return;
         // Superseded by a newer state: not applied, but polling goes on
         // while a job runs, in case whoever published stops (the Analysis
         // page is left mid-purge).
@@ -56,6 +65,7 @@ export const usePurgeJobStore = create<PurgeJobStore>((set, get) => ({
         if (body.job?.status === "running") again();
       })
       .catch(() => {
+        if (mine !== refreshes) return;
         // Unknown: keep the last known state (the server still refuses
         // anything that would run alongside a purge), and while it says a
         // job runs, ask again, so the buttons come back once it ends.
