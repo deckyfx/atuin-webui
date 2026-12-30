@@ -506,8 +506,10 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
     async ({ query }) =>
       await HistoryStore.search({
         search: query.search,
+        match: query.match,
         hostname: query.hostname,
         exit: query.exit,
+        status: query.status,
         session: query.session,
         cwdPrefix: query.cwd,
         from: query.from,
@@ -522,8 +524,12 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       // Number() unchecked, so "abc" became NaN and silently changed the query.
       query: t.Object({
         search: t.Optional(t.String()),
+        match: t.Optional(
+          t.Union([t.Literal("prefix"), t.Literal("contains"), t.Literal("suffix"), t.Literal("exact")])
+        ),
         hostname: t.Optional(t.String()),
         exit: t.Optional(t.Numeric()),
+        status: t.Optional(t.Union([t.Literal("success"), t.Literal("failed"), t.Literal("unknown")])),
         session: t.Optional(t.String({ maxLength: 128 })),
         cwd: t.Optional(t.String({ maxLength: 4096 })),
         // Whole epoch milliseconds; `to` is exclusive. Integer, not Numeric:

@@ -46,6 +46,17 @@ for (const modern of [true, false]) {
       expect(await ids({ search: "my_var" })).toEqual(["a3"]);
     });
 
+    test("search matches by prefix, suffix or the exact command", async () => {
+      expect(await ids({ search: "GIT", match: "prefix" })).toEqual(["b2", "a5", "a1"]);
+      expect(await ids({ search: "log", match: "prefix" })).toEqual([]);
+      expect(await ids({ search: "LOG", match: "suffix" })).toEqual(["b2"]);
+      expect(await ids({ search: "_var=1 ./run.sh", match: "suffix" })).toEqual(["a3"]);
+      // Exact is the whole command as written.
+      expect(await ids({ search: "git push", match: "exact" })).toEqual([]);
+      expect(await ids({ search: "GIT push", match: "exact" })).toEqual(["a5"]);
+      expect(await ids({ search: "git", match: "contains" })).toEqual(["b2", "a5", "a1"]);
+    });
+
     test("filters by session", async () => {
       expect(await ids({ session: "s2" })).toEqual(["b2", "b1"]);
     });
@@ -238,5 +249,22 @@ describe("sessionContext with nanosecond-adjacent timestamps", () => {
     const ctx = await sessionContext(db, "n2", 5);
     expect(ctx?.before.map((r) => r.id)).toEqual(["n1"]);
     expect(ctx?.after.map((r) => r.id)).toEqual(["n3"]);
+  });
+});
+
+describe("status filter, as atuin counts outcomes", () => {
+  const db = historyFixture([
+    { id: "ok", at: T0, command: "true", exit: 0 },
+    { id: "bad", at: T0 + 1, command: "false", exit: 1 },
+    { id: "sig", at: T0 + 2, command: "sleep 9", exit: 130 },
+    { id: "unk", at: T0 + 3, command: "imported", exit: -1 },
+  ], true);
+  const ids = async (status: "success" | "failed" | "unknown") =>
+    (await searchHistory(db, { status })).rows.map((r) => r.id);
+
+  test("success is exit 0, unknown is -1, failed is any other", async () => {
+    expect(await ids("success")).toEqual(["ok"]);
+    expect(await ids("unknown")).toEqual(["unk"]);
+    expect(await ids("failed")).toEqual(["sig", "bad"]);
   });
 });

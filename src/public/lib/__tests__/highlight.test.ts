@@ -34,4 +34,18 @@ describe("highlightSegments", () => {
   test("no match returns the text whole", () => {
     expect(highlightSegments("ls", "zz")).toEqual([{ text: "ls", match: false }]);
   });
+
+  test("marks only the start for prefix, the end for suffix, the whole for exact", () => {
+    expect(highlightSegments("git log git", "GIT", "prefix")).toEqual([
+      { text: "git", match: true },
+      { text: " log git", match: false },
+    ]);
+    expect(highlightSegments("git log git", "git", "suffix")).toEqual([
+      { text: "git log ", match: false },
+      { text: "git", match: true },
+    ]);
+    expect(highlightSegments("log git", "git", "prefix")).toEqual([{ text: "log git", match: false }]);
+    expect(highlightSegments("ls", "ls", "exact")).toEqual([{ text: "ls", match: true }]);
+    expect(highlightSegments("LS", "ls", "exact")).toEqual([{ text: "LS", match: false }]);
+  });
 });

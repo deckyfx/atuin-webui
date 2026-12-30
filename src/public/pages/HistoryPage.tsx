@@ -23,7 +23,17 @@ import { TableRegion } from "../components/TableRegion";
 import { SessionContext } from "../components/SessionContext";
 import { purgeRunningTitle, usePurgeRunning } from "../stores/purge-job-store";
 import { usePruneDraft } from "../stores/prune-draft-store";
-import { useRouteStore } from "../stores/route-store";
+import { queryString, useRouteStore } from "../stores/route-store";
+import {
+  filtersFromQuery,
+  filtersToQuery,
+  DEFAULT_FILTERS,
+  type HistoryFilterState,
+  type SearchMatch,
+  type StatusKey,
+  type SortKey,
+  type AuthorKey,
+} from "../lib/history-filters";
 
 interface HistoryRow {
   id: string;
@@ -46,9 +56,6 @@ interface HistoryPageData {
   /** Which optional atuin columns this history.db has (history-query.ts). */
   capabilities?: { authorKind: boolean; author: boolean };
 }
-
-type SortKey = "time" | "duration";
-type AuthorKey = "" | "human" | "agent";
 
 /** atuin stores timestamps in nanoseconds. */
 function formatTime(ns: number): string {
@@ -122,12 +129,12 @@ function isTyping(target: EventTarget | null): boolean {
   return false;
 }
 
-/** The command with each occurrence of the search marked. Text nodes only:
+/** The command with what the search matched marked. Text nodes only:
  *  a command is never parsed as markup. */
-function Highlighted({ text, query }: { text: string; query: string }) {
+function Highlighted({ text, query, match }: { text: string; query: string; match: SearchMatch }) {
   return (
     <>
-      {highlightSegments(text, query).map((seg, i) =>
+      {highlightSegments(text, query, match).map((seg, i) =>
         seg.match ? (
           <mark key={i} className="rounded-sm bg-brand-soft text-brand">
             {seg.text}
@@ -245,16 +252,21 @@ export const MAX_BATCH = 100;
 export function HistoryPage() {
   const navigate = useRouteStore((st) => st.navigate);
   const [data, setData] = useState<HistoryPageData | null>(null);
-  const [search, setSearch] = useState("");
-  const [host, setHost] = useState("");
   const [hosts, setHosts] = useState<Array<{ hostname: string; count: number }>>([]);
-  const [session, setSession] = useState("");
-  const [cwd, setCwd] = useState("");
-  const [fromDate, setFromDate] = useState("");
-  const [toDate, setToDate] = useState("");
-  const [sort, setSort] = useState<SortKey>("time");
-  const [author, setAuthor] = useState<AuthorKey>("");
+  // Kept in the URL (#history?status=failed): other pages link in filtered,
+  // and a filtered list reloads and shares as shown.
+  const [filters, setFilters] = useState<HistoryFilterState>(() =>
+    filtersFromQuery(useRouteStore.getState().route.query)
+  );
+  const { search, match, host, session, cwd, fromDate, toDate, status, sort, author } = filters;
+  /** The filters as last rendered, for the URL effect below to compare against. */
+  const filtersRef = useRef(filters);
+  useEffect(() => {
+    filtersRef.current = filters;
+  }, [filters]);
   const [offset, setOffset] = useState(0);
+  const routeQuery = useRouteStore((st) => (st.route.section === "history" ? st.route.query : null));
+  const replaceQuery = useRouteStore((st) => st.replaceQuery);
   const [loading, setLoading] = useState(true);
   /** The entry whose session context is open, or null. */
   const [contextId, setContextId] = useState<string | null>(null);
@@ -313,6 +325,21 @@ export function HistoryPage() {
     []
   );
 
+  // A link followed while History is open brings its own filters. The URL
+  // rewritten below for a change made here already matches, and is skipped.
+  useEffect(() => {
+    if (routeQuery === null) return;
+    const incoming = queryString(routeQuery);
+    if (queryString(filtersToQuery(filtersRef.current)) === incoming) return;
+    setFilters(filtersFromQuery(routeQuery));
+    setOffset(0);
+  }, [routeQuery]);
+
+  // Rewritten in place: a history entry per keystroke would make Back useless.
+  useEffect(() => {
+    replaceQuery(filtersToQuery(filters));
+  }, [filters, replaceQuery]);
+
   useEffect(() => {
     getJson<Array<{ hostname: string; count: number }>>("/api/history/hosts", {
       expect: isArray,
@@ -333,8 +360,12 @@ export function HistoryPage() {
     }
     setLoading(true);
     const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
-    if (search) params.set("search", search);
+    if (search) {
+      params.set("search", search);
+      if (match !== "contains") params.set("match", match);
+    }
     if (host) params.set("hostname", host);
+    if (status) params.set("status", status);
     if (session.trim()) params.set("session", session.trim());
     if (cwd) params.set("cwd", cwd);
     if (bounds.from !== undefined) params.set("from", String(bounds.from));
@@ -382,26 +413,26 @@ export function HistoryPage() {
       clearTimeout(t);
       controller.abort();
     };
-  }, [search, host, session, cwd, fromDate, toDate, sort, author, offset, reloadKey, changeSelection, push]);
+  }, [search, match, host, session, cwd, fromDate, toDate, status, sort, author, offset, reloadKey, changeSelection, push]);
 
-  /** Wraps a filter setter so every change returns to the first page: the
-   *  old offset can lie past the end of the new result set. */
-  function filtering<T>(set: (v: T) => void): (v: T) => void {
-    return (v) => {
-      set(v);
-      setOffset(0);
-    };
+  /**
+   * Every filter change goes through here, and returns to the first page:
+   * the old offset can lie past the end of the new result set.
+   */
+  function changeFilters(update: (prev: HistoryFilterState) => HistoryFilterState) {
+    setFilters(update);
+    setOffset(0);
   }
 
-  const anyFilter = Boolean(session || cwd || fromDate || toDate || author || sort !== "time");
+  /** Sets one filter. */
+  function setFilter<K extends keyof HistoryFilterState>(key: K, value: HistoryFilterState[K]) {
+    changeFilters((prev) => ({ ...prev, [key]: value }));
+  }
+
+  const anyFilter = Boolean(session || cwd || fromDate || toDate || status || author || sort !== "time");
+  /** Clears the secondary filters; the search and host stay, as they sit apart. */
   function clearFilters() {
-    setSession("");
-    setCwd("");
-    setFromDate("");
-    setToDate("");
-    setAuthor("");
-    setSort("time");
-    setOffset(0);
+    changeFilters((prev) => ({ ...DEFAULT_FILTERS, search: prev.search, match: prev.match, host: prev.host }));
   }
 
   /** Moves row focus by `delta` from the focused row, clamped to the page. */
@@ -554,24 +585,33 @@ export function HistoryPage() {
             ref={searchRef}
             type="search"
             value={search}
-            onChange={(e) => {
-              setSearch(e.target.value);
-              setOffset(0);
-            }}
+            onChange={(e) => setFilter("search", e.target.value)}
             placeholder="Search commands…"
             aria-label="Search commands"
             aria-keyshortcuts="/"
             className="w-full bg-raised border border-line rounded-lg pl-9 pr-4 py-2 text-sm text-ink placeholder-ink-subtle focus:outline-none focus:border-brand/60"
           />
         </div>
-        {search.trim() && (
+        <select
+          value={match}
+          onChange={(e) => setFilter("match", e.target.value as SearchMatch)}
+          aria-label="How the search matches"
+          className="bg-raised border border-line rounded-lg px-3 py-2 text-sm text-ink"
+        >
+          <option value="contains">Contains</option>
+          <option value="prefix">Starts with</option>
+          <option value="suffix">Ends with</option>
+          <option value="exact">Exact</option>
+        </select>
+        {/* Only the modes a prune rule has: the Custom tab previews it
+            through atuin, so what it shows is what atuin would delete. */}
+        {search.trim() && (match === "contains" || match === "prefix") && (
           <button
             type="button"
             onClick={() => {
-              // History matches anywhere in the command, as the prune rule's
-              // Contains does; the Custom tab previews it through atuin, so
-              // what it shows is what atuin would delete.
-              usePruneDraft.getState().send({ query: search.trim(), searchMode: "full-text" });
+              usePruneDraft
+                .getState()
+                .send({ query: search.trim(), searchMode: match === "prefix" ? "prefix" : "full-text" });
               navigate("analysis", "custom");
             }}
             title="Open Cleanup's Custom tab with this search as a prune rule, previewed"
@@ -583,10 +623,7 @@ export function HistoryPage() {
         )}
         <select
           value={host}
-          onChange={(e) => {
-            setHost(e.target.value);
-            setOffset(0);
-          }}
+          onChange={(e) => setFilter("host", e.target.value)}
           aria-label="Host"
           className="bg-raised border border-line rounded-lg px-3 py-2 text-sm text-ink"
         >
@@ -603,21 +640,30 @@ export function HistoryPage() {
           placeholder disappears as soon as the field has a value. */}
       <fieldset className="mb-3 flex flex-wrap items-end gap-3 text-xs text-ink-subtle">
         <legend className="sr-only">More filters</legend>
-        <label className="flex flex-col gap-1">
-          Session id
-          <input
-            value={session}
-            onChange={(e) => filtering(setSession)(e.target.value)}
-            placeholder="any"
-            spellCheck={false}
-            className={`${fieldClass} w-48 font-mono text-xs`}
-          />
-        </label>
+        {/* Set from a row's session context ("Filter to this session"): an
+            atuin session id is a random UUID nobody types. */}
+        {session && (
+          <div className="flex flex-col gap-1">
+            Session
+            <span className="inline-flex items-center gap-1 rounded-lg border border-brand/40 bg-brand-soft py-1.5 pl-3 pr-1 font-mono text-xs text-brand">
+              <span title={session}>{session.length > 12 ? `${session.slice(0, 12)}…` : session}</span>
+              <button
+                type="button"
+                onClick={() => setFilter("session", "")}
+                aria-label="Stop filtering to this session"
+                title="Stop filtering to this session"
+                className="rounded p-1 hover:bg-hover"
+              >
+                <X size={12} aria-hidden="true" />
+              </button>
+            </span>
+          </div>
+        )}
         <label className="flex flex-col gap-1">
           Directory starts with
           <input
             value={cwd}
-            onChange={(e) => filtering(setCwd)(e.target.value)}
+            onChange={(e) => setFilter("cwd", e.target.value)}
             placeholder="/home/…"
             spellCheck={false}
             className={`${fieldClass} w-56 font-mono text-xs`}
@@ -629,7 +675,7 @@ export function HistoryPage() {
             type="date"
             value={fromDate}
             max={toDate || undefined}
-            onChange={(e) => filtering(setFromDate)(e.target.value)}
+            onChange={(e) => setFilter("fromDate", e.target.value)}
             aria-invalid={rangeError?.field === "from" || undefined}
             aria-describedby={rangeError?.field === "from" ? "history-range-error" : undefined}
             className={fieldClass}
@@ -641,11 +687,24 @@ export function HistoryPage() {
             type="date"
             value={toDate}
             min={fromDate || undefined}
-            onChange={(e) => filtering(setToDate)(e.target.value)}
+            onChange={(e) => setFilter("toDate", e.target.value)}
             aria-invalid={rangeError?.field === "to" || undefined}
             aria-describedby={rangeError?.field === "to" ? "history-range-error" : undefined}
             className={fieldClass}
           />
+        </label>
+        <label className="flex flex-col gap-1">
+          Outcome
+          <select
+            value={status}
+            onChange={(e) => setFilter("status", e.target.value as StatusKey)}
+            className={fieldClass}
+          >
+            <option value="">Any outcome</option>
+            <option value="success">Succeeded</option>
+            <option value="failed">Failed</option>
+            <option value="unknown">Exit unknown</option>
+          </select>
         </label>
         {/* Either column will do: the API filters on whichever this
             history.db has (historyWhere in history-query.ts). */}
@@ -654,7 +713,7 @@ export function HistoryPage() {
             Author
             <select
               value={author}
-              onChange={(e) => filtering(setAuthor)(e.target.value as AuthorKey)}
+              onChange={(e) => setFilter("author", e.target.value as AuthorKey)}
               className={fieldClass}
             >
               <option value="">Anyone</option>
@@ -667,7 +726,7 @@ export function HistoryPage() {
           Sort
           <select
             value={sort}
-            onChange={(e) => filtering(setSort)(e.target.value as SortKey)}
+            onChange={(e) => setFilter("sort", e.target.value as SortKey)}
             className={fieldClass}
           >
             <option value="time">Newest first</option>
@@ -699,7 +758,7 @@ export function HistoryPage() {
         <kbd className="rounded border border-line bg-raised px-1 font-mono">j</kbd>{" "}
         <kbd className="rounded border border-line bg-raised px-1 font-mono">k</kbd> move between rows ·{" "}
         <kbd className="rounded border border-line bg-raised px-1 font-mono">Enter</kbd> show the
-        row's session context
+        row's session context, where the list can be filtered to that session
       </p>
 
       {/* Selection toolbar. Sticky so the action stays reachable while
@@ -870,7 +929,7 @@ export function HistoryPage() {
                         className="block text-ink font-mono text-xs break-all line-clamp-2"
                         title={row.command}
                       >
-                        <Highlighted text={row.command} query={search} />
+                        <Highlighted text={row.command} query={search} match={match} />
                       </code>
                       <p className="text-ink-subtle text-xs mt-0.5 truncate">{row.cwd}</p>
                     </td>
@@ -956,14 +1015,7 @@ export function HistoryPage() {
           // of the session that matched it, not the session. The host is set
           // to the session's own, matching the dialog's scope. Sort is kept;
           // it reorders without hiding anything.
-          setSearch("");
-          setHost(hostname);
-          setCwd("");
-          setFromDate("");
-          setToDate("");
-          setAuthor("");
-          setSession(id);
-          setOffset(0);
+          changeFilters((prev) => ({ ...DEFAULT_FILTERS, sort: prev.sort, host: hostname, session: id }));
         }}
       />
     </div>
