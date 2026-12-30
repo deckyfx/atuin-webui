@@ -21,7 +21,10 @@ interface PurgeJobStore {
   loaded: boolean;
   /**
    * The server's clock minus this browser's (ms), as of the last read: what
-   * turns a browser time into the server's, which `finishedAt` is on.
+   * turns a browser time into the server's, which `finishedAt` is on. Taken
+   * against when the read was sent, so the time the answer took to arrive
+   * can only move a converted time later, never earlier: a page never takes
+   * a job that ended before it opened for one that ended after.
    */
   clockOffset: number;
   /** Records a job's state, from the page streaming it or from {@link refresh}. */
@@ -78,6 +81,7 @@ export const usePurgeJobStore = create<PurgeJobStore>((set, get) => ({
     }
     const started = generation;
     const mine = ++refreshes;
+    const sentAt = Date.now();
     const again = () => {
       timer = setTimeout(() => get().refresh(), POLL_MS);
     };
@@ -92,7 +96,7 @@ export const usePurgeJobStore = create<PurgeJobStore>((set, get) => ({
           queue: body.queue ?? [],
           recent: body.recent ?? [],
           loaded: true,
-          ...(typeof body.now === "number" ? { clockOffset: body.now - Date.now() } : {}),
+          ...(typeof body.now === "number" ? { clockOffset: body.now - sentAt } : {}),
         });
         // Superseded by a newer state: the running job is not applied, but
         // polling goes on while a job runs, in case whoever published stops
