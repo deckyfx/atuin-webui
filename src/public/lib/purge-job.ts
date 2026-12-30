@@ -29,8 +29,8 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
   const mounted = useRef(true);
   /** The job the open stream belongs to; null with no stream. */
   const attachedId = useRef<string | null>(null);
-  /** Bumped when a stream closes for good, so the follow-the-store effect looks again. */
-  const [closedStreams, setClosedStreams] = useState(0);
+  /** Streams that closed for good in a row; reset when one delivers a state. */
+  const closedInARow = useRef(0);
 
   const detach = useCallback(() => {
     source.current?.close();
@@ -47,6 +47,7 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
       setConnection("live");
       events.addEventListener("state", (e) => {
         const state = JSON.parse((e as MessageEvent<string>).data) as PurgeJobState;
+        closedInARow.current = 0;
         setJob(state);
         // Every page's buttons follow it too.
         usePurgeJobStore.getState().publish(state);
@@ -63,17 +64,36 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
       });
       events.onerror = () => {
         if (events.readyState === EventSource.CLOSED) {
-          // Not retried: the server answered that this job is gone (it ended
-          // before a restart). The shared store reads what is current, in
-          // one place for every page; the effect below follows whatever job
-          // it finds (none clears the banner).
+          // Not retried by the browser: the server answered that this job is
+          // gone (it ended before a restart), or failed. Read what is current
+          // first, then follow that: another job, the same one again after a
+          // pause (a few times at most), or none, which clears the banner.
           if (source.current !== events) return;
           source.current = null;
           attachedId.current = null;
           setConnection("idle");
-          setJob(null);
-          usePurgeJobStore.getState().refresh();
-          setClosedStreams((n) => n + 1);
+          const tries = ++closedInARow.current;
+          void usePurgeJobStore
+            .getState()
+            .refresh()
+            .then(async () => {
+              if (!mounted.current || source.current !== null) return;
+              const current = usePurgeJobStore.getState().running;
+              if (!current) {
+                setJob(null);
+                return;
+              }
+              if (current.id === id) {
+                if (tries > 3) {
+                  setJob(null);
+                  return;
+                }
+                await new Promise((wait) => setTimeout(wait, 2_000 * tries));
+                if (!mounted.current || source.current !== null) return;
+              }
+              setJob(current);
+              attach(current.id);
+            });
         } else {
           setConnection("reconnecting");
         }
@@ -120,7 +140,7 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
     const shared = usePurgeJobStore.getState().running;
     if (shared) setJob(shared);
     attach(sharedId);
-  }, [sharedId, attach, closedStreams]);
+  }, [sharedId, attach]);
 
   /** Starts a purge and follows it. Rejects with the server's reason, such as another job running. */
   const start = useCallback(

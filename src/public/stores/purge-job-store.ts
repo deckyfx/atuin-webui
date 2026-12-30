@@ -12,9 +12,10 @@ interface PurgeJobStore {
   publish(job: PurgeJobState | null): void;
   /**
    * Reads the current job from the server, and again every few seconds while
-   * one runs. A failed read is retried a few times.
+   * one runs. A failed read is retried a few times. Resolves once this read
+   * has been applied or dropped (a newer one took over).
    */
-  refresh(retries?: number): void;
+  refresh(retries?: number): Promise<void>;
 }
 
 let timer: ReturnType<typeof setTimeout> | null = null;
@@ -53,7 +54,7 @@ export const usePurgeJobStore = create<PurgeJobStore>((set, get) => ({
     const again = () => {
       timer = setTimeout(() => get().refresh(), POLL_MS);
     };
-    getJson<{ job: PurgeJobState | null }>("/api/jobs/current")
+    return getJson<{ job: PurgeJobState | null }>("/api/jobs/current")
       .then((body) => {
         // A newer refresh is out: its answer decides, and it reschedules.
         if (mine !== refreshes) return;

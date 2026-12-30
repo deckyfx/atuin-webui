@@ -277,6 +277,9 @@ export function AnalysisPage() {
 
       {purgeJob.running && (
         <PurgeJobBanner
+          // One per job: a banner left "Stopping…" for one must not carry
+          // over to the next.
+          key={purgeJob.running.id}
           job={purgeJob.running}
           connection={purgeJob.connection}
           onStop={() =>
