@@ -436,26 +436,33 @@ export function PruneTools({
                     Delete these {verbPreview.total.toLocaleString()}…
                   </button>
                 ) : (
-                  <div className="flex items-center gap-3">
-                    <span className="inline-flex items-center gap-1.5 text-danger text-sm">
-                      <AlertTriangle size={14} />
-                      Propagates to every machine. Sure?
-                    </span>
-                    <button
-                      onClick={purgeVerbs}
-                      disabled={busy}
-                      className="px-4 py-2 rounded-lg bg-danger text-surface text-sm font-medium disabled:opacity-40"
-                    >
-                      {working ? "Deleting…" : purgeRunning ? "Yes, queue it" : "Yes, purge"}
-                    </button>
-                    <button
-                      onClick={() => setVerbConfirming(false)}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-ink-muted text-sm hover:text-ink"
-                    >
-                      <X size={14} />
-                      Cancel
-                    </button>
-                  </div>
+                  <>
+                    <div className="flex items-center gap-3">
+                      <span className="inline-flex items-center gap-1.5 text-danger text-sm">
+                        <AlertTriangle size={14} />
+                        Propagates to every machine. Sure?
+                      </span>
+                      <button
+                        onClick={purgeVerbs}
+                        disabled={busy}
+                        className="px-4 py-2 rounded-lg bg-danger text-surface text-sm font-medium disabled:opacity-40"
+                      >
+                        {working ? "Deleting…" : purgeRunning ? "Yes, queue it" : "Yes, purge"}
+                      </button>
+                      <button
+                        onClick={() => setVerbConfirming(false)}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-ink-muted text-sm hover:text-ink"
+                      >
+                        <X size={14} />
+                        Cancel
+                      </button>
+                    </div>
+                    {/* The with-arguments half matches when it runs; the bare and separator copies hold to the preview. */}
+                    <QueuedScopeNote
+                      running={purgeRunning !== null}
+                      scope="A purge that waits removes the commands with arguments that match when it starts, recorded meanwhile included; the bare and separator copies stay held to this preview."
+                    />
+                  </>
                 )}
               </div>
             )}

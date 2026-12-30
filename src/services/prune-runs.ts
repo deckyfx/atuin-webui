@@ -82,12 +82,13 @@ export async function pruneByRule(
     succeeded: res.ok,
     // Zero on failure: the row opened with the previewed count, and a
     // delete that errored removed nothing.
-    matchedCount: res.ok ? matched.total : 0,
+    matchedCount: res.ok && !res.nothingMatched ? matched.total : 0,
     output: (res.stdout || res.stderr).trim(),
   });
 
   if (!res.ok) return { status: 500, body: { message: res.stderr.trim() || "Delete failed." } };
-  return { status: 200, body: { success: true, output: res.stdout.trim(), removed: matched.total } };
+  // Matched nothing by the time it ran (gone since the preview): none removed.
+  return { status: 200, body: { success: true, output: res.stdout.trim(), removed: res.nothingMatched ? 0 : matched.total } };
 }
 
 /**

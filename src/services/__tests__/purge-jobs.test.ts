@@ -564,6 +564,61 @@ describe("one-call purges in the queue", () => {
     expect(last).toMatchObject({ label: "Exact duplicates", status: "done" });
   });
 
+  test("drop the queue when atuin failed on one verb, though another went through", async () => {
+    restore.push(
+      spyOn(pruneRuns, "pruneVerbs").mockResolvedValue({
+        status: 200,
+        body: { removed: 4, results: [verbResult("cd", true, 4), verbResult("ls", false, 0, { cliFailed: true, message: "boom" })] },
+      })
+    );
+    const dedup = spyOn(pruneRuns, "pruneDuplicates");
+    restore.push(dedup);
+    const jobs = new PurgeJobs();
+    jobs.start({ kind: "verbs", verbs: ["cd", "ls"] }, "owner");
+    jobs.start({ kind: "dedup", expectedFingerprint: "f" }, "owner");
+    const job = await settled(jobs);
+    expect(job).toMatchObject({ status: "failed" });
+    expect(job.message).toContain("The queued purge was not started.");
+    expect(dedup).not.toHaveBeenCalled();
+  });
+
+  test("go on with the queue when every verb's scope moved and nothing was removed", async () => {
+    restore.push(
+      spyOn(pruneRuns, "pruneVerbs").mockResolvedValue({
+        status: 500,
+        body: { removed: 0, results: [verbResult("pwd", false, 0, { message: "count moved" })] },
+      })
+    );
+    restore.push(
+      spyOn(pruneRuns, "pruneDuplicates").mockResolvedValue({ status: 200, body: { success: true, output: "", removed: 1 } })
+    );
+    const jobs = new PurgeJobs();
+    jobs.start({ kind: "verbs", verbs: ["pwd"] }, "owner");
+    jobs.start({ kind: "dedup", expectedFingerprint: "f" }, "owner");
+    const last = await settled(jobs);
+    expect(last).toMatchObject({ label: "Exact duplicates", status: "done" });
+    expect(jobs.overview().recent[1]).toMatchObject({ label: "Verbs: pwd", status: "stopped" });
+  });
+
+  test("label and key a rule as the CLI runs it: full-text by default, every field counted", () => {
+    listing(["a"]);
+    deleting(() => false, 30);
+    const jobs = new PurgeJobs();
+    jobs.start({ kind: "category", category: "agent-run" }, "owner");
+    expect(jobs.start({ kind: "rule", rule: { query: "cd" } }, "owner")).toMatchObject({
+      ok: true,
+      queued: { label: "Commands containing “cd”" },
+    });
+    // The same rule spelled with its defaults is the same purge...
+    expect(jobs.start({ kind: "rule", rule: { query: "cd", searchMode: "full-text", filterMode: "global" } }, "owner")).toMatchObject({
+      ok: false,
+      status: 409,
+    });
+    // ...one with another exit code is not.
+    expect(jobs.start({ kind: "rule", rule: { query: "cd", exit: 1 } }, "owner").ok).toBe(true);
+    for (const q of jobs.overview().queue) jobs.cancel(q.id);
+  });
+
   test("count a verb purge atuin may have half done as trouble", async () => {
     restore.push(
       spyOn(pruneRuns, "pruneVerbs").mockResolvedValue({

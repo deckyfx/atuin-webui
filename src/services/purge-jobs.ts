@@ -406,7 +406,11 @@ export class PurgeJobs {
       if (answer.status === STOPPED_BEFORE_DELETE) return this.finish(job, "cancelled");
       job.batches = 1;
       job.distinctLeft = 0;
-      const body = answer.body as { removed?: unknown; message?: unknown; results?: Array<{ ok: boolean; outcomeUnknown?: boolean; verb: string; removed: number; message?: string }> };
+      const body = answer.body as {
+        removed?: unknown;
+        message?: unknown;
+        results?: Array<{ ok: boolean; outcomeUnknown?: boolean; cliFailed?: boolean; verb: string; removed: number; message?: string }>;
+      };
       const removed = typeof body.removed === "number" ? body.removed : 0;
       job.deleted = removed;
       job.removedRows = removed;
@@ -414,8 +418,13 @@ export class PurgeJobs {
         job.refused = body.results.filter((r) => !r.ok).length;
         job.message = describeVerbPurge({ removed, results: body.results });
         // atuin may have removed more than it reported: trouble, not a refusal.
-        if (body.results.some((r) => r.outcomeUnknown)) return this.finish(job, "failed");
+        // atuin failing (or maybe having removed more than it reported) is
+        // trouble, and drops the queue, even beside verbs that went through.
+        if (body.results.some((r) => r.outcomeUnknown || r.cliFailed)) return this.finish(job, "failed");
         if (this.cancelled && body.results.length < spec.verbs.length) return this.finish(job, "cancelled");
+        // Every verb refused because its scope moved since the preview, and
+        // nothing removed: a stale preview, so the queue goes on.
+        if (answer.status >= 300 && removed === 0) return this.finish(job, "stopped");
         return this.finish(job, answer.status < 300 ? "done" : "failed");
       }
       if (answer.status < 300) {
@@ -519,8 +528,9 @@ function resolve(spec: PurgeJobSpec): ({ ok: true } & Resolved) | StartRefusal {
   }
   if (spec.kind === "rule") {
     if (!spec.rule.query.trim()) return { ok: false, status: 422, message: "Refusing to run a delete with an empty query." };
-    const how =
-      spec.rule.searchMode === "full-text" ? "containing" : spec.rule.searchMode === "fuzzy" ? "fuzzily matching" : "starting with";
+    // As the CLI runs it: full-text when no mode is given (AtuinCli.searchArgs).
+    const mode = spec.rule.searchMode ?? "full-text";
+    const how = mode === "full-text" ? "containing" : mode === "prefix" ? "starting with" : "fuzzily matching";
     const before = spec.rule.before ? `, older than ${spec.rule.before}` : "";
     return { ok: true, label: `Commands ${how} “${spec.rule.query}”${before}` };
   }
@@ -543,7 +553,19 @@ function specKey(spec: PurgeJobSpec): string {
     case "near-duplicates":
       return `near-duplicates:${spec.threshold}`;
     case "rule":
-      return `rule:${JSON.stringify([spec.rule.query, spec.rule.searchMode ?? "", spec.rule.filterMode ?? "", spec.rule.before ?? ""])}`;
+      // Every field that changes what the rule reaches, defaults as the CLI
+      // applies them, so the same purge spelled two ways is one purge.
+      return `rule:${JSON.stringify([
+        spec.rule.query,
+        spec.rule.searchMode ?? "full-text",
+        spec.rule.filterMode ?? "global",
+        spec.rule.cwd ?? "",
+        spec.rule.exit ?? null,
+        [...(spec.rule.author ?? [])].sort(),
+        spec.rule.before ?? "",
+        spec.rule.after ?? "",
+        spec.rule.limit ?? null,
+      ])}`;
     case "verbs":
       return `verbs:${JSON.stringify([...spec.verbs].map((v) => v.trim()).sort())}`;
     case "dedup":

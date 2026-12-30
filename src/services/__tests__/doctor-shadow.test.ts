@@ -1,8 +1,8 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { shadowingDataDir } from "../doctor";
+import { configuredDataDir, shadowingDataDir } from "../doctor";
 
 /**
  * atuin uses `$HOME/.atuin/data` whenever it exists, ignoring the data
@@ -17,14 +17,26 @@ describe("shadowingDataDir", () => {
   const configured = join(home, "client", "data", "atuin");
 
   test("is null while there is no $HOME/.atuin/data", () => {
-    expect(shadowingDataDir(home, configured)).toBeNull();
+    expect(shadowingDataDir(home, configured, null)).toBeNull();
     mkdirSync(join(home, ".atuin", "bin"), { recursive: true }); // an installer's bin folder alone is fine
-    expect(shadowingDataDir(home, configured)).toBeNull();
+    expect(shadowingDataDir(home, configured, null)).toBeNull();
   });
 
   test("names $HOME/.atuin/data once it exists beside another configured folder", () => {
     mkdirSync(join(home, ".atuin", "data"), { recursive: true });
-    expect(shadowingDataDir(home, configured)).toBe(join(home, ".atuin", "data"));
+    expect(shadowingDataDir(home, configured, null)).toBe(join(home, ".atuin", "data"));
+  });
+
+  test("is null when config.toml sets data_dir, which atuin uses over the home folder", () => {
+    expect(shadowingDataDir(home, configured, configured)).toBeNull();
+    const configDir = mkdtempSync(join(tmpdir(), "doctor-shadow-config-"));
+    try {
+      expect(configuredDataDir(configDir)).toBeNull();
+      writeFileSync(join(configDir, "config.toml"), `data_dir = "${configured}"\n`);
+      expect(configuredDataDir(configDir)).toBe(configured);
+    } finally {
+      rmSync(configDir, { recursive: true, force: true });
+    }
   });
 
   test("is null when it is a symlink to the configured folder", () => {
@@ -34,14 +46,14 @@ describe("shadowingDataDir", () => {
       mkdirSync(real, { recursive: true });
       mkdirSync(join(linked, ".atuin"), { recursive: true });
       symlinkSync(real, join(linked, ".atuin", "data"));
-      expect(shadowingDataDir(linked, real)).toBeNull();
+      expect(shadowingDataDir(linked, real, null)).toBeNull();
     } finally {
       rmSync(linked, { recursive: true, force: true });
     }
   });
 
   test("is null when that folder is the configured one, or there is no home", () => {
-    expect(shadowingDataDir(home, join(home, ".atuin", "data"))).toBeNull();
-    expect(shadowingDataDir("", configured)).toBeNull();
+    expect(shadowingDataDir(home, join(home, ".atuin", "data"), null)).toBeNull();
+    expect(shadowingDataDir("", configured, null)).toBeNull();
   });
 });

@@ -7,7 +7,7 @@ import { historyAvailable, readClientMeta } from "../db/history";
 import { getServerDb } from "../db";
 import { describeLocation } from "../lib/server-db-location";
 import { envConfig } from "../env-config";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 export type CheckStatus = "ok" | "warn" | "fail";
@@ -103,13 +103,33 @@ export async function atuinVersions(bin?: Awaited<ReturnType<typeof findAtuinBin
  * points it at (it says "… is ignored, because … exists"). It appears when
  * atuin is run in the dashboard's home without the dashboard's settings.
  */
-export function shadowingDataDir(home = Bun.env.HOME, configured = envConfig.CLIENT_DATA_DIR): string | null {
+export function shadowingDataDir(
+  home = Bun.env.HOME,
+  configured = envConfig.CLIENT_DATA_DIR,
+  explicitDataDir = configuredDataDir()
+): string | null {
   if (!home) return null;
+  // A `data_dir` set in config.toml wins over atuin's default choice, the
+  // home folder included: nothing is shadowed.
+  if (explicitDataDir !== null) return null;
   const candidate = join(home, ".atuin", "data");
   if (!existsSync(candidate)) return null;
   // The same folder by another path (a symlink to the configured one) is
   // not a second store.
   return canonical(candidate) === canonical(configured) ? null : candidate;
+}
+
+/**
+ * The `data_dir` the client's config.toml sets, or null when it sets none
+ * (or there is no readable, valid config.toml).
+ */
+export function configuredDataDir(configDir = envConfig.CLIENT_CONFIG_DIR): string | null {
+  try {
+    const value = (Bun.TOML.parse(readFileSync(join(configDir, "config.toml"), "utf8")) as Record<string, unknown>).data_dir;
+    return typeof value === "string" && value.trim() ? value.trim() : null;
+  } catch {
+    return null;
+  }
 }
 
 /** `path` with symlinks resolved, or only normalised when it cannot be (missing). */

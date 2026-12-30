@@ -78,7 +78,8 @@ const SHOTS: Shot[] = [
   },
   {
     name: "analysis",
-    route: "analysis",
+    // Scan is on the Thresholds tab; Groups is the default.
+    route: "analysis/thresholds",
     theme: "dark",
     act: async (page) => {
       await page.getByRole("button", { name: "Scan" }).click();
