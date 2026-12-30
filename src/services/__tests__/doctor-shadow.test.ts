@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { shadowingDataDir } from "../doctor";
@@ -25,6 +25,19 @@ describe("shadowingDataDir", () => {
   test("names $HOME/.atuin/data once it exists beside another configured folder", () => {
     mkdirSync(join(home, ".atuin", "data"), { recursive: true });
     expect(shadowingDataDir(home, configured)).toBe(join(home, ".atuin", "data"));
+  });
+
+  test("is null when it is a symlink to the configured folder", () => {
+    const linked = mkdtempSync(join(tmpdir(), "doctor-shadow-link-"));
+    try {
+      const real = join(linked, "client", "data", "atuin");
+      mkdirSync(real, { recursive: true });
+      mkdirSync(join(linked, ".atuin"), { recursive: true });
+      symlinkSync(real, join(linked, ".atuin", "data"));
+      expect(shadowingDataDir(linked, real)).toBeNull();
+    } finally {
+      rmSync(linked, { recursive: true, force: true });
+    }
   });
 
   test("is null when that folder is the configured one, or there is no home", () => {

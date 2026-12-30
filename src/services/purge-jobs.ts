@@ -3,7 +3,7 @@ import { HistoryStore, likePatternFits } from "../stores/history-store";
 import { runExactBatch, type ExactBatchAnswer } from "./exact-batch";
 import type { ExactDeleteResult } from "./exact-delete";
 import { describeCutoff, measureOf, refuseCutoff, type MeasureId } from "../lib/measures";
-import { pruneByRule, pruneDuplicates, pruneVerbs, type ExpectedBare } from "./prune-runs";
+import { pruneByRule, pruneDuplicates, pruneVerbs, STOPPED_BEFORE_DELETE, type ExpectedBare } from "./prune-runs";
 import type { SearchRule } from "./atuin-cli";
 import { describeVerbPurge } from "../lib/verb-purge-result";
 
@@ -393,13 +393,17 @@ export class PurgeJobs {
     job.total = 1;
     job.distinctLeft = 1;
     this.emit(job, true);
+    // Stop is honoured before the delete starts and between verbs; an atuin
+    // call already running is let finish.
+    const shouldStop = () => this.cancelled;
     try {
       const answer =
         spec.kind === "rule"
-          ? await pruneByRule(spec.rule, job.actor)
+          ? await pruneByRule(spec.rule, job.actor, shouldStop)
           : spec.kind === "verbs"
-            ? await pruneVerbs(spec.verbs, spec.expected, job.actor)
-            : await pruneDuplicates(spec.expectedFingerprint, job.actor);
+            ? await pruneVerbs(spec.verbs, spec.expected, job.actor, shouldStop)
+            : await pruneDuplicates(spec.expectedFingerprint, job.actor, shouldStop);
+      if (answer.status === STOPPED_BEFORE_DELETE) return this.finish(job, "cancelled");
       job.batches = 1;
       job.distinctLeft = 0;
       const body = answer.body as { removed?: unknown; message?: unknown; results?: Array<{ ok: boolean; outcomeUnknown?: boolean; verb: string; removed: number; message?: string }> };
@@ -411,6 +415,7 @@ export class PurgeJobs {
         job.message = describeVerbPurge({ removed, results: body.results });
         // atuin may have removed more than it reported: trouble, not a refusal.
         if (body.results.some((r) => r.outcomeUnknown)) return this.finish(job, "failed");
+        if (this.cancelled && body.results.length < spec.verbs.length) return this.finish(job, "cancelled");
         return this.finish(job, answer.status < 300 ? "done" : "failed");
       }
       if (answer.status < 300) {

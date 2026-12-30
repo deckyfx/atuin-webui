@@ -173,7 +173,7 @@ export class VerbPurge {
    */
   static async runAll(
     verbs: readonly string[],
-    options: { db?: HistoryDb; bare?: ReadonlyMap<string, BareDecision> } = {}
+    options: { db?: HistoryDb; bare?: ReadonlyMap<string, BareDecision>; shouldStop?: () => boolean } = {}
   ): Promise<VerbPurgeResult[]> {
     let plan: ReadonlyMap<string, BareDecision>;
     try {
@@ -184,6 +184,8 @@ export class VerbPurge {
     }
     const results: VerbPurgeResult[] = [];
     for (const verb of verbs) {
+      // Asked between verbs, never inside one: a verb's halves go together.
+      if (options.shouldStop?.()) break;
       results.push(await this.run(verb, plan.get(verb.trim()) ?? { count: 0 }, options.db));
     }
     return results;

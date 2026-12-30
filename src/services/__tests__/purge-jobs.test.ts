@@ -5,6 +5,7 @@ import { AuditStore } from "../../stores/audit-store";
 import { HistoryStore } from "../../stores/history-store";
 import type { ResolvedCategory } from "../../lib/categories";
 import * as pruneRuns from "../prune-runs";
+import { AtuinCli } from "../atuin-cli";
 
 const AGENT_RUN: ResolvedCategory = {
   id: "agent-run",
@@ -536,6 +537,31 @@ describe("one-call purges in the queue", () => {
     expect(last.message).toContain("The queued purge was not started.");
     expect(jobs.overview().recent[1]).toMatchObject({ label: "Exact duplicates", status: "stopped", message: "The duplicate set changed." });
     expect(verbs).not.toHaveBeenCalled();
+  });
+
+  test("stop a rule purge cancelled while it previews before it deletes, and go on with the queue", async () => {
+    restore.push(
+      spyOn(AtuinCli, "previewDelete").mockImplementation(async () => {
+        await Bun.sleep(30);
+        return { total: 5, unique: 1, sample: ["x 1"] };
+      })
+    );
+    const del = spyOn(AtuinCli, "deleteMatching");
+    restore.push(del);
+    restore.push(
+      spyOn(pruneRuns, "pruneDuplicates").mockResolvedValue({ status: 200, body: { success: true, output: "", removed: 2 } })
+    );
+    const jobs = new PurgeJobs();
+    const started = jobs.start({ kind: "rule", rule: { query: "x", searchMode: "prefix", filterMode: "global" } }, "owner") as {
+      job: { id: string };
+    };
+    jobs.start({ kind: "dedup", expectedFingerprint: "f" }, "owner");
+    expect(jobs.cancel(started.job.id)).toBe("cancelling");
+    const last = await settled(jobs);
+    expect(del).not.toHaveBeenCalled();
+    expect(audits).toHaveLength(0);
+    expect(jobs.overview().recent[1]).toMatchObject({ label: "Commands starting with “x”", status: "cancelled", deleted: 0 });
+    expect(last).toMatchObject({ label: "Exact duplicates", status: "done" });
   });
 
   test("count a verb purge atuin may have half done as trouble", async () => {

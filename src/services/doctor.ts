@@ -7,7 +7,7 @@ import { historyAvailable, readClientMeta } from "../db/history";
 import { getServerDb } from "../db";
 import { describeLocation } from "../lib/server-db-location";
 import { envConfig } from "../env-config";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 export type CheckStatus = "ok" | "warn" | "fail";
@@ -106,8 +106,19 @@ export async function atuinVersions(bin?: Awaited<ReturnType<typeof findAtuinBin
 export function shadowingDataDir(home = Bun.env.HOME, configured = envConfig.CLIENT_DATA_DIR): string | null {
   if (!home) return null;
   const candidate = join(home, ".atuin", "data");
-  if (resolve(candidate) === resolve(configured)) return null;
-  return existsSync(candidate) ? candidate : null;
+  if (!existsSync(candidate)) return null;
+  // The same folder by another path (a symlink to the configured one) is
+  // not a second store.
+  return canonical(candidate) === canonical(configured) ? null : candidate;
+}
+
+/** `path` with symlinks resolved, or only normalised when it cannot be (missing). */
+function canonical(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
 }
 
 export class Doctor {

@@ -18,6 +18,20 @@ export interface PruneAnswer<Body> {
   body: Body | { message: string; [extra: string]: unknown };
 }
 
+/**
+ * Asked right before a purge deletes (and between verbs): true once the
+ * queue's Stop was pressed, so nothing more is deleted. Routes pass none.
+ */
+export type ShouldStop = () => boolean;
+
+/** The status of an answer that stopped, as asked, before deleting anything. */
+export const STOPPED_BEFORE_DELETE = 499;
+
+const stoppedAnswer = (): PruneAnswer<never> => ({
+  status: STOPPED_BEFORE_DELETE,
+  body: { message: "Stopped before deleting anything." },
+});
+
 /** What a verb purge's caller confirmed for each verb's bare copies (the preview's `perVerb`). */
 export interface ExpectedBare {
   verb: string;
@@ -30,7 +44,8 @@ export interface ExpectedBare {
 /** Deletes what `rule` matches, after previewing its scope for the audit log. */
 export async function pruneByRule(
   rule: SearchRule,
-  actor: string
+  actor: string,
+  shouldStop?: ShouldStop
 ): Promise<PruneAnswer<{ success: true; output: string; removed: number }>> {
   if (!rule.query.trim()) {
     // An empty query matches everything; require an explicit rule.
@@ -52,6 +67,7 @@ export async function pruneByRule(
     };
   }
 
+  if (shouldStop?.()) return stoppedAnswer();
   const auditId = await AuditStore.begin({
     action: "delete",
     profile: envConfig.PROFILE,
@@ -84,7 +100,8 @@ export async function pruneByRule(
 export async function pruneVerbs(
   verbs: string[],
   expected: ExpectedBare[] | undefined,
-  actor: string
+  actor: string,
+  shouldStop?: ShouldStop
 ): Promise<PruneAnswer<{ removed: number; results: Awaited<ReturnType<typeof VerbPurge.runAll>> }>> {
   let bare: Map<string, BareDecision>;
   if (expected) {
@@ -113,6 +130,7 @@ export async function pruneVerbs(
     bare = await VerbPurge.plan(verbs, getHistoryDb(), { joined: false });
   }
 
+  if (shouldStop?.()) return stoppedAnswer();
   // Sequential: each delete appends to the record store, and concurrent
   // writers would contend on the same sqlite file.
   const auditId = await AuditStore.begin({
@@ -122,7 +140,8 @@ export async function pruneVerbs(
     rule: { verbs, mode: "verb-prefix+bare", bare: Object.fromEntries(bare) },
   });
 
-  const results = await VerbPurge.runAll(verbs, { bare });
+  // Stopped between verbs, the results cover those done; the log says so.
+  const results = await VerbPurge.runAll(verbs, { bare, ...(shouldStop ? { shouldStop } : {}) });
 
   const removed = results.reduce((n, r) => n + r.removed, 0);
   const kept = results.filter((r) => r.bareKept !== null && r.bareKept > 0);
@@ -151,7 +170,8 @@ export async function pruneVerbs(
  */
 export async function pruneDuplicates(
   expectedFingerprint: string,
-  actor: string
+  actor: string,
+  shouldStop?: ShouldStop
 ): Promise<PruneAnswer<{ success: true; output: string; removed: number }>> {
   const current = await HistoryStore.duplicatePreview(0);
   // Compared by fingerprint, not by count: a different duplicate set can
@@ -167,6 +187,7 @@ export async function pruneDuplicates(
     };
   }
 
+  if (shouldStop?.()) return stoppedAnswer();
   const auditId = await AuditStore.begin({
     action: "dedup",
     profile: envConfig.PROFILE,

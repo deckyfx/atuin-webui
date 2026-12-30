@@ -102,6 +102,15 @@ describe("the verb run straight into a separator goes with the verb", () => {
     expect(live(db)).toEqual(["cd", "cd; important"]);
   });
 
+  test("a stop asked between verbs leaves the verbs after it untouched", async () => {
+    const db = history(["pwd -P", "whoami -a"]);
+    const plan = await VerbPurge.plan(["pwd", "whoami"], db);
+    let asked = 0;
+    const results = await VerbPurge.runAll(["pwd", "whoami"], { db, bare: plan, shouldStop: () => asked++ > 0 });
+    expect(results.map((r) => r.verb)).toEqual(["pwd"]);
+    expect(live(db)).toEqual(["whoami -a"]);
+  });
+
   test("a longer word still keeps the bare verb, though the separator forms go", async () => {
     const db = history(["ls", "ls|less", "ls -la", "lsof"]);
     expect(await VerbPurge.preview("ls", db)).toMatchObject({ total: 2, bare: 0, bareKept: 1, joined: 1 });
