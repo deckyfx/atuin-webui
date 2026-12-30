@@ -1,4 +1,4 @@
-import { sql, eq, count } from "drizzle-orm";
+import { sql, count } from "drizzle-orm";
 import { getServerDb } from "../db";
 import { users, sessions, history, store } from "../db/schema";
 import { envConfig } from "../env-config";

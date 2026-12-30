@@ -29,6 +29,11 @@ jobs:
 
       - run: bun install --frozen-lockfile
 
+      # Bun's built-in linter. Its rules report warnings, which exit 0 on their
+      # own; --max-warnings=0 makes any of them fail the build.
+      - name: Lint
+        run: bun lint --max-warnings=0
+
       - uses: ./.github/actions/setup-atuin
 
       # The embedded migration manifest is generated, and a stale committed
@@ -49,14 +54,13 @@ jobs:
       - name: Compile binary
         run: bun run build.ts --current --skip-web
 
-      # Proves the artefact, not the source tree: the version is the one
-      # package.json declares, read from inside the compiled binary.
+      # Proves the artefact, not the source tree: runs the compiled binary on
+      # scratch data and checks its version, that every embedded migration
+      # ran, and that the page, stylesheet and favicon are served. A build
+      # option that silently drops one of those (as Bun 1.5.0's --aot drops
+      # the text-imported migrations) fails here.
       - name: Smoke-test binary
-        run: |
-          expected="$(jq -r .version package.json)"
-          actual="$(./binaries/atuin-dashboard-linux-x64 --version)"
-          echo "package.json=$expected binary=$actual"
-          test "$expected" = "$actual"
+        run: bun run scripts/smoke-binary.ts ./binaries/atuin-dashboard-linux-x64
 
   docker:
     name: Docker build (no push)

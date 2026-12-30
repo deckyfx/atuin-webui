@@ -312,12 +312,14 @@ export class AtuinCli {
       timedOut = true;
       proc.kill();
     }, COMMAND_TIMEOUT_MS);
+    // stdout starts empty because a failed read reports what was read so far;
+    // the other two are only read after a read that succeeded.
     let stdout = "";
-    let stderr = "";
+    let stderr: string;
     // Whether stdout is the whole output. A preview that silently reports a
     // short count while the delete removes everything is exactly the
     // divergence the confirmation step exists to prevent.
-    let stdoutComplete = true;
+    let stdoutComplete: boolean;
     let exitCode: number;
     try {
       // Bounded reads. A broad search returns the whole history — thousands of
