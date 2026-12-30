@@ -257,8 +257,8 @@ describe("a purge job", () => {
   });
 
   test("does not count commands past the listing cap as protected", async () => {
-    // A cap of the listing's own size: everything listed is "at the cap".
-    const all = many(3);
+    // Five eligible, a cap of three: the job takes three and says more are left.
+    const all = many(5);
     restore.push(
       spyOn(HistoryStore, "commandsIn").mockImplementation(async (_id, limit) => ({
         commands: all.slice(0, Math.min(limit ?? all.length, all.length)),
@@ -272,5 +272,22 @@ describe("a purge job", () => {
     const job = await settled(jobs);
     expect(job).toMatchObject({ status: "done", deleted: 3, truncated: true, blocked: 0 });
     expect(job.message).toContain("run it again");
+  });
+
+  test("does not claim more are left when the listing is exactly full", async () => {
+    const all = many(3);
+    restore.push(
+      spyOn(HistoryStore, "commandsIn").mockImplementation(async (_id, limit) => ({
+        commands: all.slice(0, Math.min(limit ?? all.length, all.length)),
+        distinct: all.length,
+      }))
+    );
+    deleting();
+    const jobs = new PurgeJobs();
+    (jobs as unknown as { listingMax: number }).listingMax = 3;
+    jobs.start({ kind: "category", category: "agent-run" }, "owner");
+    const job = await settled(jobs);
+    expect(job).toMatchObject({ status: "done", deleted: 3, truncated: false });
+    expect(job.message).not.toContain("run it again");
   });
 });

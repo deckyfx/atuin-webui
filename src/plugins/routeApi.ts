@@ -205,6 +205,12 @@ const ATUIN_WRITERS = new Set([
 /** Each admitted writer's release, until its response is done. */
 const writerSlots = new WeakMap<Request, () => void>();
 
+/** Gives back `request`'s writer slot, if it holds one; safe to call twice. */
+function releaseWriter(request: Request): void {
+  writerSlots.get(request)?.();
+  writerSlots.delete(request);
+}
+
 /** {@link runExactBatch} as a route's answer: its status on the response. */
 async function answerBatch(set: Context["set"], batch: ExactBatchRequest) {
   const { status, body } = await runExactBatch(batch);
@@ -241,7 +247,9 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   })
   // One writer at a time against atuin: see ATUIN_WRITERS.
   .onBeforeHandle(({ request, set }) => {
-    if (request.method !== "POST" || !ATUIN_WRITERS.has(new URL(request.url).pathname)) return;
+    // Trailing slashes off: the router takes /api/sync/ for /api/sync.
+    const path = new URL(request.url).pathname.replace(/\/+$/, "");
+    if (request.method !== "POST" || !ATUIN_WRITERS.has(path)) return;
     const release = purgeJobs.acquireWriter();
     if (release) {
       writerSlots.set(request, release);
@@ -253,14 +261,14 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       message: `A purge of ${job?.label ?? "the history"} is running. Wait for it to finish, or stop it on the Analysis page, then try again.`,
     };
   })
-  .onAfterResponse(({ request }) => {
-    writerSlots.get(request)?.();
-    writerSlots.delete(request);
-  })
+  .onAfterResponse(({ request }) => releaseWriter(request))
   // A machine without atuin set up is an expected deployment state (a fresh
   // container on first boot), not a server fault: report it as 503 with the
   // remedy rather than a stack trace.
-  .onError(({ error, set }) => {
+  .onError(({ error, set, request }) => {
+    // A handler that throws skips onAfterResponse: its writer slot is given
+    // back here, or every later purge would wait for it forever.
+    releaseWriter(request);
     if (error instanceof HistoryUnavailableError) {
       set.status = 503;
       return { message: error.message, code: "HISTORY_UNAVAILABLE" };

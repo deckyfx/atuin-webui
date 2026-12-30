@@ -135,6 +135,8 @@ describe("purge job routes", () => {
         ["/api/prune/execute-verbs", { verbs: ["ls"] }],
         ["/api/dedup", { expectedFingerprint: "f" }],
         ["/api/sync", undefined],
+        // The router takes the trailing-slash form for the same route.
+        ["/api/sync/", undefined],
         ["/api/doctor/update-atuin", { version: "18.29.0" }],
         ["/api/doctor/install-atuin", {}],
         ["/api/history/delete-batch", { commands: ["x"] }],
@@ -168,9 +170,10 @@ describe("purge job routes", () => {
       const failed = await call("/api/history/delete-batch", json("POST", { commands: ["x"] }));
       expect(failed.status).toBeGreaterThanOrEqual(500);
       await Bun.sleep(10);
-      const probe = purgeJobs.acquireWriter();
-      expect(probe).not.toBeNull();
-      probe?.();
+      // Proven by a job being admitted: a leaked slot would answer 409.
+      const admitted = await call("/api/jobs", json("POST", { kind: "category", category: "multiline" }));
+      expect(admitted.status).toBe(202);
+      for (let i = 0; i < 200 && purgeJobs.busy; i++) await Bun.sleep(5);
     } finally {
       for (const r of inert) r.mockRestore();
     }

@@ -10,8 +10,11 @@ interface PurgeJobStore {
   running: PurgeJobState | null;
   /** Records a job's state, from the page streaming it or from {@link refresh}. */
   publish(job: PurgeJobState | null): void;
-  /** Reads the current job from the server, and again every few seconds while one runs. */
-  refresh(): void;
+  /**
+   * Reads the current job from the server, and again every few seconds while
+   * one runs. A failed read is retried a few times.
+   */
+  refresh(retries?: number): void;
 }
 
 let timer: ReturnType<typeof setTimeout> | null = null;
@@ -40,7 +43,7 @@ export const usePurgeJobStore = create<PurgeJobStore>((set, get) => ({
     generation++;
     set({ running: job?.status === "running" ? job : null });
   },
-  refresh() {
+  refresh(retries = 0) {
     if (timer) {
       clearTimeout(timer);
       timer = null;
@@ -67,9 +70,12 @@ export const usePurgeJobStore = create<PurgeJobStore>((set, get) => ({
       .catch(() => {
         if (mine !== refreshes) return;
         // Unknown: keep the last known state (the server still refuses
-        // anything that would run alongside a purge), and while it says a
-        // job runs, ask again, so the buttons come back once it ends.
-        if (generation === started && get().running) again();
+        // anything that would run alongside a purge) and ask again: always
+        // while a job is known to run, so the buttons come back once it
+        // ends, and a few times otherwise, since this read may have replaced
+        // an older one that had seen a job.
+        if (get().running) again();
+        else if (retries < 3) timer = setTimeout(() => get().refresh(retries + 1), POLL_MS);
       });
   },
 }));

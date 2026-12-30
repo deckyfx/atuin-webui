@@ -27,6 +27,10 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
   finished.current = onFinish;
   /** False once the page using this has gone: nothing attaches after that. */
   const mounted = useRef(true);
+  /** The job the open stream belongs to; null with no stream. */
+  const attachedId = useRef<string | null>(null);
+  /** Bumped when a stream closes for good, so the follow-the-store effect looks again. */
+  const [closedStreams, setClosedStreams] = useState(0);
 
   const detach = useCallback(() => {
     source.current?.close();
@@ -39,6 +43,7 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
       source.current?.close();
       const events = new EventSource(`/api/jobs/${encodeURIComponent(id)}/events`);
       source.current = events;
+      attachedId.current = id;
       setConnection("live");
       events.addEventListener("state", (e) => {
         const state = JSON.parse((e as MessageEvent<string>).data) as PurgeJobState;
@@ -48,7 +53,10 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
         setConnection("live");
         if (state.status !== "running") {
           events.close();
-          if (source.current === events) source.current = null;
+          if (source.current === events) {
+            source.current = null;
+            attachedId.current = null;
+          }
           setConnection("idle");
           finished.current(state);
         }
@@ -56,14 +64,16 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
       events.onerror = () => {
         if (events.readyState === EventSource.CLOSED) {
           // Not retried: the server answered that this job is gone (it ended
-          // before a restart). Read what is current instead.
-          if (source.current === events) source.current = null;
+          // before a restart). The shared store reads what is current, in
+          // one place for every page; the effect below follows whatever job
+          // it finds (none clears the banner).
+          if (source.current !== events) return;
+          source.current = null;
+          attachedId.current = null;
           setConnection("idle");
-          getJson<{ job: PurgeJobState | null }>("/api/jobs/current")
-            .then((body) => setJob(body.job?.id === id ? body.job : null))
-            .catch(() => setJob(null));
-          // And for every page: the shared state must not keep a job that is gone.
+          setJob(null);
           usePurgeJobStore.getState().refresh();
+          setClosedStreams((n) => n + 1);
         } else {
           setConnection("reconnecting");
         }
@@ -93,6 +103,7 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
       const streaming = source.current !== null;
       source.current?.close();
       source.current = null;
+      attachedId.current = null;
       // Leaving mid-purge: the store goes back to polling, so the top bar and
       // the other pages' buttons follow the job to its end.
       if (streaming) usePurgeJobStore.getState().refresh();
@@ -101,13 +112,15 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
 
   // A purge started elsewhere (another tab, an API key) that the shared store
   // has learnt of: follow it here too, banner and Stop included.
+  // Replaces a stream that belongs to another job (an older one, still
+  // reconnecting); looks again after a stream closes for good.
   const sharedId = usePurgeJobStore((s) => s.running?.id ?? null);
   useEffect(() => {
-    if (sharedId === null || source.current !== null || !mounted.current) return;
+    if (sharedId === null || attachedId.current === sharedId || !mounted.current) return;
     const shared = usePurgeJobStore.getState().running;
     if (shared) setJob(shared);
     attach(sharedId);
-  }, [sharedId, attach]);
+  }, [sharedId, attach, closedStreams]);
 
   /** Starts a purge and follows it. Rejects with the server's reason, such as another job running. */
   const start = useCallback(
