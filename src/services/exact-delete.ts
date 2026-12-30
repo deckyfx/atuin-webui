@@ -90,6 +90,17 @@ export interface ExactDeleteResult {
  * - `_` matches any one character, `%` any run, and `*` is turned into `%`.
  * The rest of that query, in global filter mode, is `deleted_at is null`.
  */
+/** One of a verb's separator forms (ExactDelete.joinedForms). */
+export interface JoinedForm {
+  command: string;
+  /** Live entries of exactly this command. */
+  rows: number;
+  /** Which entries (copiesFingerprint): a delete is held to these. */
+  copies: string;
+  /** Its own delete would reach a command that is not one of the verb's forms: it stays. */
+  blocked: boolean;
+}
+
 /** What ends a command's first word in a shell, when it follows the word directly. */
 const WORD_ENDS = [";", "|", "&", "<", ">", ")", "\n", "\t", "\r"];
 
@@ -104,6 +115,19 @@ function joinedTo(verb: string): SQL {
     WORD_ENDS.map((c) => sql`${c}`),
     sql`, `
   )}))`;
+}
+
+/**
+ * The longest LIKE pattern SQLite accepts, in bytes (SQLITE_MAX_LIKE_PATTERN_LENGTH,
+ * 50,000 by default): beyond it the statement fails with "LIKE or GLOB pattern
+ * too complex".
+ */
+const LIKE_PATTERN_MAX_BYTES = 50_000;
+const utf8 = new TextEncoder();
+
+/** Whether `command` plus atuin's trailing `%` fits in one LIKE pattern. */
+export function likePatternFits(command: string): boolean {
+  return utf8.encode(command).length + 1 <= LIKE_PATTERN_MAX_BYTES;
 }
 
 export function atuinPrefixPattern(query: string): string {
@@ -195,21 +219,46 @@ export class ExactDelete {
 
   /**
    * The live commands that are `verb` run straight into a shell separator
-   * -- `unlock-key;`, `ls|less`, `make>log`, the verb then a newline -- with
-   * how many entries they are. Invocations of the verb that its spaced
-   * prefix (`verb `) misses, and that block its bare delete (atuin's prefix
-   * `verb` takes them too) until they are gone. Byte for byte: `LS;` is not
-   * `ls`'s. Longest first, so deleting them one by one never finds a shorter
-   * one still the start of a longer.
+   * -- `unlock-key;`, `ls|less`, `make>log`, the verb then a newline --
+   * each with how many entries it is, which copies (copiesFingerprint), and
+   * whether its own delete would reach something else. Invocations of the
+   * verb that its spaced prefix (`verb `) misses, and that block its bare
+   * delete (atuin's prefix `verb` takes them too) until they are gone. Byte
+   * for byte: `LS;` is not `ls`'s.
+   *
+   * Longest first, the order they are deleted in, so a shorter one is never
+   * still the start of a longer: that is why another of the verb's own forms
+   * does not count against one. Anything else its prefix reaches (`LS;`
+   * for `ls;`) does, and makes it `blocked`.
    */
-  static async joinedForms(verb: string, db: HistoryDb = getHistoryDb()): Promise<{ commands: string[]; rows: number }> {
+  static async joinedForms(verb: string, db: HistoryDb = getHistoryDb()): Promise<JoinedForm[]> {
     const found = await db
       .select({ command: clientHistory.command, rows: count() })
       .from(clientHistory)
       .where(and(isNull(clientHistory.deletedAt), joinedTo(verb)))
       .groupBy(clientHistory.command)
       .orderBy(sql`length(${clientHistory.command}) desc`, clientHistory.command);
-    return { commands: found.map((r) => r.command), rows: found.reduce((n, r) => n + r.rows, 0) };
+    const forms: JoinedForm[] = [];
+    for (const { command, rows } of found) {
+      // Too long to check as a LIKE pattern (SQLite would fail): it stays.
+      if (!likePatternFits(command)) {
+        forms.push({ command, rows, copies: await this.exactCopies(command, db), blocked: true });
+        continue;
+      }
+      const [reach] = await db
+        .select({ others: count() })
+        .from(clientHistory)
+        .where(
+          and(
+            isNull(clientHistory.deletedAt),
+            sql`${clientHistory.command} LIKE ${atuinPrefixPattern(command)}`,
+            sql`${clientHistory.command} <> ${command}`,
+            sql`not ${joinedTo(verb)}`
+          )
+        );
+      forms.push({ command, rows, copies: await this.exactCopies(command, db), blocked: (reach?.others ?? 0) > 0 });
+    }
+    return forms;
   }
 
   /**

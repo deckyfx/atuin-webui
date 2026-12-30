@@ -204,6 +204,7 @@ export function AnalysisPage() {
   });
   const jobRunning = purgeJob.running !== null;
   const queued = usePurgeJobStore((st) => st.queue.length);
+  const finishedLately = usePurgeJobStore((st) => st.recent.length);
 
   /** Says where a purge went when it was queued rather than started. */
   function sayIfQueued(answer: StartAnswer) {
@@ -261,6 +262,8 @@ export function AnalysisPage() {
 
       push("success", `Removed ${removed.toLocaleString()} from ${c.label}.`);
       setConfirming(null);
+      // The measure cards count again too: this purge may have taken some of theirs.
+      setPurged((n) => n + 1);
       load();
     } catch (err) {
       push("error", errorMessage(err, "Purge failed."));
@@ -336,7 +339,9 @@ export function AnalysisPage() {
         />
       )}
 
-      {queued > 0 && (
+      {/* Also while only outcomes are left: one that ended while this page
+          was closed (its toast never ran) is still there to read. */}
+      {(queued > 0 || finishedLately > 0) && (
         <div className="xl:hidden">
           <QueuePanel />
         </div>

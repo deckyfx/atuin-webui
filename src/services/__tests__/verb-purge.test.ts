@@ -107,6 +107,44 @@ describe("the verb run straight into a separator goes with the verb", () => {
   });
 });
 
+describe("separator forms are held to what was previewed", () => {
+  /** The purge as Batch Prune sends it: held to `preview`'s decisions. */
+  const confirmed = async (verb: string, db: HistoryDb) => {
+    const p = await VerbPurge.preview(verb, db);
+    return new Map<string, BareDecision>([
+      [p.verb, { count: p.bare, ...(p.bareCopies ? { copies: p.bareCopies } : {}), joined: p.joinedForms }],
+    ]);
+  };
+
+  test("a form recorded after the preview is not deleted, and keeps the bare copies", async () => {
+    const db = history(["ls", "ls;", "ls -la"]);
+    const plan = await confirmed("ls", db);
+    db.run(sql`insert into history (id, timestamp, duration, exit, command, cwd, session, hostname) values ('late', 1, 1, 0, 'ls|new', '/', 's', 'h')`);
+    const [result] = await VerbPurge.runAll(["ls"], { db, bare: plan });
+    expect(result).toMatchObject({ ok: false });
+    expect(result!.message).toContain("bare command was not removed");
+    expect(live(db)).toEqual(["ls", "ls|new"]);
+  });
+
+  test("a form whose copies changed since the preview is refused, and says so", async () => {
+    const db = history(["ls;", "ls;"]);
+    const plan = await confirmed("ls", db);
+    db.run(sql`update history set id = 'swapped' where id = 'r0'`);
+    const [result] = await VerbPurge.runAll(["ls"], { db, bare: plan });
+    expect(result).toMatchObject({ ok: false });
+    expect(result!.message).toContain("were not removed, so its bare copies stay");
+    expect(live(db)).toEqual(["ls;", "ls;"]);
+  });
+
+  test("a form another command blocks is reported as kept, not counted, and keeps the bare copies", async () => {
+    const db = history(["git", "git|less", "GIT|LESS -R", "git status"]);
+    const preview = await VerbPurge.preview("git", db);
+    expect(preview).toMatchObject({ joined: 0, joinedKept: 1, bare: 0, total: 1 });
+    expect(preview.joinedForms).toEqual([]);
+    expect(preview.sample).not.toContain("git|less");
+  });
+});
+
 describe("a batch purges what was previewed, whatever order it runs in", () => {
   // `lsof` blocks the bare `ls` (atuin's `ls` prefix would take it). The
   // preview, taken before anything is deleted, says the bare `ls` stays;

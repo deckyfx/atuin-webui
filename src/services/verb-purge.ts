@@ -1,5 +1,5 @@
 import { AtuinCli, type PreviewResult } from "./atuin-cli";
-import { ExactDelete } from "./exact-delete";
+import { ExactDelete, type JoinedForm } from "./exact-delete";
 import { getHistoryDb } from "../db/history";
 import type { HistoryDb } from "../stores/history-query";
 
@@ -21,10 +21,25 @@ export interface VerbPreview extends PreviewResult {
   bareCopies: string | null;
   /**
    * Entries that are the verb run straight into a separator (`verb;`,
-   * `verb|less`): they go too, by exact match, before the bare half. Included
+   * `verb|less`) and go too, by exact match, before the bare half. Included
    * in `total`.
    */
   joined: number;
+  /** Which forms those are, each held to its count and copies; sent back with the purge. */
+  joinedForms: JoinedDecision[];
+  /**
+   * Entries of separator forms that stay: deleting one would reach another
+   * command (`LS|less` for `ls|less`). While any stays, so do the bare copies.
+   * Not in `total`.
+   */
+  joinedKept: number;
+}
+
+/** One separator form a purge deletes: exactly `total` entries, the copies `copies` fingerprints. */
+export interface JoinedDecision {
+  command: string;
+  total: number;
+  copies: string;
 }
 
 /**
@@ -35,7 +50,35 @@ export interface VerbPreview extends PreviewResult {
 export interface BareDecision {
   count: number;
   copies?: string;
+  /**
+   * The separator forms that go first (as previewed): only these, each held
+   * to its count and copies. A form recorded since is not among them, so it
+   * stays (and keeps the bare copies with it).
+   */
+  joined?: JoinedDecision[];
 }
+
+/**
+ * The bare and separator halves of a verb as they stand: which forms go,
+ * which stay, and whether the bare copies can go once those forms are gone.
+ */
+async function verbScope(name: string, db: HistoryDb) {
+  const bare = await ExactDelete.bareVerbScope(name, db);
+  const forms = await ExactDelete.joinedForms(name, db);
+  const going = forms.filter((f) => !f.blocked);
+  const staying = forms.filter((f) => f.blocked);
+  // A form that stays is still the start of the bare verb's delete.
+  const removable = bare.overmatches === 0 && staying.length === 0 ? bare.matched : 0;
+  return {
+    bare,
+    removable,
+    joined: going.map(toDecision),
+    joinedRows: going.reduce((n, f) => n + f.rows, 0),
+    joinedKept: staying.reduce((n, f) => n + f.rows, 0),
+  };
+}
+
+const toDecision = (f: JoinedForm): JoinedDecision => ({ command: f.command, total: f.rows, copies: f.copies });
 
 /** What purging one verb did. */
 export interface VerbPurgeResult {
@@ -74,18 +117,19 @@ export class VerbPurge {
   /** The scope of purging `verb`, both halves. @throws when atuin cannot preview. */
   static async preview(verb: string, db: HistoryDb = getHistoryDb()): Promise<VerbPreview> {
     const withArgs = await AtuinCli.previewVerb(verb);
-    const bare = await ExactDelete.bareVerbScope(withArgs.verb, db);
-    const joined = await ExactDelete.joinedForms(withArgs.verb, db);
-    const removable = bare.overmatches === 0 ? bare.matched : 0;
+    const scope = await verbScope(withArgs.verb, db);
+    const { bare, removable } = scope;
     return {
       ...withArgs,
-      total: withArgs.total + joined.rows + removable,
-      unique: withArgs.unique + joined.commands.length + (removable > 0 ? 1 : 0),
-      sample: [...(removable > 0 ? [withArgs.verb] : []), ...joined.commands, ...withArgs.sample],
+      total: withArgs.total + scope.joinedRows + removable,
+      unique: withArgs.unique + scope.joined.length + (removable > 0 ? 1 : 0),
+      sample: [...(removable > 0 ? [withArgs.verb] : []), ...scope.joined.map((j) => j.command), ...withArgs.sample],
       bare: removable,
       bareKept: bare.matched - removable,
       bareCopies: removable > 0 ? await ExactDelete.exactCopies(withArgs.verb, db) : null,
-      joined: joined.rows,
+      joined: scope.joinedRows,
+      joinedForms: scope.joined,
+      joinedKept: scope.joinedKept,
     };
   }
 
@@ -105,9 +149,9 @@ export class VerbPurge {
     const plan = new Map<string, BareDecision>();
     for (const verb of verbs) {
       const name = verb.trim();
-      const bare = await ExactDelete.bareVerbScope(name, db);
-      const count = bare.overmatches === 0 ? bare.matched : 0;
-      plan.set(name, count > 0 ? { count, copies: await ExactDelete.exactCopies(name, db) } : { count: 0 });
+      const { removable: count, joined } = await verbScope(name, db);
+      const forms = joined.length > 0 ? { joined } : {};
+      plan.set(name, count > 0 ? { count, copies: await ExactDelete.exactCopies(name, db), ...forms } : { count: 0, ...forms });
     }
     return plan;
   }
@@ -183,29 +227,37 @@ export class VerbPurge {
 
     // The verb run straight into a separator (`verb;`, `verb|less`): an
     // invocation the spaced prefix missed, and one that would block the bare
-    // delete below. Each by exact match, guarded like any other; one that is
-    // refused stays, and then so does the bare verb (its delete refuses too).
-    try {
-      const joined = await ExactDelete.joinedForms(name, history);
-      if (joined.commands.length > 0) {
-        const { results, removedRows } = await ExactDelete.run(joined.commands, { db: history });
-        removedWithArgs += removedRows;
-        if (results.some((r) => r.outcomeUnknown)) {
-          return {
-            ...failed(
-              `Removed ${removedWithArgs} with arguments; atuin failed while removing \`${name}\` run into a separator ` +
-                "and may have removed more. Preview again before retrying.",
-              removedWithArgs
-            ),
-            outcomeUnknown: true,
-          };
+    // delete below. Only the forms confirmed (previewed, or planned before
+    // the batch), each held to its count and copies like the bare half; one
+    // recorded since is not among them and stays. Longest first, as planned.
+    const joined = bare.joined ?? [];
+    if (joined.length > 0) {
+      const { results, removedRows } = await ExactDelete.run(
+        joined.map((j) => j.command),
+        {
+          db: history,
+          expected: new Map(joined.map((j) => [j.command, j.total])),
+          confirmedCopies: new Map(joined.map((j) => [j.command, j.copies])),
         }
-      }
-    } catch (err) {
-      return failed(
-        `Removed ${removedWithArgs} with arguments; could not read the forms run into a separator. ${err instanceof Error ? err.message : ""}`.trim(),
-        removedWithArgs
       );
+      removedWithArgs += removedRows;
+      const unknown = results.some((r) => r.outcomeUnknown);
+      const refused = results.filter((r) => !r.ok);
+      if (unknown || refused.length > 0) {
+        // The bare copies wait for the next preview: a form still there would
+        // make their delete refuse anyway.
+        return {
+          ...failed(
+            `Removed ${removedWithArgs} with arguments; ` +
+              (unknown
+                ? `atuin failed while removing \`${name}\` run into a separator and may have removed more. Preview again before retrying.`
+                : `${refused.length} form(s) of \`${name}\` run into a separator were not removed, so its bare copies stay: ` +
+                  refused.map((r) => `${r.command ?? "?"}: ${r.message ?? "refused"}`).join("; ")),
+            removedWithArgs
+          ),
+          ...(unknown ? { outcomeUnknown: true } : {}),
+        };
+      }
     }
 
     if (bare.count === 0) {

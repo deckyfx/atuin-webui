@@ -932,7 +932,15 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       let bare: Map<string, BareDecision>;
       if (body.expected) {
         bare = new Map(
-          body.expected.map((e) => [e.verb.trim(), { count: e.bare, ...(e.bareCopies ? { copies: e.bareCopies } : {}) }])
+          body.expected.map((e) => [
+            e.verb.trim(),
+            {
+              count: e.bare,
+              ...(e.bareCopies ? { copies: e.bareCopies } : {}),
+              // The separator forms the preview listed: only these go.
+              ...(e.joined?.length ? { joined: e.joined } : {}),
+            },
+          ])
         );
         const uncounted = body.verbs.filter((v) => !bare.has(v.trim())).length;
         // Which bare copies, not only how many: without the fingerprint a
@@ -993,6 +1001,18 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
               bare: t.Integer({ minimum: 0 }),
               // The preview's `bareCopies`; required when `bare` is not 0.
               bareCopies: t.Optional(t.String({ pattern: "^[0-9a-f]{64}$" })),
+              // The preview's `joinedForms`: each separator form, its count
+              // and copies. A form not listed is not deleted.
+              joined: t.Optional(
+                t.Array(
+                  t.Object({
+                    command: t.String({ minLength: 1 }),
+                    total: t.Integer({ minimum: 1 }),
+                    copies: t.String({ pattern: "^[0-9a-f]{64}$" }),
+                  }),
+                  { maxItems: 200 }
+                )
+              ),
             }),
             { maxItems: 50 }
           )

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { HistoryStore } from "../history-store";
+import { HistoryStore, likePatternFits } from "../history-store";
 import { historyFixture, type FixtureRow } from "./history-fixture";
 import { MEASURES, describeCutoff, measureOf, refuseCutoff } from "../../lib/measures";
 
@@ -109,5 +109,21 @@ describe("deletableAmong", () => {
     const all = ["git diff", "git diff --stat", "cd /tmp", "CD /tmp", "ls *.txt", "ls foo.txt", "make test", "make build"];
     const kept = await HistoryStore.deletableAmong(all, db);
     expect(kept.sort()).toEqual(["git diff --stat", "ls foo.txt", "make build", "make test"]);
+  });
+});
+
+describe("a command too long for a LIKE pattern", () => {
+  const huge = "x".repeat(50_000); // with atuin's trailing % it is one byte over
+  const db = historyFixture([row(huge), row("make test")], false);
+
+  test("is left out of the batch instead of failing it", async () => {
+    expect(await HistoryStore.deletableAmong([huge, "make test"], db)).toEqual(["make test"]);
+  });
+
+  test("fits at one byte under the limit", () => {
+    expect(likePatternFits("x".repeat(49_999))).toBe(true);
+    expect(likePatternFits(huge)).toBe(false);
+    // Bytes, not characters: three bytes each in UTF-8.
+    expect(likePatternFits("€".repeat(16_667))).toBe(false);
   });
 });

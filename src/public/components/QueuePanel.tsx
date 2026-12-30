@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useId, useState } from "react";
 import { CheckCircle2, CircleSlash, Clock, ListOrdered, Loader2, X, XCircle } from "lucide-react";
 import { errorMessage, postJson } from "../lib/http";
 import { usePurgeJobStore } from "../stores/purge-job-store";
@@ -40,13 +40,21 @@ export function QueuePanel() {
   const recent = usePurgeJobStore((s) => s.recent);
   const push = useToastStore((s) => s.push);
   const [removing, setRemoving] = useState<string | null>(null);
+  // Two copies can be on the page (the wide-screen column, the narrow-screen
+  // one hidden by CSS): each needs its own heading id.
+  const headingId = useId();
   const now = Date.now();
 
   async function remove(id: string, label: string) {
     setRemoving(id);
     try {
-      await postJson(`/api/jobs/${encodeURIComponent(id)}/cancel`);
-      push("info", `Took ${label} off the queue.`);
+      const answer = await postJson<{ removed?: boolean; cancelling?: boolean }>(
+        `/api/jobs/${encodeURIComponent(id)}/cancel`
+      );
+      // It may have started as the request went out: then it is being
+      // stopped, after the command in progress, not taken off.
+      if (answer.cancelling) push("info", `${label} had just started: stopping it after the command in progress.`);
+      else push("info", `Took ${label} off the queue.`);
     } catch (err) {
       // Most likely it had just started: the banner's Stop is for it now.
       push("error", errorMessage(err, `Could not take ${label} off the queue.`));
@@ -60,8 +68,8 @@ export function QueuePanel() {
   const percent = running && running.total > 0 ? Math.floor((gone / running.total) * 100) : 0;
 
   return (
-    <aside aria-labelledby="queue-heading" className="rounded-xl border border-line bg-raised p-4 space-y-4">
-      <h2 id="queue-heading" className="text-sm font-semibold text-ink inline-flex items-center gap-2">
+    <aside aria-labelledby={headingId} className="rounded-xl border border-line bg-raised p-4 space-y-4">
+      <h2 id={headingId} className="text-sm font-semibold text-ink inline-flex items-center gap-2">
         <ListOrdered size={15} className="text-ink-muted" aria-hidden="true" />
         Purge queue
       </h2>

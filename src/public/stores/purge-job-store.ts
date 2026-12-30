@@ -76,22 +76,23 @@ export const usePurgeJobStore = create<PurgeJobStore>((set, get) => ({
       .then((body) => {
         // A newer refresh is out: its answer decides, and it reschedules.
         if (mine !== refreshes) return;
-        // Superseded by a newer state: not applied, but polling goes on
-        // while a job runs, in case whoever published stops (the Analysis
-        // page is left mid-purge).
+        // The queue and outcomes come only from here (a stream carries the
+        // running job alone), so a streamed state arriving meanwhile does not
+        // make them stale.
+        set({ queue: body.queue ?? [], recent: body.recent ?? [] });
+        // Superseded by a newer state: the running job is not applied, but
+        // polling goes on while a job runs, in case whoever published stops
+        // (the Analysis page is left mid-purge).
         if (generation !== started) {
           if (get().running) again();
           return;
         }
-        set({ queue: body.queue ?? [], recent: body.recent ?? [] });
         // The job this tab followed ended and the next queued one took its
         // place between two reads: record how it ended (the page reports it)
         // before the next one replaces it.
         const was = get().running;
-        if (was && body.job?.id !== was.id) {
-          const ended = (body.recent ?? []).find((j) => j.id === was.id);
-          if (ended) set({ finished: ended });
-        }
+        const ended = was && body.job?.id !== was.id ? (body.recent ?? []).find((j) => j.id === was.id) : undefined;
+        if (ended) set({ finished: ended });
         // Set here, not through publish(): a read that finds no job running
         // must not schedule another read (publish looks again after a job
         // ends, for the next queued one).
@@ -99,8 +100,11 @@ export const usePurgeJobStore = create<PurgeJobStore>((set, get) => ({
         if (body.job?.status === "running") {
           set({ running: body.job });
           again();
-        } else if (body.job) set({ running: null, finished: body.job });
-        else set({ running: null });
+        } else if (body.job) {
+          // The job this tab followed, not the one queued behind it that
+          // also ended since: the page is waiting to report that one.
+          set({ running: null, finished: ended ?? body.job });
+        } else set({ running: null });
       })
       .catch(() => {
         if (mine !== refreshes) return;

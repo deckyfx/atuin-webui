@@ -359,8 +359,11 @@ Prune), so purging `lsof` in the same batch does not free the bare `ls`. The
 command run straight into a separator, such as `unlock-key;`, `ls|less` or
 `make>log` (also a newline or tab), is the same command: it goes with the
 rest, by exact match and before the bare copies, so it no longer keeps them.
-Only an exact spelling counts: `LS;` is another command, and still keeps a
-bare `ls`.
+The preview lists each such form, and the purge deletes those and no others,
+each held to its count and copies like the bare ones: a form recorded since
+stays, and so do the bare copies. Only an exact spelling counts: `LS;` is
+another command, and still keeps a bare `ls`; a form it blocks (`LS|less`
+for `ls|less`) stays too, and the preview says so.
 
 **Agent-run commands** (Analysis) are the commands atuin recorded as run by an
 AI agent, and only those no human ever typed: deleting removes every copy of

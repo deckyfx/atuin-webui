@@ -9,6 +9,9 @@ import { InsightsStore } from "./insights-store";
 import type { HistoryDb } from "./history-query";
 import { clusterNearDuplicates } from "../lib/similarity";
 import type { Measure } from "../lib/measures";
+import { likePatternFits } from "../services/exact-delete";
+
+export { likePatternFits };
 
 export type { HistoryQuery, HistoryListPage as HistoryPage } from "./history-query";
 
@@ -462,9 +465,12 @@ export class HistoryStore {
    * gone and says so.
    */
   static async deletableAmong(commands: string[], db: HistoryDb = getHistoryDb()): Promise<string[]> {
-    if (commands.length === 0) return [];
+    // A command too long to be a LIKE pattern cannot be checked, and SQLite
+    // would fail the whole batch over it: left out, as one the guard refuses.
+    const checkable = commands.filter((c) => likePatternFits(c));
+    if (checkable.length === 0) return [];
     const rows = db.all<{ command: string }>(sql`
-      select value as command from json_each(${JSON.stringify(commands)})
+      select value as command from json_each(${JSON.stringify(checkable)})
       where ${deletableCommand(sql`value`)}
       order by key`);
     return rows.map((r) => r.command);
