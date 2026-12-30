@@ -107,13 +107,19 @@ export function shadowingDataDir(
   home = Bun.env.HOME,
   configured = envConfig.CLIENT_DATA_DIR,
   explicitDataDir = configuredDataDir(),
-  configDir = envConfig.CLIENT_CONFIG_DIR
+  configDir = envConfig.CLIENT_CONFIG_DIR,
+  env: Record<string, string | undefined> = Bun.env
 ): DataDirShadow | null {
   // What atuin uses: a `data_dir` set in config.toml first, then the home
   // folder's when it exists, then the one the dashboard points it at.
   let used: DataDirShadow | null = null;
   if (explicitDataDir !== null) {
-    const path = home && explicitDataDir.startsWith("~/") ? join(home, explicitDataDir.slice(2)) : explicitDataDir;
+    // `$VAR` and `${VAR}` expand as atuin expands them (an unset one stays as written), then `~/`.
+    const expanded = explicitDataDir.replace(
+      /\$\{([A-Za-z_]\w*)\}|\$([A-Za-z_]\w*)/g,
+      (written, braced: string | undefined, bare: string | undefined) => env[braced ?? bare ?? ""] ?? written
+    );
+    const path = home && expanded.startsWith("~/") ? join(home, expanded.slice(2)) : expanded;
     // A relative one is relative to the folder holding config.toml, as atuin reads it.
     used = { path: resolve(configDir, path), source: "config" };
   } else if (home && existsSync(join(home, ".atuin", "data"))) {

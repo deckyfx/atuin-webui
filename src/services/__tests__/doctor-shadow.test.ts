@@ -34,6 +34,11 @@ describe("shadowingDataDir", () => {
       source: "config",
     });
     expect(shadowingDataDir(home, configured, "~/elsewhere")).toEqual({ path: join(home, "elsewhere"), source: "config" });
+    // $VAR and ${VAR} expand; an unset one stays as written, as atuin leaves it.
+    const env = { HOME: home };
+    expect(shadowingDataDir(home, configured, "$HOME/client/data/atuin", home, env)).toBeNull();
+    expect(shadowingDataDir(home, configured, "${HOME}/client/data/atuin", home, env)).toBeNull();
+    expect(shadowingDataDir(home, configured, "/x/$UNSET_DIR/atuin", home, env)).toEqual({ path: "/x/$UNSET_DIR/atuin", source: "config" });
     // Relative to the folder holding config.toml, as atuin reads it: the same store.
     expect(shadowingDataDir(home, configured, "../../data/atuin", join(home, "client", "config", "atuin"))).toBeNull();
     expect(shadowingDataDir(home, configured, "data", join(home, "client", "config", "atuin"))).toEqual({
