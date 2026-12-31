@@ -4,6 +4,7 @@ import {
   describeFilters,
   filterCandidates,
   filterPreview,
+  filtersApply,
   filtersNarrow,
   historyCapabilities,
   searchHistory,
@@ -335,6 +336,16 @@ describe("what a purge of the filters removes and keeps", () => {
       keptSample: [{ command: "make test", matched: 1, total: 2 }],
     });
     expect(filterCandidates(db, filters, 10)).toEqual(["make lint"]);
+  });
+
+  test("a purge counts only the filters this history.db can apply", () => {
+    // An older client's history.db has neither author column: History lists
+    // it unfiltered by author, so a purge must not count the filter.
+    const old = historyFixture([{ id: "o1", at: T0, command: "ls" }], false);
+    expect(filtersApply(old, { author: "agent" })).toBe(false);
+    expect(filtersApply(db, { author: "agent" })).toBe(true);
+    expect(filtersApply(db, { to: 9_223_372_036_854 })).toBe(true);
+    expect(filtersApply(db, { to: 9_223_372_036_855 })).toBe(false);
   });
 
   test("says whether filters narrow anything, and describes them", () => {

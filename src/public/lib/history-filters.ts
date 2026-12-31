@@ -132,7 +132,7 @@ export function filtersNarrow(filters: HistoryFilterState): boolean {
   return Boolean(
     filters.search ||
       filters.host ||
-      filters.session ||
+      filters.session.trim() ||
       filters.cwd ||
       filters.fromDate ||
       filters.toDate ||

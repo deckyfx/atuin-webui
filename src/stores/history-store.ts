@@ -1,7 +1,7 @@
 import { and, desc, isNull, sql, count, type SQL } from "drizzle-orm";
 import { getHistoryDb, readClientMeta } from "../db/history";
 import { clientHistory } from "../db/history-schema";
-import { filterCandidates, filterCondition, filterPreview, searchHistory, sessionContext } from "./history-query";
+import { filterCandidates, filterCondition, filterPreview, filtersApply, searchHistory, sessionContext } from "./history-query";
 import type { FilterPreview, HistoryFilters, HistoryListPage, HistoryQuery, SessionContext } from "./history-query";
 import { envConfig } from "../env-config";
 import { categoriesFor, type ResolvedCategory } from "../lib/categories";
@@ -466,6 +466,11 @@ export class HistoryStore {
   /** The commands a purge of `filters` removes, for a purge job: every live run of each matches. */
   static filterCandidates(filters: HistoryFilters, limit = 500, db: HistoryDb = getHistoryDb()): string[] {
     return filterCandidates(db, filters, limit);
+  }
+
+  /** Whether `filters` narrows anything this history.db can apply: a purge needs it to. */
+  static filtersApply(filters: HistoryFilters, db: HistoryDb = getHistoryDb()): boolean {
+    return filtersApply(db, filters);
   }
 
   /** `filters` as a condition on a row, with its local time worked out: a purge's per-copy rule. */

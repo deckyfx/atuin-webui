@@ -274,3 +274,41 @@ describe("/prune/execute-verbs needs the previewed copies, not only their count"
     }
   });
 });
+
+describe("/history/filter-preview reads the filters the page sends", () => {
+  test("the wrapped filters reach the preview, numbers and word lists included", async () => {
+    const spies = [spyOn(auth, "isAuthorised").mockReturnValue(true)];
+    const preview = spyOn(HistoryStore, "filterPreview").mockReturnValue({
+      rows: 0,
+      commands: 0,
+      removableRows: 0,
+      removableUnknown: 0,
+      kept: 0,
+      keptRows: 0,
+      sample: [],
+      keptSample: [],
+    });
+    try {
+      const res = await app.handle(
+        new Request(
+          "http://localhost/api/history/filter-preview",
+          json("POST", { filters: { status: "failed", words: "cd,ls", hour: 0, weekday: 0, tz: "Europe/Berlin" } })
+        )
+      );
+      expect(res.status).toBe(200);
+      expect(preview.mock.calls[0]?.[0]).toMatchObject({
+        status: "failed",
+        words: ["cd", "ls"],
+        hour: 0,
+        weekday: 0,
+        timeZone: "Europe/Berlin",
+      });
+      const badZone = await app.handle(
+        new Request("http://localhost/api/history/filter-preview", json("POST", { filters: { hour: 1, tz: "Mars/Base" } }))
+      );
+      expect(badZone.status).toBe(400);
+    } finally {
+      for (const s of [...spies, preview]) s.mockRestore();
+    }
+  });
+});

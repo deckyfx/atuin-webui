@@ -533,14 +533,16 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .post(
     "/history/filter-preview",
     ({ body, set }) => {
-      const parsed = toHistoryFilters(body);
+      const parsed = toHistoryFilters(body.filters);
       if (!parsed.ok) {
         set.status = 400;
         return { message: parsed.message };
       }
       return HistoryStore.filterPreview(parsed.filters);
     },
-    { body: historyFiltersSchema }
+    // Wrapped, as a purge job's are: unwrapped, a body sent as { filters }
+    // lost its fields to Elysia's normalising and previewed the whole history.
+    { body: t.Object({ filters: historyFiltersSchema }) }
   )
   .post(
     "/history/preview-exact",

@@ -6,7 +6,7 @@ import { describeCutoff, measureOf, refuseCutoff, type MeasureId } from "../lib/
 import { pruneByRule, pruneDuplicates, pruneVerbs, STOPPED_BEFORE_DELETE, type ExpectedBare } from "./prune-runs";
 import type { SearchRule } from "./atuin-cli";
 import { describeVerbPurge } from "../lib/verb-purge-result";
-import { describeFilters, filtersNarrow, type HistoryFilters } from "../stores/history-query";
+import { describeFilters, type HistoryFilters } from "../stores/history-query";
 import type { SQL } from "drizzle-orm";
 
 /**
@@ -132,7 +132,7 @@ const RECENT_MAX = QUEUE_MAX + 1;
 /** A spec's guards and label, worked out when it is started or queued. */
 interface Resolved {
   label: string;
-  everyCopy?: string | SQL;
+  everyCopy?: string | SQL | (() => SQL);
   /** What a copy breaking `everyCopy` is, for the refusal (ExactDelete.run). */
   everyCopyBroken?: string;
   atuinAuthor?: string;
@@ -308,7 +308,7 @@ export class PurgeJobs {
 
   private async run(
     job: PurgeJobState,
-    guard: { everyCopy?: string | SQL; everyCopyBroken?: string; atuinAuthor?: string }
+    guard: { everyCopy?: string | SQL | (() => SQL); everyCopyBroken?: string; atuinAuthor?: string }
   ): Promise<void> {
     const spec = job.spec;
     if (spec.kind === "rule" || spec.kind === "verbs" || spec.kind === "dedup") return this.runPrune(job, spec);
@@ -563,14 +563,19 @@ function resolve(spec: PurgeJobSpec): ({ ok: true } & Resolved) | StartRefusal {
   }
   if (spec.kind === "dedup") return { ok: true, label: "Exact duplicates" };
   if (spec.kind === "filter") {
-    if (!filtersNarrow(spec.filters)) {
+    // Only what this history.db can apply counts: an author filter on a
+    // database without the column, or a bound past every timestamp, would
+    // leave the purge unfiltered.
+    if (!HistoryStore.filtersApply(spec.filters)) {
       return { ok: false, status: 422, message: "Refusing a purge with no filter: it would take the whole history." };
     }
+    const filters = spec.filters;
     return {
       ok: true,
-      label: `History: ${describeFilters(spec.filters)}`,
-      // History's filters, held right before each delete to every live copy.
-      everyCopy: HistoryStore.filterCondition(spec.filters),
+      label: `History: ${describeFilters(filters)}`,
+      // History's filters, held right before each delete to every live copy,
+      // and built afresh each time (a local hour's offsets follow the history).
+      everyCopy: () => HistoryStore.filterCondition(filters),
       everyCopyBroken: "outside these filters (recorded since the purge listed it)",
     };
   }
@@ -607,12 +612,26 @@ function specKey(spec: PurgeJobSpec): string {
     case "filter":
       // Keys sorted, words in order of no importance: the same filters spelled
       // two ways are one purge.
-      return `filter:${JSON.stringify(
-        Object.entries({ ...spec.filters, words: spec.filters.words ? [...spec.filters.words].sort() : undefined })
-          .filter(([, v]) => v !== undefined && v !== "")
-          .sort(([a], [b]) => a.localeCompare(b))
-      )}`;
+      return `filter:${JSON.stringify(canonicalFilters(spec.filters))}`;
   }
+}
+
+/**
+ * `filters` with what does not change the query left out, so the same purge
+ * spelled two ways has one key: defaults (contains, UTC), a match mode with
+ * no search, a zone with no hour or weekday, and the order of words.
+ */
+function canonicalFilters(filters: HistoryFilters): Array<[string, unknown]> {
+  const local = filters.hour !== undefined || filters.weekday !== undefined;
+  const canonical: Record<string, unknown> = {
+    ...filters,
+    match: filters.search && filters.match && filters.match !== "contains" ? filters.match : undefined,
+    words: filters.words?.length ? [...new Set(filters.words)].sort() : undefined,
+    timeZone: local ? (filters.timeZone ?? "UTC") : undefined,
+  };
+  return Object.entries(canonical)
+    .filter(([, v]) => v !== undefined && v !== "")
+    .sort(([a], [b]) => a.localeCompare(b));
 }
 
 /** What a job's audit entries name as the scope of each batch. */

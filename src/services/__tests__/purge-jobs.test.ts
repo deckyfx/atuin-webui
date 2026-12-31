@@ -658,23 +658,28 @@ describe("a purge of History's filters", () => {
   test("lists what the filters remove, and holds every copy to them before each delete", async () => {
     const filters = { status: "failed" as const, search: "make", match: "prefix" as const };
     restore.push(spyOn(HistoryStore, "filterCandidates").mockReturnValue(["make test", "make lint"]));
-    const condition = spyOn(HistoryStore, "filterCondition").mockReturnValue(sql`1`);
-    restore.push(condition);
+    const guardRule = sql`exit not in (0, -1)`;
+    const condition = spyOn(HistoryStore, "filterCondition").mockReturnValue(guardRule);
+    restore.push(condition, spyOn(HistoryStore, "filtersApply").mockReturnValue(true));
     const run = deleting();
     const jobs = new PurgeJobs();
     const started = jobs.start({ kind: "filter", filters }, "owner");
     expect(started).toMatchObject({ ok: true, job: { label: "History: failed, starting with “make”" } });
     const job = await settled(jobs);
     expect(job).toMatchObject({ status: "done", deleted: 2 });
-    expect(condition).toHaveBeenCalledWith(filters);
     const options = run.mock.calls[0]?.[1];
-    expect(options?.everyCopy).toBeDefined();
+    // Built afresh at each check, from these filters.
+    expect(typeof options?.everyCopy).toBe("function");
+    expect((options?.everyCopy as () => unknown)()).toBe(guardRule);
+    expect(condition).toHaveBeenCalledWith(filters);
     expect(options?.everyCopyBroken).toContain("outside these filters");
   });
 
   test("refuses filters that narrow nothing, and treats the same filters as one purge", async () => {
     restore.push(spyOn(HistoryStore, "filterCondition").mockReturnValue(sql`1`));
     restore.push(spyOn(HistoryStore, "filterCandidates").mockReturnValue([]));
+    const applies = spyOn(HistoryStore, "filtersApply").mockImplementation((f) => Boolean(f.words?.length || f.search));
+    restore.push(applies);
     const jobs = new PurgeJobs();
     expect(jobs.start({ kind: "filter", filters: {} }, "owner")).toMatchObject({ ok: false, status: 422 });
     listing(["a"]);
@@ -682,6 +687,12 @@ describe("a purge of History's filters", () => {
     jobs.start({ kind: "category", category: "agent-run" }, "owner");
     expect(jobs.start({ kind: "filter", filters: { words: ["cd", "ls"] } }, "owner").ok).toBe(true);
     expect(jobs.start({ kind: "filter", filters: { words: ["ls", "cd"] } }, "owner")).toMatchObject({ ok: false, status: 409 });
+    // Defaults spelled out are the same purge.
+    expect(jobs.start({ kind: "filter", filters: { search: "make" } }, "owner").ok).toBe(true);
+    expect(jobs.start({ kind: "filter", filters: { search: "make", match: "contains" } }, "owner")).toMatchObject({
+      ok: false,
+      status: 409,
+    });
     for (const q of jobs.overview().queue) jobs.cancel(q.id);
     await settled(jobs);
   });

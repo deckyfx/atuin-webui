@@ -335,8 +335,12 @@ export class ExactDelete {
        * about to go are compared by identity right before the delete.
        */
       confirmedCopies?: ReadonlyMap<string, string>;
-      /** Raw SQL (a category's copyPredicate) or a built condition (History's filters). */
-      everyCopy?: string | SQL;
+      /**
+       * Raw SQL (a category's copyPredicate), a built condition, or one built
+       * afresh at each check (History's filters: a local hour reads offsets
+       * worked out over the history as it is then).
+       */
+      everyCopy?: string | SQL | (() => SQL);
       /**
        * What a copy breaking `everyCopy` is, for the refusal: "not
        * agent-run (typed since it was listed)" when unset, the category's.
@@ -611,12 +615,13 @@ export class ExactDelete {
    */
   private static async copiesBreaking(
     command: string,
-    everyCopy: string | SQL,
+    everyCopy: string | SQL | (() => SQL),
     db: HistoryDb = getHistoryDb(),
     broken = "not agent-run (typed since it was listed)"
   ): Promise<string | null> {
     try {
-      const rule = typeof everyCopy === "string" ? sql.raw(everyCopy) : everyCopy;
+      const rule =
+        typeof everyCopy === "string" ? sql.raw(everyCopy) : typeof everyCopy === "function" ? everyCopy() : everyCopy;
       const [row] = db.all<{ n: number }>(
         sql`select count(*) as n from history where deleted_at is null
             and command = ${command} and not (${rule})`

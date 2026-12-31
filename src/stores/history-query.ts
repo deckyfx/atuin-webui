@@ -404,6 +404,22 @@ export function filtersNarrow(filters: HistoryFilters): boolean {
 }
 
 /**
+ * Whether `filters` narrows anything this history.db can apply: the test a
+ * purge must pass. An author filter where neither author column exists, and
+ * an upper bound past every storable timestamp, are dropped by historyWhere
+ * (History still lists, unfiltered by them), so they do not count here.
+ */
+export function filtersApply(db: HistoryDb, filters: HistoryFilters): boolean {
+  const caps = historyCapabilities(db);
+  return filtersNarrow({
+    ...filters,
+    author: caps.author || caps.authorKind ? filters.author : undefined,
+    to: filters.to !== undefined && msToNs(filters.to) !== null ? filters.to : undefined,
+    search: filters.search || undefined,
+  });
+}
+
+/**
  * What a purge of History's filters would do.
  *
  * atuin deletes a command with every copy of it, never one run alone, so a

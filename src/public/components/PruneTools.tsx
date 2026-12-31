@@ -133,6 +133,8 @@ export function PruneTools({
     return route.rest[0] === "custom" ? filtersFromQuery(route.query) : { ...DEFAULT_FILTERS };
   });
   const filtersRef = useRef(filters);
+  /** The pending write of the filters to the URL. */
+  const writeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     filtersRef.current = filters;
   }, [filters]);
@@ -144,15 +146,19 @@ export function PruneTools({
   useEffect(() => {
     if (routeQuery === null) return;
     if (queryString(filtersToQuery(filtersRef.current)) === queryString(routeQuery)) return;
+    // A write of the filters this replaces must not land after them.
+    if (writeTimer.current) clearTimeout(writeTimer.current);
     setFilters(filtersFromQuery(routeQuery));
     setPreviewKey((k) => k + 1);
   }, [routeQuery]);
   useEffect(() => {
-    const t = setTimeout(() => {
+    writeTimer.current = setTimeout(() => {
       // Only onto this tab's own address, never another tab's.
       if (useRouteStore.getState().route.rest[0] === "custom") replaceQuery(filtersToQuery({ ...filters, sort: "time" }));
     }, 300);
-    return () => clearTimeout(t);
+    return () => {
+      if (writeTimer.current) clearTimeout(writeTimer.current);
+    };
   }, [filters, replaceQuery]);
   const setFilter = <K extends keyof HistoryFilterState>(key: K, value: HistoryFilterState[K]) =>
     setFilters((prev) => ({ ...prev, [key]: value }));

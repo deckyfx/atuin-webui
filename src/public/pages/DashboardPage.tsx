@@ -244,6 +244,8 @@ export function DashboardPage() {
                 ) : null}
                 . Every figure opens History filtered to it.
               </>
+            ) : error ? (
+              "Not loaded; see the error below, then Refresh."
             ) : (
               "Loading…"
             )}

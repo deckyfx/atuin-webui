@@ -182,6 +182,7 @@ export function AnalysisPage() {
   const [busy, setBusy] = useState<string | null>(null);
   const push = useToastStore((s) => s.push);
   const seq = useRef(0);
+  const sampleSeq = useRef(0);
 
   // Near-duplicates are computed on demand: the pass is ~1.5s over the whole
   // history, which is fine for a button and wrong for a page load.
@@ -241,15 +242,19 @@ export function AnalysisPage() {
   /** Opens a category's sample, or closes it when it is the one open. */
   async function showSample(id: string) {
     if (sample?.id === id) {
+      sampleSeq.current += 1;
       setSample(null);
       return;
     }
     setSample(null);
+    // Only the latest request lands: an older one for another group must not
+    // replace the sample a confirmation is waiting for.
+    const mine = ++sampleSeq.current;
     try {
       const body = await getJson<{ sample: string[] }>(`/api/history/analysis/${id}/sample`);
-      setSample({ id, lines: body.sample });
+      if (mine === sampleSeq.current) setSample({ id, lines: body.sample });
     } catch (err) {
-      push("error", errorMessage(err, "Could not read a sample."));
+      if (mine === sampleSeq.current) push("error", errorMessage(err, "Could not read a sample."));
     }
   }
 
