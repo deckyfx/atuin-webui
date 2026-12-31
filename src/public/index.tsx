@@ -14,6 +14,7 @@ import { UsersPage } from "./pages/UsersPage";
 import { SessionsPage } from "./pages/SessionsPage";
 import { ActivityPage } from "./pages/ActivityPage";
 import { ProfilePage } from "./pages/ProfilePage";
+import { SettingsPage } from "./pages/SettingsPage";
 import { useRouteStore } from "./stores/route-store";
 import type { Section } from "./stores/route-store";
 import { useThemeStore } from "./stores/theme-store";
@@ -41,6 +42,7 @@ function App() {
     sessions: <SessionsPage />,
     activity: <ActivityPage />,
     profile: <ProfilePage />,
+    settings: <SettingsPage />,
   };
   const content = pages[section];
 

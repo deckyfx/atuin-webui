@@ -16,12 +16,12 @@ import {
 import { AuditStore } from "../stores/audit-store";
 import { OidcLinkStore } from "../stores/oidc-link-store";
 
-/** Where the provider sends the browser back: PUBLIC_URL plus this. */
+/** Where the provider sends the browser back: a PUBLIC_URL origin plus this. */
 export const CALLBACK_PATH = "/auth/oidc/callback";
 
-/** The callback URL to register at the provider, or null while OIDC is off. */
-export function callbackUrl(settings: OidcSettings | null = envConfig.OIDC): string | null {
-  return settings ? `${settings.publicUrl}${CALLBACK_PATH}` : null;
+/** The callback URLs to register at the provider, one per PUBLIC_URL origin; none while OIDC is off. */
+export function callbackUrls(settings: OidcSettings | null = envConfig.OIDC): string[] {
+  return settings ? settings.publicUrls.map((origin) => `${origin}${CALLBACK_PATH}`) : [];
 }
 
 /** Where each kind of flow goes in the app when it worked, and back to when it did not. */
@@ -56,19 +56,25 @@ export function oidcSignInOffer(owner: string | null): { buttonText: string } | 
 /**
  * Why a flow may not start from this request, or null when it may.
  *
- * The Origin must be PUBLIC_URL's: the callback comes back there, and the
- * browser-binding cookie set now is only sent back to the host it was set
- * on. It is also what keeps another site from starting a flow in someone's
- * browser.
+ * The Origin must be one of PUBLIC_URL's: the callback comes back to it, and
+ * the browser-binding cookie set now is only sent back to the host it was
+ * set on. It is also what keeps another site from starting a flow in
+ * someone's browser.
  */
-function startProblem(request: Request, peer: string | null | undefined, settings: OidcSettings): string | null {
+function startProblem(
+  request: Request,
+  peer: string | null | undefined,
+  settings: OidcSettings
+): { ok: false; message: string } | { ok: true; origin: string } {
   if (!transportAllowed(request, peer)) {
-    return "Signing in needs TLS here. Use https, or set ALLOW_LOCAL_HTTP for a private network.";
+    return { ok: false, message: "Signing in needs TLS here. Use https, or set ALLOW_LOCAL_HTTP for a private network." };
   }
-  if (request.headers.get("origin") !== settings.publicUrl) {
-    return `Open the dashboard at ${settings.publicUrl} to sign in with ${settings.buttonText.replace(/^Login with /i, "")}.`;
+  const origin = request.headers.get("origin");
+  if (origin === null || !settings.publicUrls.includes(origin)) {
+    const provider = settings.buttonText.replace(/^Login with /i, "");
+    return { ok: false, message: `Open the dashboard at ${settings.publicUrls.join(" or ")} to sign in with ${provider}.` };
   }
-  return null;
+  return { ok: true, origin };
 }
 
 /** The Set-Cookie binding the flow under `state` to this browser, living as long as the flow. */
@@ -84,15 +90,16 @@ function flowCookie(request: Request, state: string, value: string): string {
  * Starts a flow: holds it, binds it to this browser with a cookie, and
  * returns the provider URL for the page to navigate to, or the reason it
  * cannot. Answered rather than redirected so it starts from a POST that
- * carries an Origin (see {@link startProblem}).
+ * carries an Origin (see {@link startProblem}), whose callback it uses.
  */
 async function startFlow(
   intent: OidcIntent,
   request: Request,
   settings: OidcSettings,
+  origin: string,
   who?: { owner: string; sessionIdHash: string }
 ): Promise<{ ok: true; url: string; cookie: string } | { ok: false; status: number; message: string }> {
-  const redirectUri = `${settings.publicUrl}${CALLBACK_PATH}`;
+  const redirectUri = `${origin}${CALLBACK_PATH}`;
   const state = randomToken();
   const nonce = randomToken();
   const codeVerifier = randomToken();
@@ -143,16 +150,16 @@ export const oidcPlugin = new Elysia({ prefix: "/auth/oidc" })
       set.status = 404;
       return { message: "Sign-in with OIDC is not turned on." };
     }
-    const problem = startProblem(request, server?.requestIP(request)?.address, settings);
-    if (problem) {
+    const start = startProblem(request, server?.requestIP(request)?.address, settings);
+    if (!start.ok) {
       set.status = 403;
-      return { message: problem };
+      return { message: start.message };
     }
     if (!oidcSignInOffer(await Account.owner())) {
       set.status = 409;
       return { message: "No identity is linked yet: sign in with your atuin password, then link one on the Profile page." };
     }
-    const started = await startFlow("login", request, settings);
+    const started = await startFlow("login", request, settings, start.origin);
     if (!started.ok) {
       set.status = started.status;
       return { message: started.message };
@@ -171,10 +178,10 @@ export const oidcPlugin = new Elysia({ prefix: "/auth/oidc" })
         return { message: "Sign-in with OIDC is not turned on: set OIDC_ENABLED and its settings." };
       }
       const peer = server?.requestIP(request)?.address;
-      const problem = startProblem(request, peer, settings);
-      if (problem) {
+      const start = startProblem(request, peer, settings);
+      if (!start.ok) {
         set.status = 403;
-        return { message: problem };
+        return { message: start.message };
       }
       const auth = await Account.authenticate(request, peer);
       if (!auth.ok) {
@@ -205,7 +212,7 @@ export const oidcPlugin = new Elysia({ prefix: "/auth/oidc" })
         set.status = 409;
         return { message: "The dashboard's owner changed. Sign in again." };
       }
-      const started = await startFlow("link", request, settings, { owner, sessionIdHash: auth.idHash });
+      const started = await startFlow("link", request, settings, start.origin, { owner, sessionIdHash: auth.idHash });
       if (!started.ok) {
         set.status = started.status;
         return { message: started.message };
@@ -401,7 +408,7 @@ async function finishLink(flow: OidcFlow, code: string, settings: OidcSettings):
   });
 }
 
-/** The OIDC settings and the owner's link, for the Profile page. */
+/** The OIDC settings and the owner's link, for Settings › Authentication and the Profile page. */
 export async function oidcStatus() {
   const settings = envConfig.OIDC;
   const owner = await Account.owner();
@@ -411,7 +418,7 @@ export async function oidcStatus() {
     enabled: settings !== null,
     buttonText: settings?.buttonText ?? null,
     issuer: settings?.issuer ?? null,
-    callbackUrl: callbackUrl(settings),
+    callbackUrls: callbackUrls(settings),
     link: current
       ? {
           label: current.label,

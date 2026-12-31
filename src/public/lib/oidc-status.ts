@@ -1,0 +1,44 @@
+import { useCallback, useEffect, useState } from "react";
+import { getJson } from "./http";
+
+/** GET /api/oidc: the OIDC settings and the owner's linked identity. */
+export interface OidcStatus {
+  enabled: boolean;
+  buttonText: string | null;
+  issuer: string | null;
+  /** One per PUBLIC_URL origin; a sign-in starts only at one of these origins. */
+  callbackUrls: string[];
+  link: {
+    label: string | null;
+    issuer: string;
+    /** False when linked at another issuer than the one configured now. */
+    current: boolean;
+    createdAt: number;
+    lastUsedAt: number | null;
+  } | null;
+}
+
+/**
+ * GET /api/oidc, for Settings › Authentication and the Profile page's link
+ * card. `undefined` while loading, `"error"` when it could not be read.
+ */
+export function useOidcStatus(): [OidcStatus | undefined | "error", () => Promise<void>] {
+  const [status, setStatus] = useState<OidcStatus | undefined | "error">(undefined);
+  const load = useCallback(
+    () =>
+      getJson<OidcStatus>("/api/oidc")
+        .then(setStatus)
+        .catch(() => setStatus("error")),
+    []
+  );
+  useEffect(() => {
+    void load();
+  }, [load]);
+  return [status, load];
+}
+
+/** Whether a sign-in or link can start from the address this page is open at. */
+export function startsHere(status: OidcStatus): boolean {
+  return status.callbackUrls.some((url) => new URL(url).origin === window.location.origin);
+}
+

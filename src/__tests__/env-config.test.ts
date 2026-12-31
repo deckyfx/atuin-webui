@@ -65,7 +65,7 @@ describe("OIDC", () => {
       clientId: "client",
       clientSecret: "",
       buttonText: "Login with OIDC",
-      publicUrl: "http://atuin.home.lan",
+      publicUrls: ["http://atuin.home.lan"],
     });
     Bun.env.OIDC_BUTTON_TEXT = "  Sign in with Pocket ID ";
     expect(envConfig.OIDC?.buttonText).toBe("Sign in with Pocket ID");
@@ -94,7 +94,16 @@ describe("OIDC", () => {
 
   test("takes PUBLIC_URL as its origin, a default port or trailing slash included", () => {
     Bun.env.PUBLIC_URL = "https://atuin.example.com:443/";
-    expect(envConfig.OIDC?.publicUrl).toBe("https://atuin.example.com");
+    expect(envConfig.OIDC?.publicUrls).toEqual(["https://atuin.example.com"]);
+  });
+
+  test("takes several origins separated by commas, each checked, repeats once", () => {
+    Bun.env.PUBLIC_URL = "http://atuin.home.lan, https://atuin.example.com/ ,http://atuin.home.lan";
+    expect(envConfig.OIDC?.publicUrls).toEqual(["http://atuin.home.lan", "https://atuin.example.com"]);
+    Bun.env.PUBLIC_URL = "http://atuin.home.lan,https://atuin.example.com/dashboard";
+    expect(() => envConfig.OIDC).toThrow(/PUBLIC_URL/);
+    Bun.env.PUBLIC_URL = " , ";
+    expect(() => envConfig.OIDC).toThrow(/PUBLIC_URL is not/);
   });
 
   test("allows a plain-http issuer on this machine", () => {

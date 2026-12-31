@@ -38,8 +38,37 @@ export interface OidcSettings {
   clientSecret: string;
   /** The sign-in button's text. */
   buttonText: string;
-  /** Where browsers reach the dashboard, as an origin: `http://atuin.home.lan`. */
-  publicUrl: string;
+  /**
+   * Where browsers reach the dashboard, as origins: `http://atuin.home.lan`,
+   * and any other address it is served at too. A sign-in may start at any of
+   * them and comes back to the one it started at.
+   */
+  publicUrls: string[];
+}
+
+/**
+ * One PUBLIC_URL entry as the origin browsers send, or a startup error. The
+ * value is not echoed: a URL can carry a password.
+ */
+function publicOriginOf(entry: string): string {
+  let url: URL;
+  try {
+    url = new URL(entry);
+  } catch {
+    throw new Error("Invalid PUBLIC_URL: expected an origin such as http://atuin.home.lan.");
+  }
+  if (
+    (url.protocol !== "http:" && url.protocol !== "https:") ||
+    url.username ||
+    url.password ||
+    url.pathname !== "/" ||
+    /[?#]/.test(entry)
+  ) {
+    throw new Error(
+      "Invalid PUBLIC_URL: expected only a scheme and host, such as http://atuin.home.lan, with no path."
+    );
+  }
+  return url.origin;
 }
 
 /** The longest sign-in button text accepted. */
@@ -382,8 +411,9 @@ class EnvConfig {
    * malformed one stops the server at startup rather than at the first
    * sign-in. The issuer must be https (or http to this machine): the token
    * endpoint discovered from it receives the client secret. PUBLIC_URL is
-   * where browsers reach the dashboard; the callback URL registered at the
-   * provider is built from it, so it must be exactly that origin.
+   * where browsers reach the dashboard, one origin or several separated by
+   * commas (a LAN name and a public one); a callback URL to register at the
+   * provider is built from each, so each must be exactly that origin.
    */
   get OIDC(): OidcSettings | null {
     const raw = Bun.env.OIDC_ENABLED;
@@ -391,11 +421,14 @@ class EnvConfig {
 
     const issuer = (Bun.env.OIDC_ISSUER ?? "").trim();
     const clientId = (Bun.env.OIDC_CLIENT_ID ?? "").trim();
-    const publicUrl = (Bun.env.PUBLIC_URL ?? "").trim().replace(/\/+$/, "");
+    const publicEntries = (Bun.env.PUBLIC_URL ?? "")
+      .split(",")
+      .map((entry) => entry.trim().replace(/\/+$/, ""))
+      .filter(Boolean);
     const missing = [
       ["OIDC_ISSUER", issuer],
       ["OIDC_CLIENT_ID", clientId],
-      ["PUBLIC_URL", publicUrl],
+      ["PUBLIC_URL", publicEntries.join(",")],
     ].filter(([, value]) => !value);
     if (missing.length > 0) {
       throw new Error(`OIDC_ENABLED is set, but ${missing.map(([name]) => name).join(", ")} is not.`);
@@ -419,23 +452,9 @@ class EnvConfig {
       );
     }
 
-    let publicOrigin: URL;
-    try {
-      publicOrigin = new URL(publicUrl);
-    } catch {
-      throw new Error("Invalid PUBLIC_URL: expected an origin such as http://atuin.home.lan.");
-    }
-    if (
-      (publicOrigin.protocol !== "http:" && publicOrigin.protocol !== "https:") ||
-      publicOrigin.username ||
-      publicOrigin.password ||
-      publicOrigin.pathname !== "/" ||
-      /[?#]/.test(publicUrl)
-    ) {
-      throw new Error(
-        "Invalid PUBLIC_URL: expected only a scheme and host, such as http://atuin.home.lan, with no path."
-      );
-    }
+    // The parsed origins, so a default port written out (:443) or a
+    // trailing slash matches the Origin header browsers send.
+    const publicUrls = [...new Set(publicEntries.map(publicOriginOf))];
 
     const buttonText = (Bun.env.OIDC_BUTTON_TEXT ?? "").trim() || "Login with OIDC";
     if (buttonText.length > OIDC_BUTTON_TEXT_MAX) {
@@ -447,9 +466,7 @@ class EnvConfig {
       clientId,
       clientSecret: Bun.env.OIDC_CLIENT_SECRET ?? "",
       buttonText,
-      // The parsed origin, so a default port written out (:443) or a
-      // trailing slash matches the Origin header browsers send.
-      publicUrl: publicOrigin.origin,
+      publicUrls,
     };
   }
 
