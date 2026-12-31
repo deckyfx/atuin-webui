@@ -566,6 +566,8 @@ function resolve(spec: PurgeJobSpec): ({ ok: true } & Resolved) | StartRefusal {
     // Only what this history.db can apply counts: an author filter on a
     // database without the column, or a bound past every timestamp, would
     // leave the purge unfiltered.
+    const unappliable = HistoryStore.filtersUnappliable(spec.filters);
+    if (unappliable) return { ok: false, status: 422, message: unappliable };
     if (!HistoryStore.filtersApply(spec.filters)) {
       return { ok: false, status: 422, message: "Refusing a purge with no filter: it would take the whole history." };
     }

@@ -60,6 +60,11 @@ export function ConfirmDialog({
       ref={dialogRef}
       aria-labelledby={titleId}
       onClose={onClose}
+      // Esc while the confirmed request is out would hide its outcome (and
+      // any error) in a closed dialog: it stays open until the request ends.
+      onCancel={(e) => {
+        if (busy) e.preventDefault();
+      }}
       className="m-auto w-[min(40rem,calc(100vw-2rem))] max-h-[85dvh] overscroll-contain rounded-xl border border-line bg-raised p-0 text-ink backdrop:bg-surface/70 backdrop:overflow-hidden backdrop:overscroll-contain"
     >
       <div className="flex max-h-[85dvh] flex-col">

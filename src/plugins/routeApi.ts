@@ -538,6 +538,13 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         set.status = 400;
         return { message: parsed.message };
       }
+      // A filter this history.db would drop is refused here as by the purge,
+      // so a preview never counts more than the purge would be allowed to.
+      const unappliable = HistoryStore.filtersUnappliable(parsed.filters);
+      if (unappliable) {
+        set.status = 422;
+        return { message: unappliable };
+      }
       return HistoryStore.filterPreview(parsed.filters);
     },
     // Wrapped, as a purge job's are: unwrapped, a body sent as { filters }

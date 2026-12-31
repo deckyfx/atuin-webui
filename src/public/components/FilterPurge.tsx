@@ -130,9 +130,10 @@ export function FilterPurge({
       {preview && (
         <div className="rounded-lg border border-warn/30 bg-warn-soft p-4 text-sm">
           <p className="text-ink">
-            {preview.rows.toLocaleString()} runs match. A purge removes{" "}
+            {preview.rows.toLocaleString()} runs match. A purge removes at most{" "}
             <span className="font-semibold">{preview.commands.toLocaleString()}</span> commands (
-            {preview.removableRows.toLocaleString()} runs).
+            {preview.removableRows.toLocaleString()} runs): one that a longer command starts the same way is left, as
+            atuin's delete would take both.
           </p>
           {preview.kept > 0 && (
             <p className="mt-1 text-xs text-ink-subtle">
@@ -167,8 +168,9 @@ export function FilterPurge({
         {preview && (
           <>
             <p>
-              Removes <span className="font-semibold text-ink">{preview.commands.toLocaleString()}</span> commands,{" "}
-              {preview.removableRows.toLocaleString()} runs in all.
+              Removes at most <span className="font-semibold text-ink">{preview.commands.toLocaleString()}</span>{" "}
+              commands, {preview.removableRows.toLocaleString()} runs in all. A command that a longer command starts the
+              same way is left out (atuin's delete would take both); the outcome says how many.
               {preview.kept > 0 &&
                 ` ${preview.kept.toLocaleString()} more match but are kept: they also have runs outside these filters.`}
             </p>

@@ -31,11 +31,46 @@ export type SearchMatch = "prefix" | "contains" | "suffix" | "exact";
  */
 export type ExitStatus = "success" | "failed" | "unknown" | "unsuccessful";
 
+/** The command with leading whitespace dropped (legacy atuin kept it: " git" is git). */
+const TRIMMED = sql`ltrim(${clientHistory.command}, ' ' || char(9) || char(10) || char(13))`;
+
+/** Where the first word ends: the first whitespace, or a control or redirection operator past the first character. */
+const WORD_END = sql`min(${sql.join(
+  [" ", "\t", "\n", "\r", ";", "&", "|", "<", ">", "(", ")"].map(
+    (c) => sql`coalesce(nullif(instr(substr(${TRIMMED}, 2), ${c}), 0) + 1, 1000000000)`
+  ),
+  sql`, `
+)})`;
+
 /**
- * A command's first word, as the verb counts (HistoryStore.topVerbs) and the
- * noise tile read it: up to the first space.
+ * A command's first word, as the failure chart reads it (insights-store's
+ * firstShellWord): leading whitespace skipped, ended by whitespace or an
+ * unquoted operator, so `false;false` and `ls|grep x` count as `false` and
+ * `ls`. For a command without operators it is the noise tile's word (up to
+ * the first space), so a link from either lists at least what it counted.
+ * Not fully supported: a quoted or escaped program path holding a space or
+ * an operator (`"/opt/My Tools/x"`, `"/tmp/a|b"`) ends there, where the chart
+ * keeps it whole.
  */
-export const FIRST_WORD = sql`substr(${clientHistory.command}, 1, instr(${clientHistory.command} || ' ', ' ') - 1)`;
+export const FIRST_WORD = sql`substr(${TRIMMED}, 1, ${WORD_END} - 1)`;
+
+/**
+ * The machine a row ran on, as the Overview counts machines: the hostname up
+ * to `:` (atuin writes host:user), without a trailing `.local` (macOS names
+ * the same box both ways).
+ */
+export const MACHINE = sql<string>`(
+  with h(name) as (
+    select case when instr(${clientHistory.hostname}, ':') > 0
+                then substr(${clientHistory.hostname}, 1, instr(${clientHistory.hostname}, ':') - 1)
+                else ${clientHistory.hostname} end
+  )
+  -- Only a *terminal* .local: replace() would also strip it from the middle
+  -- of a name like "my.local.box", merging two genuinely distinct machines.
+  select case when name like '%.local' then substr(name, 1, length(name) - 6)
+              else name end
+  from h
+)`;
 
 /** Every filter the history list accepts. All optional; all ANDed. */
 export interface HistoryFilters {
@@ -161,7 +196,13 @@ export function historyWhere(
 ): SQL | undefined {
   const conds: SQL[] = [isNull(clientHistory.deletedAt)];
   if (filters.search) conds.push(searchCondition(filters.search, filters.match ?? "contains"));
-  if (filters.hostname) conds.push(eq(clientHistory.hostname, filters.hostname));
+  // A machine as the Overview and the host list name it (`laptop`), or one
+  // exact atuin hostname (`laptop:alice`, from a row's session).
+  if (filters.hostname) {
+    conds.push(
+      filters.hostname.includes(":") ? eq(clientHistory.hostname, filters.hostname) : sql`${MACHINE} = ${filters.hostname}`
+    );
+  }
   if (filters.exit !== undefined) conds.push(eq(clientHistory.exit, filters.exit));
   if (filters.status === "success") conds.push(eq(clientHistory.exit, 0));
   else if (filters.status === "unknown") conds.push(eq(clientHistory.exit, -1));
@@ -418,6 +459,20 @@ export function filtersNarrow(filters: HistoryFilters): boolean {
 }
 
 /**
+ * Why `filters` cannot be applied as asked to this history.db, or null. An
+ * author filter on a database with neither author column is dropped from
+ * History's list (old links still load), but a purge must not run without
+ * it: it would delete runs the filter was meant to leave out.
+ */
+export function filtersUnappliable(db: HistoryDb, filters: HistoryFilters): string | null {
+  const caps = historyCapabilities(db);
+  if (filters.author && !caps.author && !caps.authorKind) {
+    return "This history.db does not record who ran a command, so it cannot be purged by author. Remove the author filter.";
+  }
+  return null;
+}
+
+/**
  * Whether `filters` narrows anything this history.db can apply: the test a
  * purge must pass. An author filter where neither author column exists, and
  * an upper bound past every storable timestamp, are dropped by historyWhere
@@ -530,9 +585,16 @@ export function describeFilters(filters: HistoryFilters): string {
   if (filters.cwdPrefix) parts.push(`in ${filters.cwdPrefix}`);
   if (filters.session) parts.push(`in session ${filters.session.slice(0, 8)}…`);
   if (filters.author) parts.push(filters.author === "agent" ? "by agents" : "by people");
-  const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+  // In the zone the page sent: the bounds are its local midnights, and a
+  // UTC date would name the day before east of Greenwich. Without one, the
+  // instant itself.
+  const clock = filters.timeZone ? new ZoneClock(filters.timeZone) : null;
+  const day = (ms: number) => (clock ? clock.parts(ms).date : new Date(ms).toISOString());
   if (filters.from !== undefined) parts.push(`from ${day(filters.from)}`);
-  if (filters.to !== undefined) parts.push(`before ${day(filters.to)}`);
+  // `to` is exclusive: the last day included is the one before it.
+  if (filters.to !== undefined) parts.push(clock ? `through ${day(filters.to - 1)}` : `before ${day(filters.to)}`);
+  // The zone once, on the last date named.
+  if (clock && (filters.from !== undefined || filters.to !== undefined)) parts[parts.length - 1] += ` (${filters.timeZone})`;
   if (filters.weekday !== undefined) parts.push(`on ${["Sundays", "Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays"][filters.weekday]}`);
   if (filters.hour !== undefined) parts.push(`at ${String(filters.hour).padStart(2, "0")}:00–${String(filters.hour).padStart(2, "0")}:59`);
   return parts.join(", ");

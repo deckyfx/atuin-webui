@@ -171,8 +171,11 @@ export function filtersToApi(filters: HistoryFilterState, bounds: { from?: numbe
   if (words.length > 0) params.words = words.join(",");
   if (filters.hour) params.hour = filters.hour;
   if (filters.weekday) params.weekday = filters.weekday;
-  // The zone the hour and weekday are meant in: this browser's, as Insights'.
-  if (filters.hour || filters.weekday) params.tz = browserTimeZone();
+  // The zone the hour and weekday are meant in (this browser's, as the
+  // Overview's), and that dates are named in where a purge describes them.
+  if (filters.hour || filters.weekday || params.from !== undefined || params.to !== undefined) {
+    params.tz = browserTimeZone();
+  }
   return params;
 }
 

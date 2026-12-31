@@ -8,7 +8,9 @@ import { isValidTimeZone } from "../lib/zone-clock";
  * list shows and what a purge of it reaches are read the same way.
  */
 export const historyFiltersSchema = t.Object({
-  search: t.Optional(t.String({ maxLength: 4096 })),
+  // As long as a stored command can be: the Overview links to a command by
+  // its exact text.
+  search: t.Optional(t.String({ maxLength: 1_000_000 })),
   match: t.Optional(t.Union([t.Literal("prefix"), t.Literal("contains"), t.Literal("suffix"), t.Literal("exact")])),
   hostname: t.Optional(t.String({ maxLength: 512 })),
   // t.Numeric coerces and *validates*: as t.String() these reached

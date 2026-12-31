@@ -660,7 +660,11 @@ describe("a purge of History's filters", () => {
     restore.push(spyOn(HistoryStore, "filterCandidates").mockReturnValue(["make test", "make lint"]));
     const guardRule = sql`exit not in (0, -1)`;
     const condition = spyOn(HistoryStore, "filterCondition").mockReturnValue(guardRule);
-    restore.push(condition, spyOn(HistoryStore, "filtersApply").mockReturnValue(true));
+    restore.push(
+      condition,
+      spyOn(HistoryStore, "filtersApply").mockReturnValue(true),
+      spyOn(HistoryStore, "filtersUnappliable").mockReturnValue(null)
+    );
     const run = deleting();
     const jobs = new PurgeJobs();
     const started = jobs.start({ kind: "filter", filters }, "owner");
@@ -680,8 +684,15 @@ describe("a purge of History's filters", () => {
     restore.push(spyOn(HistoryStore, "filterCandidates").mockReturnValue([]));
     const applies = spyOn(HistoryStore, "filtersApply").mockImplementation((f) => Boolean(f.words?.length || f.search));
     restore.push(applies);
+    const unappliable = spyOn(HistoryStore, "filtersUnappliable").mockImplementation((f) => (f.author ? "no author column" : null));
+    restore.push(unappliable);
     const jobs = new PurgeJobs();
     expect(jobs.start({ kind: "filter", filters: {} }, "owner")).toMatchObject({ ok: false, status: 422 });
+    expect(jobs.start({ kind: "filter", filters: { status: "failed", author: "human" } }, "owner")).toMatchObject({
+      ok: false,
+      status: 422,
+      message: "no author column",
+    });
     listing(["a"]);
     deleting(() => false, 30);
     jobs.start({ kind: "category", category: "agent-run" }, "owner");

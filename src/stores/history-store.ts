@@ -1,7 +1,7 @@
 import { and, desc, isNull, sql, count, type SQL } from "drizzle-orm";
 import { getHistoryDb, readClientMeta } from "../db/history";
 import { clientHistory } from "../db/history-schema";
-import { filterCandidates, filterCondition, filterPreview, filtersApply, searchHistory, sessionContext } from "./history-query";
+import { MACHINE, filterCandidates, filterCondition, filterPreview, filtersApply, filtersUnappliable, searchHistory, sessionContext } from "./history-query";
 import type { FilterPreview, HistoryFilters, HistoryListPage, HistoryQuery, SessionContext } from "./history-query";
 import { envConfig } from "../env-config";
 import { categoriesFor, type ResolvedCategory } from "../lib/categories";
@@ -81,18 +81,7 @@ export class HistoryStore {
    * therefore overstates the machine count. The dashboard itself never adds a
    * host: it runs under the client's existing host_id.
    */
-  private static machineExpr = sql<string>`(
-    with h(name) as (
-      select case when instr(${clientHistory.hostname}, ':') > 0
-                  then substr(${clientHistory.hostname}, 1, instr(${clientHistory.hostname}, ':') - 1)
-                  else ${clientHistory.hostname} end
-    )
-    -- Only a *terminal* .local: replace() would also strip it from the middle
-    -- of a name like "my.local.box", merging two genuinely distinct machines.
-    select case when name like '%.local' then substr(name, 1, length(name) - 6)
-                else name end
-    from h
-  )`;
+  private static machineExpr = MACHINE;
 
   /**
    * Paginated, filtered history listing.
@@ -471,6 +460,11 @@ export class HistoryStore {
   /** Whether `filters` narrows anything this history.db can apply: a purge needs it to. */
   static filtersApply(filters: HistoryFilters, db: HistoryDb = getHistoryDb()): boolean {
     return filtersApply(db, filters);
+  }
+
+  /** Why `filters` cannot be applied as asked to this history.db, or null: a purge must be refused then. */
+  static filtersUnappliable(filters: HistoryFilters, db: HistoryDb = getHistoryDb()): string | null {
+    return filtersUnappliable(db, filters);
   }
 
   /** `filters` as a condition on a row, with its local time worked out: a purge's per-copy rule. */
