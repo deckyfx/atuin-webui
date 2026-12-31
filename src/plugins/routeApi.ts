@@ -873,7 +873,6 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   )
   .get("/history/hosts", async () => await HistoryStore.byHost())
   .get("/history/verbs", async () => await HistoryStore.topVerbs(20))
-  .get("/history/activity", async () => await HistoryStore.activity(30))
 
   // ─── Client: batch mutations ────────────────────────────────────────────
   .post(

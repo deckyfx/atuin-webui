@@ -502,26 +502,4 @@ export class HistoryStore {
       .flatMap((c) => c.remove)
       .slice(0, limit);
   }
-
-  /** Daily command counts for the trailing `days` window. */
-  static async activity(days = 30): Promise<Array<{ day: string; count: number }>> {
-    const cutoff = (Date.now() - days * 86_400_000) * 1_000_000; // ns
-    return getHistoryDb()
-      .select({
-        day: sql<string>`date(${clientHistory.timestamp} / 1000000000, 'unixepoch', 'localtime')`,
-        count: count(),
-      })
-      .from(clientHistory)
-      // Upper-bounded too: a future-dated row (clock skew on another machine)
-      // otherwise lands inside a window the UI labels "last 30 days".
-      .where(
-        and(
-          this.liveOnly(),
-          sql`${clientHistory.timestamp} >= ${cutoff}`,
-          sql`${clientHistory.timestamp} <= ${Date.now() * 1_000_000}`
-        )
-      )
-      .groupBy(sql`1`)
-      .orderBy(sql`1`);
-  }
 }

@@ -137,9 +137,10 @@ export function PruneTools({
     filtersRef.current = filters;
   }, [filters]);
   /** Bumped when filters arrive from a link: FilterPurge previews them. */
-  const [previewKey, setPreviewKey] = useState(() =>
-    Object.keys(useRouteStore.getState().route.query).length > 0 ? 1 : 0
-  );
+  const [previewKey, setPreviewKey] = useState(() => {
+    const { route } = useRouteStore.getState();
+    return route.rest[0] === "custom" && Object.keys(route.query).length > 0 ? 1 : 0;
+  });
   useEffect(() => {
     if (routeQuery === null) return;
     if (queryString(filtersToQuery(filtersRef.current)) === queryString(routeQuery)) return;
@@ -147,7 +148,10 @@ export function PruneTools({
     setPreviewKey((k) => k + 1);
   }, [routeQuery]);
   useEffect(() => {
-    const t = setTimeout(() => replaceQuery(filtersToQuery({ ...filters, sort: "time" })), 300);
+    const t = setTimeout(() => {
+      // Only onto this tab's own address, never another tab's.
+      if (useRouteStore.getState().route.rest[0] === "custom") replaceQuery(filtersToQuery({ ...filters, sort: "time" }));
+    }, 300);
     return () => clearTimeout(t);
   }, [filters, replaceQuery]);
   const setFilter = <K extends keyof HistoryFilterState>(key: K, value: HistoryFilterState[K]) =>

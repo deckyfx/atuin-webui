@@ -6,7 +6,6 @@ import { ToastStack } from "./components/ToastStack";
 import { SetupGate } from "./components/SetupGate";
 import { DashboardPage } from "./pages/DashboardPage";
 import { AnalysisPage } from "./pages/AnalysisPage";
-import { InsightsPage } from "./pages/InsightsPage";
 import { HistoryPage } from "./pages/HistoryPage";
 import { SecretsPage } from "./pages/SecretsPage";
 import { AuditPage } from "./pages/AuditPage";
@@ -34,7 +33,6 @@ function App() {
   const pages: Record<Section, React.ReactNode> = {
     overview: <DashboardPage />,
     analysis: <AnalysisPage />,
-    insights: <InsightsPage />,
     history: <HistoryPage />,
     secrets: <SecretsPage />,
     audit: <AuditPage />,

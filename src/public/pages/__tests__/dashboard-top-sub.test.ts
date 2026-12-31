@@ -8,21 +8,21 @@ import { topCommandsSub } from "../DashboardPage";
  */
 describe("most-run commands subtitle", () => {
   test("neutral while loading or after a failed request", () => {
-    expect(topCommandsSub(null)).toBe("Normalised like `atuin stats`");
+    expect(topCommandsSub(null)).toBe("All time, normalised like `atuin stats`");
   });
 
   test("names the source once the response says it", () => {
     expect(topCommandsSub({ source: "config", invalidKeys: [] })).toBe(
-      "Normalised like `atuin stats`, using your [stats] config"
+      "All time, normalised like `atuin stats`, using your [stats] config"
     );
     expect(topCommandsSub({ source: "defaults", invalidKeys: [] })).toBe(
-      "Normalised like `atuin stats`, with its default [stats] settings"
+      "All time, normalised like `atuin stats`, with its default [stats] settings"
     );
   });
 
   test("lists ignored keys", () => {
     expect(topCommandsSub({ source: "config", invalidKeys: ["foo", "bar"] })).toBe(
-      "Normalised like `atuin stats`, using your [stats] config (ignored: foo, bar)"
+      "All time, normalised like `atuin stats`, using your [stats] config (ignored: foo, bar)"
     );
   });
 });

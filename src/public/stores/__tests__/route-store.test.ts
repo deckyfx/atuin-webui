@@ -12,6 +12,10 @@ describe("parseHash", () => {
     expect(parseHash("#/prune")).toEqual({ section: "analysis", rest: ["custom"], query: {} });
   });
 
+  test("sends the old Insights link to the Overview, which holds it now", () => {
+    expect(parseHash("#insights")).toEqual({ section: "overview", rest: [], query: {} });
+  });
+
   test("falls back to the overview for anything unknown", () => {
     expect(parseHash("#nowhere")).toEqual({ section: "overview", rest: [], query: {} });
     expect(parseHash("")).toEqual({ section: "overview", rest: [], query: {} });
