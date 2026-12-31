@@ -1,6 +1,6 @@
 # atuin-webui
 
-<img alt="The Overview page: totals, daily activity, most-run commands, an hour × weekday heatmap and a per-machine breakdown" src="https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/overview.webp" width="100%">
+<img alt="The Overview page: totals, daily activity, most-run commands, an hour × weekday heatmap and a per-machine breakdown" src="https://raw.githubusercontent.com/deckyfx/atuin-webui/main/showcases/overview.webp" width="100%">
 
 A web dashboard for [Atuin](https://atuin.sh) shell history and its self-hosted
 sync server.
@@ -26,17 +26,17 @@ deleting from the terminal.
 
 | | |
 |---|---|
-| ![History filtered to commands starting with "git"](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/history.webp) | ![Cleanup › Groups: history composition by category, each with a purge](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/analysis.webp) |
+| ![History filtered to commands starting with "git"](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/showcases/history.webp) | ![Cleanup › Groups: history composition by category, each with a purge](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/showcases/analysis.webp) |
 | **History** with filters | **Cleanup › Groups** |
-| ![Cleanup › Thresholds: long commands, chained commands and near-duplicates at a cut-off](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/thresholds.webp) | ![Cleanup › Custom: a purge of every failed run, previewed](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/custom-purge.webp) |
+| ![Cleanup › Thresholds: long commands, chained commands and near-duplicates at a cut-off](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/showcases/thresholds.webp) | ![Cleanup › Custom: a purge of every failed run, previewed](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/showcases/custom-purge.webp) |
 | **Cleanup › Thresholds** | **Cleanup › Custom**: purge by History's filters |
-| ![Secrets: commands holding a credential, masked](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/secrets.webp) | ![Doctor: every check passing](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/doctor.webp) |
+| ![Secrets: commands holding a credential, masked](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/showcases/secrets.webp) | ![Doctor: every check passing](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/showcases/doctor.webp) |
 | **Secrets** | **Doctor** |
-| ![Users: sync-server accounts with session and record counts](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/users.webp) | ![Activity: records synced per day](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/activity.webp) |
+| ![Users: sync-server accounts with session and record counts](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/showcases/users.webp) | ![Activity: records synced per day](https://raw.githubusercontent.com/deckyfx/atuin-webui/main/showcases/activity.webp) |
 | **Users** | **Activity** |
 
 <p>
-  <img alt="On a phone the navigation moves into a drawer" src="https://raw.githubusercontent.com/deckyfx/atuin-webui/main/docs/images/mobile-nav.webp" width="220" align="right">
+  <img alt="On a phone the navigation moves into a drawer" src="https://raw.githubusercontent.com/deckyfx/atuin-webui/main/showcases/mobile-nav.webp" width="220" align="right">
 </p>
 
 Light and dark themes follow the OS, with a toggle to pin either. On small
@@ -211,7 +211,7 @@ version: bump it on `main` and CI publishes the image and binaries (see
 ### Regenerating the screenshots
 
 ```bash
-bun run screenshots              # every image in docs/images/
+bun run screenshots              # every image in showcases/
 bun run screenshots history      # only shots whose name contains "history"
 ```
 

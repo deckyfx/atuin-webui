@@ -1,7 +1,7 @@
 /**
  * Regenerates the README screenshots from synthetic data.
  *
- *   bun run screenshots            # all shots into docs/images/
+ *   bun run screenshots            # all shots into showcases/
  *   bun run screenshots overview   # only shots whose name contains "overview"
  *
  * 1. Seeds a fictional dataset (scripts/demo/seed.ts) into a scratch directory.
@@ -9,7 +9,7 @@
  *    client data, client config, dashboard state, server database -- inside
  *    that directory, and no .env file loaded.
  * 3. Signs in with the URL the server prints, drives headless Chromium through
- *    each page, and writes WebP images to docs/images/.
+ *    each page, and writes WebP images to showcases/.
  * 4. Stops the server and deletes the scratch directory, whatever happened.
  *
  * Real history is never touched: the child process gets a hand-built
@@ -34,7 +34,7 @@ import { join, resolve } from "node:path";
 import { seedDemo } from "./demo/seed";
 
 const REPO = resolve(import.meta.dir, "..");
-const OUT_DIR = join(REPO, "docs", "images");
+const OUT_DIR = join(REPO, "showcases");
 
 /**
  * A fixed name, not mkdtemp: the Doctor page prints these paths, and a random
