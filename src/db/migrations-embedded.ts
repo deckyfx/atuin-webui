@@ -8,6 +8,7 @@ import m0003AccountLogin from "../../drizzle/0003_account_login.sql" with { type
 import m0004ProfileApiKeys from "../../drizzle/0004_profile_api_keys.sql" with { type: "text" };
 import m0005ProfileOwner from "../../drizzle/0005_profile_owner.sql" with { type: "text" };
 import m0006OidcLinks from "../../drizzle/0006_oidc_links.sql" with { type: "text" };
+import m0007OidcOnly from "../../drizzle/0007_oidc_only.sql" with { type: "text" };
 
 const files: Record<string, string> = {
   "0000_smart_bloodaxe.sql": m0000SmartBloodaxe,
@@ -17,6 +18,7 @@ const files: Record<string, string> = {
   "0004_profile_api_keys.sql": m0004ProfileApiKeys,
   "0005_profile_owner.sql": m0005ProfileOwner,
   "0006_oidc_links.sql": m0006OidcLinks,
+  "0007_oidc_only.sql": m0007OidcOnly,
 };
 
 export const embeddedMigrations = {

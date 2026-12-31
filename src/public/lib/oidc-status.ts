@@ -17,6 +17,8 @@ export interface OidcStatus {
     current: boolean;
     createdAt: number;
     lastUsedAt: number | null;
+    /** Password sign-in is off: only this identity signs in. */
+    oidcOnly: boolean;
   } | null;
 }
 

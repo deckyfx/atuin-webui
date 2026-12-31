@@ -52,6 +52,11 @@ export class OidcLinkStore {
     getAppDb().update(oidcLinks).set({ lastUsedAt: now }).where(eq(oidcLinks.id, id)).run();
   }
 
+  /** Turns password sign-in off (only link `id` signs in) or back on. */
+  static setOidcOnly(id: number, on: boolean): void {
+    getAppDb().update(oidcLinks).set({ oidcOnly: on }).where(eq(oidcLinks.id, id)).run();
+  }
+
   /** Removes the link. False when there was none. */
   static unlink(): boolean {
     return getAppDb().delete(oidcLinks).returning({ id: oidcLinks.id }).all().length > 0;

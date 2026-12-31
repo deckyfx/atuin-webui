@@ -132,7 +132,12 @@ curl -H "Authorization: Bearer adk_…" https://<dashboard>/api/history?search=d
 
 Sign-in works at every address whose callback is registered at the provider.
 To allow only some addresses, list them in `PUBLIC_URL`; set it too behind a
-proxy that rewrites the `Host` header. The atuin password keeps working.
+proxy that rewrites the `Host` header.
+
+Once the linked identity has signed in, **Settings › Authentication → Sign in
+only with OIDC** can drop the username and password form. The setup token
+(`/auth?token=…`) still opens the dashboard if the provider is down; unlinking
+or turning OIDC off brings the password back.
 
 ## Run the binary
 

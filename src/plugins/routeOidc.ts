@@ -15,6 +15,7 @@ import {
 } from "../services/oidc-flows";
 import { AuditStore } from "../stores/audit-store";
 import { OidcLinkStore } from "../stores/oidc-link-store";
+import type { OidcLinkRow } from "../db/app-schema";
 
 /** Where the provider sends the browser back: the origin the sign-in started at plus this. */
 export const CALLBACK_PATH = "/auth/oidc/callback";
@@ -65,17 +66,34 @@ const MAX_EXCHANGES = 16;
 let exchanges = 0;
 
 /**
- * The button the sign-in screen offers, or null: only while OIDC is on and
- * the owner has linked an identity, so there is never a button that can only
- * fail.
+ * The link that signs the owner in now, or null: OIDC is on, and the current
+ * owner linked an identity at the configured issuer.
  */
-export function oidcSignInOffer(owner: string | null): { buttonText: string } | null {
+export function liveOidcLink(owner: string | null): OidcLinkRow | null {
   const settings = envConfig.OIDC;
   if (!settings || !owner) return null;
   const link = OidcLinkStore.get();
-  return link && link.issuer === settings.issuer && sameAccount(link.owner, owner)
-    ? { buttonText: settings.buttonText }
-    : null;
+  return link && link.issuer === settings.issuer && sameAccount(link.owner, owner) ? link : null;
+}
+
+/**
+ * The button the sign-in screen offers, or null: only while OIDC is on and
+ * the owner has linked an identity, so there is never a button that can only
+ * fail. `only` when the owner turned password sign-in off.
+ */
+export function oidcSignInOffer(owner: string | null): { buttonText: string; only: boolean } | null {
+  const link = liveOidcLink(owner);
+  return link ? { buttonText: envConfig.OIDC!.buttonText, only: link.oidcOnly } : null;
+}
+
+/**
+ * Whether the atuin password signs in no more: the owner turned it off, and
+ * the identity that replaces it still signs in. Turning OIDC off, a change of
+ * issuer, or unlinking brings the password back, so the switch never outlives
+ * the way in it relies on.
+ */
+export function passwordSignInOff(owner: string | null): boolean {
+  return liveOidcLink(owner)?.oidcOnly === true;
 }
 
 /**
@@ -465,6 +483,7 @@ export async function oidcStatus() {
           current: current.issuer === settings?.issuer,
           createdAt: current.createdAt,
           lastUsedAt: current.lastUsedAt,
+          oidcOnly: current.oidcOnly,
         }
       : null,
   };

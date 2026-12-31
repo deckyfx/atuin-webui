@@ -20,6 +20,8 @@ export function ConfirmDialog({
   busyLabel = "Starting…",
   busy = false,
   error,
+  footnote = "Deletions sync to every machine on this account. There is no undo.",
+  confirmIcon = <Trash2 size={14} aria-hidden="true" />,
   onConfirm,
   onClose,
 }: {
@@ -35,6 +37,10 @@ export function ConfirmDialog({
   busy?: boolean;
   /** Why the confirmed request failed, shown in the dialog. */
   error?: string | null;
+  /** The warning under the scope; a purge's by default, null for none. */
+  footnote?: React.ReactNode;
+  /** The confirm button's icon; a bin by default. */
+  confirmIcon?: React.ReactNode;
   onConfirm: () => void;
   onClose: () => void;
 }) {
@@ -85,9 +91,7 @@ export function ConfirmDialog({
         </header>
         <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-5 py-4 text-sm text-ink-muted">
           {children}
-          <p className="text-xs text-danger">
-            Deletions sync to every machine on this account. There is no undo.
-          </p>
+          {footnote && <p className="text-xs text-danger">{footnote}</p>}
           {error && (
             <p role="alert" className="rounded-lg border border-danger/40 bg-danger-soft px-3 py-2 text-xs text-danger">
               {error}
@@ -110,7 +114,7 @@ export function ConfirmDialog({
             disabled={busy}
             className="inline-flex items-center gap-1.5 rounded-lg bg-danger px-4 py-2 text-sm font-medium text-surface disabled:opacity-50"
           >
-            <Trash2 size={14} aria-hidden="true" />
+            {confirmIcon}
             {busy ? busyLabel : confirmLabel}
           </button>
         </footer>

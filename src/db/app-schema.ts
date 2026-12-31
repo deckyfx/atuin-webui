@@ -207,6 +207,12 @@ export const oidcLinks = sqliteTable(
     /** Epoch milliseconds, like the one below. */
     createdAt: integer("created_at").notNull(),
     lastUsedAt: integer("last_used_at"),
+    /**
+     * The owner turned password sign-in off: only this identity signs in.
+     * Kept on the link, so unlinking or linking another identity turns the
+     * password back on.
+     */
+    oidcOnly: integer("oidc_only", { mode: "boolean" }).notNull().default(false),
   },
   (table) => [uniqueIndex("idx_oidc_links_identity").on(table.issuer, table.subject)]
 );

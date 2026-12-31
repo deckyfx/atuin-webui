@@ -1,8 +1,11 @@
-import React, { useState } from "react";
-import { LockKeyhole, Copy, Check, UserRound } from "lucide-react";
+import React, { useId, useState } from "react";
+import { LockKeyhole, Copy, Check, UserRound, KeyRound } from "lucide-react";
 import { Card, Skeleton } from "../components/Card";
+import { ConfirmDialog } from "../components/ConfirmDialog";
+import { errorMessage, putJson } from "../lib/http";
 import { shownCallbackUrls, startsHere, useOidcStatus, type OidcStatus } from "../lib/oidc-status";
 import { toHash } from "../stores/route-store";
+import { useToastStore } from "../stores/toast-store";
 
 const labelClass = "block text-xs uppercase tracking-wider text-ink-subtle mb-1.5";
 
@@ -115,15 +118,143 @@ function OidcSettings({ status }: { status: OidcStatus }) {
   );
 }
 
+/**
+ * OIDC only: password sign-in off, so the linked identity is the one way in
+ * (the setup token aside). Turning it on asks for the atuin password in a
+ * dialog, and only once that identity has signed in; turning it off does not,
+ * so it never stands between the owner and the password.
+ */
+function OidcOnly({ status, reload }: { status: OidcStatus; reload: () => Promise<void> }) {
+  const push = useToastStore((s) => s.push);
+  const id = useId();
+  const [asking, setAsking] = useState(false);
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const link = status.link!;
+  const who = link.label ?? "the linked identity";
+
+  async function change(on: boolean) {
+    setBusy(true);
+    setError(null);
+    try {
+      await putJson("/api/oidc/only", on ? { on, password } : { on });
+      push("success", on ? "Password sign-in is off." : "Password sign-in is back on.");
+      setAsking(false);
+      setPassword("");
+      await reload();
+    } catch (err) {
+      const message = errorMessage(err, "Could not change it.");
+      if (on) setError(message);
+      else push("error", message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (link.oidcOnly) {
+    return (
+      <div className="space-y-3 text-xs text-ink-muted">
+        <p>
+          On. Only <span className="text-ink">{who}</span> signs in; the sign-in screen has no password form. The
+          atuin password still confirms sensitive steps, such as showing the atuin key.
+        </p>
+        <p>
+          If the provider is down, open the dashboard with the setup token and turn this off. Unlinking the
+          identity, or turning OIDC off, brings the password back too.
+        </p>
+        <button
+          type="button"
+          onClick={() => void change(false)}
+          disabled={busy}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-xs text-ink-muted hover:text-ink hover:bg-hover disabled:opacity-40"
+        >
+          <KeyRound size={13} aria-hidden="true" />
+          {busy ? "Allowing…" : "Allow the atuin password again"}
+        </button>
+      </div>
+    );
+  }
+
+  const tried = link.lastUsedAt !== null;
+  return (
+    <div className="space-y-3 text-xs text-ink-muted">
+      <p>
+        Off. Turn it on and only <span className="text-ink">{who}</span> signs in: the username and password form
+        leaves the sign-in screen.
+      </p>
+      {!tried && (
+        <p role="note" className="text-warn">
+          Sign in with "{status.buttonText}" once first, so you know it works before the password goes.
+        </p>
+      )}
+      <button
+        type="button"
+        onClick={() => {
+          setError(null);
+          setAsking(true);
+        }}
+        disabled={!tried}
+        className="inline-flex items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-xs text-ink-muted hover:text-ink hover:bg-hover disabled:opacity-40"
+      >
+        <LockKeyhole size={13} aria-hidden="true" />
+        Sign in only with OIDC…
+      </button>
+      <ConfirmDialog
+        open={asking}
+        title="Sign in only with OIDC"
+        confirmLabel="Turn password sign-in off"
+        busyLabel="Turning off…"
+        busy={busy}
+        error={error}
+        footnote={null}
+        confirmIcon={<LockKeyhole size={14} aria-hidden="true" />}
+        onConfirm={() => void change(true)}
+        onClose={() => {
+          setAsking(false);
+          setPassword("");
+        }}
+      >
+        <p>
+          The sign-in screen will offer only "{status.buttonText}" for {who}. If the provider is down, the setup
+          token still opens the dashboard, and you can turn this off there.
+        </p>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!busy) void change(true);
+          }}
+        >
+          <label htmlFor={`${id}-password`} className={labelClass}>
+            atuin password
+          </label>
+          <input
+            id={`${id}-password`}
+            name="password"
+            type="password"
+            autoComplete="current-password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            className="w-full bg-surface border border-line rounded-lg px-3 py-2 text-sm text-ink"
+          />
+        </form>
+      </ConfirmDialog>
+    </div>
+  );
+}
+
 /** Settings › Authentication: how one signs in to the dashboard. */
 function AuthenticationSettings() {
-  const [status] = useOidcStatus();
+  const [status, reload] = useOidcStatus();
+  const live = typeof status === "object" && status.enabled && status.link?.current === true ? status : null;
+  const passwordOff = live?.link?.oidcOnly === true;
   return (
     <>
-      <Card title="atuin password" sub="Always on">
+      <Card title="atuin password" sub={passwordOff ? "Off for sign-in" : "On"}>
         <p className="text-xs text-ink-muted">
-          The owner's atuin username and password, checked by the sync server and never stored. It keeps working
-          whatever else is set up here, so no other sign-in method can lock you out.
+          {passwordOff
+            ? "The owner's atuin password no longer signs in: Sign in only with OIDC is on. It still confirms sensitive steps, checked by the sync server and never stored."
+            : "The owner's atuin username and password, checked by the sync server and never stored."}
         </p>
       </Card>
       <Card title="Sign-in with OIDC" sub="Pocket ID or another OpenID Connect provider">
@@ -135,6 +266,11 @@ function AuthenticationSettings() {
           <OidcSettings status={status} />
         )}
       </Card>
+      {live && (
+        <Card title="Sign in only with OIDC" sub="Drop the username and password">
+          <OidcOnly status={live} reload={reload} />
+        </Card>
+      )}
     </>
   );
 }

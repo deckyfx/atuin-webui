@@ -142,7 +142,7 @@ describe("linking", () => {
     expect(OidcLinkStore.get()).toMatchObject({ owner: "alice", issuer: idp.issuer, subject: "pocket-user-1" });
 
     const session = (await (await call("GET", "/api/session")).json()) as { oidc: unknown };
-    expect(session.oidc).toEqual({ buttonText: "Login with OIDC" });
+    expect(session.oidc).toEqual({ buttonText: "Login with OIDC", only: false });
     const audit = getAppDb().select().from(pruneAudit).all();
     expect(audit).toMatchObject([{ action: "oidc-link", actor: "owner", status: "succeeded" }]);
   });
@@ -378,6 +378,82 @@ describe("GET /api/oidc", () => {
     await link(await signedIn());
     expect(await (await call("GET", "/api/session")).json()).toMatchObject({
       oidc: { buttonText: "Sign in with Pocket ID" },
+    });
+  });
+});
+
+describe("Sign in only with OIDC", () => {
+  const passwordLogin = () =>
+    call("POST", "/api/session/login", {}, { username: "alice", password: "correct horse" });
+  const setOnly = (jar: Record<string, string>, body: { on: boolean; password?: string }) =>
+    call("PUT", "/api/oidc/only", { cookie: cookieHeader(jar) }, body);
+
+  /** Signed in, linked, and signed in once with the identity: ready to turn it on. */
+  async function ready(): Promise<Record<string, string>> {
+    const jar = await signedIn();
+    await link(jar);
+    expect((await oidcSignIn()).status).toBe(200);
+    return jar;
+  }
+
+  test("turns on only after one OIDC sign-in, and with the atuin password", async () => {
+    const jar = await signedIn();
+    await link(jar);
+    const untried = await setOnly(jar, { on: true, password: "correct horse" });
+    expect(untried.status).toBe(409);
+    expect(((await untried.json()) as { message: string }).message).toContain("once first");
+
+    expect((await oidcSignIn()).status).toBe(200);
+    expect((await setOnly(jar, { on: true })).status).toBe(403);
+    expect((await setOnly(jar, { on: true, password: "wrong" })).status).toBe(403);
+    expect(OidcLinkStore.get()?.oidcOnly).toBe(false);
+    expect((await setOnly(jar, { on: true, password: "correct horse" })).status).toBe(200);
+    expect(OidcLinkStore.get()?.oidcOnly).toBe(true);
+  });
+
+  test("refuses the password sign-in, keeps OIDC, and says so on the sign-in screen", async () => {
+    const jar = await ready();
+    await setOnly(jar, { on: true, password: "correct horse" });
+    const refused = await passwordLogin();
+    expect(refused.status).toBe(403);
+    expect(cookies(refused).atuin_dashboard_session).toBeUndefined();
+    expect(await (await call("GET", "/api/session")).json()).toMatchObject({ oidc: { only: true } });
+    expect((await oidcSignIn()).status).toBe(200);
+    // The session already signed in keeps working.
+    expect((await call("GET", "/api/oidc", { cookie: cookieHeader(jar) })).status).toBe(200);
+  });
+
+  test("turns off without a password, with the setup token too", async () => {
+    const jar = await ready();
+    await setOnly(jar, { on: true, password: "correct horse" });
+    const off = await call("PUT", "/api/oidc/only", { "x-dashboard-token": apiToken() }, { on: false });
+    expect(off.status).toBe(200);
+    expect((await passwordLogin()).status).toBe(200);
+    // Turning it on is for a browser with the password, not the token.
+    const on = await call("PUT", "/api/oidc/only", { "x-dashboard-token": apiToken() }, { on: true, password: "correct horse" });
+    expect(on.status).toBe(403);
+  });
+
+  test("lets the password back in once unlinked, or once OIDC is off", async () => {
+    const jar = await ready();
+    await setOnly(jar, { on: true, password: "correct horse" });
+    delete Bun.env.OIDC_ENABLED;
+    expect((await passwordLogin()).status).toBe(200);
+    Bun.env.OIDC_ENABLED = "1";
+    expect((await passwordLogin()).status).toBe(403);
+    expect((await call("DELETE", "/api/oidc/link", { cookie: cookieHeader(jar) })).status).toBe(200);
+    expect((await passwordLogin()).status).toBe(200);
+  });
+
+  test("is not for an API key, and reports the switch in the status", async () => {
+    const jar = await ready();
+    const key = await call("POST", "/api/keys", { cookie: cookieHeader(jar) }, { name: "agent" });
+    const { key: secret } = (await key.json()) as { key: string };
+    const withKey = await call("PUT", "/api/oidc/only", { authorization: `Bearer ${secret}` }, { on: false });
+    expect(withKey.status).toBe(403);
+    await setOnly(jar, { on: true, password: "correct horse" });
+    expect(await (await call("GET", "/api/oidc", { cookie: cookieHeader(jar) })).json()).toMatchObject({
+      link: { oidcOnly: true },
     });
   });
 });

@@ -576,8 +576,8 @@ function AtuinKey() {
  * here (the provider's settings are under Settings › Authentication).
  *
  * Linking asks for the atuin password, then leaves for the provider and comes
- * back here. Unlinking takes no password: the atuin password always still
- * signs in, so it can never lock the owner out.
+ * back here. Unlinking takes no password: it also turns Sign in only with
+ * OIDC off, so the atuin password signs in again and nobody is locked out.
  */
 function OidcLink({ status, reload }: { status: OidcStatus; reload: () => Promise<void> }) {
   const [prompting, setPrompting] = useState(false);
@@ -734,7 +734,8 @@ function OidcLink({ status, reload }: { status: OidcStatus; reload: () => Promis
             (confirmingUnlink ? (
               <span role="group" aria-label="Confirm unlinking" className="inline-flex items-center gap-2">
                 <span className="text-xs text-ink-muted">
-                  Unlink {link.label ?? "this identity"}? The button leaves the sign-in screen.
+                  Unlink {link.label ?? "this identity"}? The button leaves the sign-in screen
+                  {link.oidcOnly ? " and the password form comes back." : "."}
                 </span>
                 <button
                   type="button"
