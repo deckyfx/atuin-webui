@@ -328,6 +328,7 @@ describe("what a purge of the filters removes and keeps", () => {
       rows: 3,
       commands: 1,
       removableRows: 2,
+      removableUnknown: 0,
       kept: 1,
       keptRows: 1,
       sample: [{ command: "make lint", copies: 2 }],

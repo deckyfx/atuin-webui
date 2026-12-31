@@ -418,6 +418,8 @@ export interface FilterPreview {
   commands: number;
   /** Their runs. */
   removableRows: number;
+  /** Of those runs, the ones with no recorded exit (-1): imported history, or a command still running. */
+  removableUnknown: number;
   /** Distinct commands with runs outside the filters too: kept. */
   kept: number;
   /** Of the matching runs, those of kept commands: they stay. */
@@ -430,7 +432,8 @@ export interface FilterPreview {
 
 /** Every live run of each command the filters match, and how many of them match. */
 function perCommand(where: SQL): SQL {
-  return sql`select command, count(*) as total, sum(case when ${where} then 1 else 0 end) as matched
+  return sql`select command, count(*) as total, sum(case when ${where} then 1 else 0 end) as matched,
+      sum(exit = -1) as unknown
     from history
     where deleted_at is null and command in (select command from history where ${where})
     group by command`;
@@ -440,10 +443,18 @@ function perCommand(where: SQL): SQL {
 export function filterPreview(db: HistoryDb, filters: HistoryFilters, sampleSize = 20): FilterPreview {
   const by = perCommand(filterCondition(db, filters));
   return db.transaction(() => {
-    const [t] = db.all<{ rows: number; commands: number; removableRows: number; kept: number; keptRows: number }>(sql`
+    const [t] = db.all<{
+      rows: number;
+      commands: number;
+      removableRows: number;
+      removableUnknown: number;
+      kept: number;
+      keptRows: number;
+    }>(sql`
       select coalesce(sum(matched), 0) as rows,
              coalesce(sum(matched = total), 0) as commands,
              coalesce(sum(case when matched = total then total else 0 end), 0) as removableRows,
+             coalesce(sum(case when matched = total then unknown else 0 end), 0) as removableUnknown,
              coalesce(sum(matched < total), 0) as kept,
              coalesce(sum(case when matched < total then matched else 0 end), 0) as keptRows
       from (${by})`);
@@ -457,6 +468,7 @@ export function filterPreview(db: HistoryDb, filters: HistoryFilters, sampleSize
       rows: t?.rows ?? 0,
       commands: t?.commands ?? 0,
       removableRows: t?.removableRows ?? 0,
+      removableUnknown: t?.removableUnknown ?? 0,
       kept: t?.kept ?? 0,
       keptRows: t?.keptRows ?? 0,
       sample,

@@ -11,6 +11,7 @@ import { MEASURES } from "../../lib/measures";
 import { QueuePanel, QueuedScopeNote } from "../components/QueuePanel";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { SampleList } from "../components/SampleList";
+import { OutcomeCleanup } from "../components/OutcomeCleanup";
 import { usePurgeJobStore } from "../stores/purge-job-store";
 import { toHash, useRouteStore } from "../stores/route-store";
 import { PruneTools } from "../components/PruneTools";
@@ -536,6 +537,7 @@ export function AnalysisPage() {
         </>
       ) : (
         <>
+          <OutcomeCleanup startJob={purgeJob.start} onStarted={sayIfQueued} />
           {analysis.categories.map((c) => (
             <div key={c.id} className="rounded-xl border border-line bg-raised p-5">
               <div className="flex items-start justify-between gap-4">

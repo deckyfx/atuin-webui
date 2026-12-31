@@ -127,6 +127,23 @@ export function filtersFromQuery(query: Readonly<Record<string, string>>): Histo
   };
 }
 
+/** Whether `filters` narrows anything (the sort only orders): a purge needs it to. */
+export function filtersNarrow(filters: HistoryFilterState): boolean {
+  return Boolean(
+    filters.search ||
+      filters.host ||
+      filters.session ||
+      filters.cwd ||
+      filters.fromDate ||
+      filters.toDate ||
+      filters.status ||
+      filters.author ||
+      wordList(filters.words).length ||
+      filters.hour ||
+      filters.weekday
+  );
+}
+
 /** The first words of `words`, trimmed, without blanks or repeats. */
 export function wordList(words: string): string[] {
   return [...new Set(words.split(",").map((w) => w.trim()).filter(Boolean))];
@@ -157,6 +174,14 @@ export function filtersToApi(filters: HistoryFilterState, bounds: { from?: numbe
   // The zone the hour and weekday are meant in: this browser's, as Insights'.
   if (filters.hour || filters.weekday) params.tz = browserTimeZone();
   return params;
+}
+
+/** {@link filtersToApi} for a JSON body: the numeric fields as numbers. */
+export function filtersToBody(filters: HistoryFilterState, bounds: { from?: number; to?: number }): Record<string, string | number> {
+  const numeric = new Set(["from", "to", "hour", "weekday"]);
+  return Object.fromEntries(
+    Object.entries(filtersToApi(filters, bounds)).map(([k, v]) => [k, numeric.has(k) ? Number(v) : v])
+  );
 }
 
 /** A link to History showing `filters` (the rest at their defaults). */
