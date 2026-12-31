@@ -20,6 +20,7 @@ export function ConfirmDialog({
   busyLabel = "Starting…",
   busy = false,
   error,
+  errorId,
   footnote = "Deletions sync to every machine on this account. There is no undo.",
   confirmIcon = <Trash2 size={14} aria-hidden="true" />,
   onConfirm,
@@ -37,6 +38,8 @@ export function ConfirmDialog({
   busy?: boolean;
   /** Why the confirmed request failed, shown in the dialog. */
   error?: string | null;
+  /** The error's element id, for a field in the scope to point at (aria-describedby). */
+  errorId?: string;
   /** The warning under the scope; a purge's by default, null for none. */
   footnote?: React.ReactNode;
   /** The confirm button's icon; a bin by default. */
@@ -93,7 +96,7 @@ export function ConfirmDialog({
           {children}
           {footnote && <p className="text-xs text-danger">{footnote}</p>}
           {error && (
-            <p role="alert" className="rounded-lg border border-danger/40 bg-danger-soft px-3 py-2 text-xs text-danger">
+            <p id={errorId} role="alert" className="rounded-lg border border-danger/40 bg-danger-soft px-3 py-2 text-xs text-danger">
               {error}
             </p>
           )}

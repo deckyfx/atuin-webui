@@ -207,6 +207,7 @@ function OidcOnly({ status, reload }: { status: OidcStatus; reload: () => Promis
         busyLabel="Turning off…"
         busy={busy}
         error={error}
+        errorId={`${id}-error`}
         footnote={null}
         confirmIcon={<LockKeyhole size={14} aria-hidden="true" />}
         onConfirm={() => void change(true)}
@@ -235,6 +236,8 @@ function OidcOnly({ status, reload }: { status: OidcStatus; reload: () => Promis
             autoComplete="current-password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
+            aria-invalid={error ? true : undefined}
+            aria-describedby={error ? `${id}-error` : undefined}
             className="w-full bg-surface border border-line rounded-lg px-3 py-2 text-sm text-ink"
           />
         </form>

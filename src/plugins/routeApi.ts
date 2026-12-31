@@ -1075,12 +1075,12 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       }
       // Read again after the password check: the link may have been
       // replaced or removed meanwhile, and the switch belongs to it alone.
-      if (liveOidcLink(await Account.owner())?.id !== link.id) {
+      // The write checks the id (and, turning it on, a sign-in) once more.
+      if (liveOidcLink(await Account.owner())?.id !== link.id || !OidcLinkStore.setOidcOnly(link.id, body.on)) {
         await AuditStore.complete(auditId, { succeeded: false, output: "Not changed: the link changed meanwhile." });
         set.status = 409;
         return { message: "The linked identity changed meanwhile. Reload and try again." };
       }
-      OidcLinkStore.setOidcOnly(link.id, body.on);
       await AuditStore.complete(auditId, {
         succeeded: true,
         output: body.on ? "Password sign-in turned off: OIDC only." : "Password sign-in turned back on.",

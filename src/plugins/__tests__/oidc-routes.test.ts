@@ -440,6 +440,10 @@ describe("Sign in only with OIDC", () => {
     delete Bun.env.OIDC_ENABLED;
     expect((await passwordLogin()).status).toBe(200);
     Bun.env.OIDC_ENABLED = "1";
+    // Another provider configured: the link signs nobody in, so neither does its switch.
+    Bun.env.OIDC_ISSUER = "https://id.other.example";
+    expect((await passwordLogin()).status).toBe(200);
+    Bun.env.OIDC_ISSUER = idp.issuer;
     expect((await passwordLogin()).status).toBe(403);
     expect((await call("DELETE", "/api/oidc/link", { cookie: cookieHeader(jar) })).status).toBe(200);
     expect((await passwordLogin()).status).toBe(200);
