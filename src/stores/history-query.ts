@@ -212,6 +212,20 @@ export function historyWhere(
   return and(...conds);
 }
 
+/** The last offset runs worked out, reused while the zone and span stay the same. */
+let lastRuns: { key: string; runs: Array<{ fromMs: number; offsetMs: number }> } | null = null;
+
+/**
+ * ZoneClock's offset runs over a span, remembered for the next call with the
+ * same zone and span: a purge by local hour rebuilds its condition before
+ * every command it deletes, and the span rarely moves between them.
+ */
+function offsetRunsFor(timeZone: string, lo: number, hi: number): Array<{ fromMs: number; offsetMs: number }> {
+  const key = `${timeZone}|${lo}|${hi}`;
+  if (lastRuns?.key !== key) lastRuns = { key, runs: new ZoneClock(timeZone).offsetRuns(lo, hi) };
+  return lastRuns.runs;
+}
+
 /**
  * Each row's wall-clock time in `timeZone`, as epoch milliseconds: the UTC
  * timestamp plus the zone's offset at that moment.
@@ -227,7 +241,7 @@ export function localTime(db: HistoryDb, timeZone: string): SQL {
   );
   const ms = sql`(${clientHistory.timestamp} / 1000000)`;
   if (span?.lo == null || span.hi == null) return ms;
-  const runs = new ZoneClock(timeZone).offsetRuns(span.lo, span.hi);
+  const runs = offsetRunsFor(timeZone, span.lo, span.hi);
   if (runs.length <= 1) return sql`(${ms} + ${sql.raw(String(runs[0]?.offsetMs ?? 0))})`;
   const cases = runs
     .slice(1)
