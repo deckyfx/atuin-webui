@@ -40,6 +40,25 @@ export const historyFiltersSchema = t.Object({
 export type HistoryFiltersParams = Static<typeof historyFiltersSchema>;
 
 /**
+ * The filters of a preview or purge body. Elysia's normalising drops keys a
+ * schema does not declare, even from a strict one, so a misspelt filter
+ * (`cwdPrefix` for `cwd`) would vanish and the purge reach further than asked.
+ * This variant lets unknown keys through for {@link unknownFilterKeys} to refuse.
+ */
+export const historyFiltersBodySchema = t.Object(historyFiltersSchema.properties, { additionalProperties: true });
+
+/** The keys of a filter body that no filter has, to refuse rather than ignore. */
+export function unknownFilterKeys(body: object): string[] {
+  return Object.keys(body).filter((key) => !Object.hasOwn(historyFiltersSchema.properties, key));
+}
+
+/** The 400 message for a body's unknown filter keys, or null when there are none. */
+export function unknownFiltersMessage(body: object): string | null {
+  const unknown = unknownFilterKeys(body);
+  return unknown.length === 0 ? null : `Unknown filter${unknown.length > 1 ? "s" : ""}: ${unknown.join(", ")}`;
+}
+
+/**
  * The store's filters for validated params, or why they cannot be applied:
  * an hour or weekday needs a zone the runtime knows, as Insights' do.
  */

@@ -197,10 +197,14 @@ export function historyWhere(
   const conds: SQL[] = [isNull(clientHistory.deletedAt)];
   if (filters.search) conds.push(searchCondition(filters.search, filters.match ?? "contains"));
   // A machine as the Overview and the host list name it (`laptop`), or one
-  // exact atuin hostname (`laptop:alice`, from a row's session).
+  // exact atuin hostname (`laptop:alice` or `box.local`, from a row's session).
   if (filters.hostname) {
     conds.push(
-      filters.hostname.includes(":") ? eq(clientHistory.hostname, filters.hostname) : sql`${MACHINE} = ${filters.hostname}`
+      filters.hostname.includes(":")
+        ? eq(clientHistory.hostname, filters.hostname)
+        : // The raw value too: a colon-free stored hostname (`box.local`) is
+          // its own session's hostname, and MACHINE strips its `.local`.
+          sql`(${clientHistory.hostname} = ${filters.hostname} or ${MACHINE} = ${filters.hostname})`
     );
   }
   if (filters.exit !== undefined) conds.push(eq(clientHistory.exit, filters.exit));
@@ -278,7 +282,10 @@ function offsetRunsFor(timeZone: string, lo: number, hi: number): Array<{ fromMs
  */
 export function localTime(db: HistoryDb, timeZone: string): SQL {
   const [span] = db.all<{ lo: number | null; hi: number | null }>(
-    sql`select min(timestamp) / 1000000 as lo, max(timestamp) / 1000000 as hi from history`
+    // Two scalar subqueries, not one min/max select: SQLite answers each
+    // from the timestamp index, where both in one select scan the table, and
+    // a purge by local hour builds this before every command it deletes.
+    sql`select (select min(timestamp) from history) / 1000000 as lo, (select max(timestamp) from history) / 1000000 as hi`
   );
   const ms = sql`(${clientHistory.timestamp} / 1000000)`;
   if (span?.lo == null || span.hi == null) return ms;

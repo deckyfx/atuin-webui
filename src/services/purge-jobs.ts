@@ -579,6 +579,9 @@ function resolve(spec: PurgeJobSpec): ({ ok: true } & Resolved) | StartRefusal {
       // and built afresh each time (a local hour's offsets follow the history).
       everyCopy: () => HistoryStore.filterCondition(filters),
       everyCopyBroken: "outside these filters (recorded since the purge listed it)",
+      // As the Agent-run category: atuin's own delete is held to agent copies
+      // too, so one a person types while it runs is never taken with them.
+      ...(filters.author === "agent" ? { atuinAuthor: "$all-agent" } : {}),
     };
   }
   return { ok: true, label: "Near-duplicates" };

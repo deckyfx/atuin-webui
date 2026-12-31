@@ -59,7 +59,16 @@ export function ConfirmDialog({
     <dialog
       ref={dialogRef}
       aria-labelledby={titleId}
-      onClose={onClose}
+      onClose={() => {
+        // A close the parent did not ask for while the request is out (a
+        // repeated Esc can be uncancelable, so onCancel cannot always stop
+        // it): reopen, so the outcome and any error still have a place.
+        if (open && busy) {
+          dialogRef.current?.showModal();
+          return;
+        }
+        onClose();
+      }}
       // Esc while the confirmed request is out would hide its outcome (and
       // any error) in a closed dialog: it stays open until the request ends.
       onCancel={(e) => {

@@ -677,6 +677,22 @@ describe("a purge of History's filters", () => {
     expect((options?.everyCopy as () => unknown)()).toBe(guardRule);
     expect(condition).toHaveBeenCalledWith(filters);
     expect(options?.everyCopyBroken).toContain("outside these filters");
+    // No author filter: atuin's delete is not narrowed by author.
+    expect(options?.atuinAuthor).toBeUndefined();
+  });
+
+  test("holds atuin's own delete to agent copies when the filters ask for an agent's", async () => {
+    restore.push(
+      spyOn(HistoryStore, "filterCandidates").mockReturnValue(["npm test"]),
+      spyOn(HistoryStore, "filterCondition").mockReturnValue(sql`1`),
+      spyOn(HistoryStore, "filtersApply").mockReturnValue(true),
+      spyOn(HistoryStore, "filtersUnappliable").mockReturnValue(null)
+    );
+    const run = deleting();
+    const jobs = new PurgeJobs();
+    jobs.start({ kind: "filter", filters: { author: "agent", status: "failed" } }, "owner");
+    await settled(jobs);
+    expect(run.mock.calls[0]?.[1]?.atuinAuthor).toBe("$all-agent");
   });
 
   test("refuses filters that narrow nothing, and treats the same filters as one purge", async () => {

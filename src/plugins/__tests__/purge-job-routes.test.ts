@@ -64,6 +64,18 @@ async function start(): Promise<string> {
 }
 
 describe("purge job routes", () => {
+  test("refuse a filter purge with a filter it does not know, starting nothing", async () => {
+    const started = spyOn(purgeJobs, "start");
+    restore.push(started);
+    const res = await call(
+      "/api/jobs",
+      json("POST", { kind: "filter", filters: { status: "failed", cwdPrefix: "/x", hosts: "a" } })
+    );
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { message: string }).message).toBe("Unknown filters: cwdPrefix, hosts");
+    expect(started).not.toHaveBeenCalled();
+  });
+
   test("start a purge by measure, and refuse a cut-off below its floor", async () => {
     restore.push(spyOn(HistoryStore, "measuredCandidates").mockResolvedValue(["a long one"]));
     const low = await call("/api/jobs", json("POST", { kind: "measure", measure: "length", min: 50 }));

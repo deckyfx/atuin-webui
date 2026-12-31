@@ -28,7 +28,7 @@ import { OidcLinkStore } from "../stores/oidc-link-store";
 import { APP_VERSION } from "../version";
 import { InsightsStore } from "../stores/insights-store";
 import { insightsGuard, insightsQuerySchema, topCommandsQuerySchema } from "./insights-params";
-import { historyFiltersSchema, toHistoryFilters } from "./history-params";
+import { historyFiltersBodySchema, historyFiltersSchema, toHistoryFilters, unknownFiltersMessage } from "./history-params";
 import { measureOf, refuseCutoff } from "../lib/measures";
 import { pruneByRule, pruneDuplicates, pruneVerbs } from "../services/prune-runs";
 
@@ -533,6 +533,11 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .post(
     "/history/filter-preview",
     ({ body, set }) => {
+      const unknown = unknownFiltersMessage(body.filters);
+      if (unknown) {
+        set.status = 400;
+        return { message: unknown };
+      }
       const parsed = toHistoryFilters(body.filters);
       if (!parsed.ok) {
         set.status = 400;
@@ -549,7 +554,7 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
     },
     // Wrapped, as a purge job's are: unwrapped, a body sent as { filters }
     // lost its fields to Elysia's normalising and previewed the whole history.
-    { body: t.Object({ filters: historyFiltersSchema }) }
+    { body: t.Object({ filters: historyFiltersBodySchema }) }
   )
   .post(
     "/history/preview-exact",
@@ -777,6 +782,13 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       // History's filters, read as its list reads them.
       let spec: PurgeJobSpec;
       if (body.kind === "filter") {
+        // A filter this API does not know is refused, never dropped: dropped,
+        // the purge would reach everything the rest of the filters match.
+        const unknown = unknownFiltersMessage(body.filters);
+        if (unknown) {
+          set.status = 400;
+          return { message: unknown };
+        }
         const parsed = toHistoryFilters(body.filters);
         if (!parsed.ok) {
           set.status = 400;
@@ -811,7 +823,7 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         t.Object({ kind: t.Literal("verbs"), ...verbListSchema.properties, expected: t.Optional(expectedBareSchema) }),
         t.Object({ kind: t.Literal("dedup"), expectedFingerprint: t.String({ minLength: 1 }) }),
         // What History's filters match (Cleanup's Custom tab, or History itself).
-        t.Object({ kind: t.Literal("filter"), filters: historyFiltersSchema }),
+        t.Object({ kind: t.Literal("filter"), filters: historyFiltersBodySchema }),
       ]),
     }
   )

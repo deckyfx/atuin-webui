@@ -73,6 +73,21 @@ for (const modern of [true, false]) {
       expect(await ids({ hostname: "other:someone" })).toEqual([]);
     });
 
+    test("a colon-free hostname still matches its own rows, as a session filter sends it", async () => {
+      const db2 = historyFixture(
+        [
+          { id: "m1", at: T0, command: "ls", hostname: "box.local" },
+          { id: "m2", at: T0 + 1, command: "ls", hostname: "box:me" },
+          { id: "m3", at: T0 + 2, command: "ls", hostname: "elsewhere:me" },
+        ],
+        modern
+      );
+      const q = async (hostname: string) => (await searchHistory(db2, { hostname })).rows.map((r) => r.id);
+      expect(await q("box.local")).toEqual(["m1"]);
+      // The machine name still reaches both: `.local` dropped, user dropped.
+      expect(await q("box")).toEqual(["m2", "m1"]);
+    });
+
     test("filters by session", async () => {
       expect(await ids({ session: "s2" })).toEqual(["b2", "b1"]);
     });

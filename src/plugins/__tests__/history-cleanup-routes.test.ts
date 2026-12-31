@@ -311,4 +311,22 @@ describe("/history/filter-preview reads the filters the page sends", () => {
       for (const s of [...spies, preview]) s.mockRestore();
     }
   });
+
+  test("refuses a filter it does not know rather than previewing without it", async () => {
+    const spies = [spyOn(auth, "isAuthorised").mockReturnValue(true)];
+    const preview = spyOn(HistoryStore, "filterPreview");
+    try {
+      const res = await app.handle(
+        new Request(
+          "http://localhost/api/history/filter-preview",
+          json("POST", { filters: { status: "failed", cwdPrefix: "/home/u/proj" } })
+        )
+      );
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { message: string }).message).toBe("Unknown filter: cwdPrefix");
+      expect(preview).not.toHaveBeenCalled();
+    } finally {
+      for (const s of [...spies, preview]) s.mockRestore();
+    }
+  });
 });
