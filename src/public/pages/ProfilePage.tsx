@@ -815,11 +815,18 @@ export function ProfilePage() {
       </Card>
 
       {/* Only while OIDC is on: off, there is nothing to link (Settings ›
-          Authentication says how to turn it on). */}
-      {oidc !== undefined && oidc !== "error" && oidc.enabled && (
-        <Card title="OIDC link" sub={`The identity that signs in with “${oidc.buttonText ?? "OIDC"}”`}>
-          <OidcLink status={oidc} reload={reloadOidc} />
+          Authentication says how to turn it on). A failed load shows, so the
+          link controls never vanish without a word. */}
+      {oidc === "error" ? (
+        <Card title="OIDC link">
+          <p className="text-sm text-danger">Could not load the sign-in settings. Reload to try again.</p>
         </Card>
+      ) : (
+        oidc?.enabled && (
+          <Card title="OIDC link" sub={`The identity that signs in with “${oidc.buttonText ?? "OIDC"}”`}>
+            <OidcLink status={oidc} reload={reloadOidc} />
+          </Card>
+        )
       )}
 
       <Card title="API keys" sub="For agents and scripts">
