@@ -347,7 +347,8 @@ function OidcOnly({ status, reload }: { status: OidcStatus; reload: () => Promis
     <div className="space-y-3 text-xs text-ink-muted">
       <p>
         Off. Turn it on and only <span className="text-ink">{who}</span> signs in: the username and password form
-        leaves the sign-in screen.
+        leaves the sign-in screen. It applies from the next sign-in; however you signed in now, this browser stays
+        signed in.
       </p>
       <button
         type="button"
@@ -377,8 +378,9 @@ function OidcOnly({ status, reload }: { status: OidcStatus; reload: () => Promis
         }}
       >
         <p>
-          The sign-in screen will offer only "{status.buttonText}" for {who}. If the provider is down, the setup
-          token still opens the dashboard, and you can turn this off there.
+          From your next sign-in, the sign-in screen offers only "{status.buttonText}" for {who}; this browser stays
+          signed in. If the provider is down, the setup token still opens the dashboard, and you can turn this off
+          there.
         </p>
         <form
           onSubmit={(e) => {
