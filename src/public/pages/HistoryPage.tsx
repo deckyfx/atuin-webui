@@ -129,6 +129,18 @@ function isTyping(target: EventTarget | null): boolean {
   return false;
 }
 
+/**
+ * Whether a prune rule (atuin's own search) means what History's literal
+ * search does for `search`: plain lowercase text with no spaces. atuin's
+ * prefix and full-text searches are unescaped LIKE patterns (`_`, `%`, `*`),
+ * full-text reads `!`, `^`, `$`, `'`, `|` and `r/` as operators and turns
+ * case-sensitive on an uppercase letter, and a trimmed space widens a prefix.
+ * Anything else stays out of the shortcut.
+ */
+export function pruneRuleSays(search: string): boolean {
+  return /^[a-z0-9.\-/:=@,+~]+$/.test(search);
+}
+
 /** The command with what the search matched marked. Text nodes only:
  *  a command is never parsed as markup. */
 function Highlighted({ text, query, match }: { text: string; query: string; match: SearchMatch }) {
@@ -266,6 +278,8 @@ export function HistoryPage() {
   }, [filters]);
   const [offset, setOffset] = useState(0);
   const routeQuery = useRouteStore((st) => (st.route.section === "history" ? st.route.query : null));
+  /** The pending write of the filters to the URL (below). */
+  const writeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const replaceQuery = useRouteStore((st) => st.replaceQuery);
   const [loading, setLoading] = useState(true);
   /** The entry whose session context is open, or null. */
@@ -331,6 +345,8 @@ export function HistoryPage() {
     if (routeQuery === null) return;
     const incoming = queryString(routeQuery);
     if (queryString(filtersToQuery(filtersRef.current)) === incoming) return;
+    // A write of the filters this replaces must not land after them.
+    if (writeTimer.current) clearTimeout(writeTimer.current);
     setFilters(filtersFromQuery(routeQuery));
     setOffset(0);
   }, [routeQuery]);
@@ -339,8 +355,10 @@ export function HistoryPage() {
   // After a pause, as the list loads: browsers cap history updates (Safari
   // throws past 100 in 10 seconds), and a held Backspace is one per key.
   useEffect(() => {
-    const t = setTimeout(() => replaceQuery(filtersToQuery(filters)), 300);
-    return () => clearTimeout(t);
+    writeTimer.current = setTimeout(() => replaceQuery(filtersToQuery(filters)), 300);
+    return () => {
+      if (writeTimer.current) clearTimeout(writeTimer.current);
+    };
   }, [filters, replaceQuery]);
 
   useEffect(() => {
@@ -610,13 +628,11 @@ export function HistoryPage() {
             atuin, whose prefix and full-text searches are LIKE patterns with
             no escape, so `_`, `%` and `*` there would match more than History
             does. */}
-        {search.trim() && (match === "contains" || match === "prefix") && !/[_%*]/.test(search) && (
+        {(match === "contains" || match === "prefix") && pruneRuleSays(search) && (
           <button
             type="button"
             onClick={() => {
-              usePruneDraft
-                .getState()
-                .send({ query: search.trim(), searchMode: match === "prefix" ? "prefix" : "full-text" });
+              usePruneDraft.getState().send({ query: search, searchMode: match === "prefix" ? "prefix" : "full-text" });
               navigate("analysis", "custom");
             }}
             title="Open Cleanup's Custom tab with this search as a prune rule, previewed"
