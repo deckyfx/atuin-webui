@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNotNull } from "drizzle-orm";
 import { getAppDb } from "../db/app";
 import { oidcLinks, type OidcLinkRow } from "../db/app-schema";
 
@@ -50,6 +50,20 @@ export class OidcLinkStore {
   /** Records a sign-in with link `id`. */
   static touch(id: number, now: number): void {
     getAppDb().update(oidcLinks).set({ lastUsedAt: now }).where(eq(oidcLinks.id, id)).run();
+  }
+
+  /**
+   * Turns password sign-in off (only link `id` signs in) or back on, in one
+   * statement: off only while that very link (ids are never reused) has
+   * signed in at least once.
+   *
+   * @returns Whether the link was there to change.
+   */
+  static setOidcOnly(id: number, on: boolean): boolean {
+    const where = on ? and(eq(oidcLinks.id, id), isNotNull(oidcLinks.lastUsedAt)) : eq(oidcLinks.id, id);
+    return (
+      getAppDb().update(oidcLinks).set({ oidcOnly: on }).where(where).returning({ id: oidcLinks.id }).all().length > 0
+    );
   }
 
   /** Removes the link. False when there was none. */

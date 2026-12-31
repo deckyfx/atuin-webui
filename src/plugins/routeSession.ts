@@ -1,6 +1,6 @@
 import { Elysia, t } from "elysia";
 import { Account, SIGN_IN_REFUSED } from "../services/account";
-import { oidcSignInOffer } from "./routeOidc";
+import { oidcSignInOffer, passwordSignInOff } from "./routeOidc";
 
 /** Why a credential crossing a cleartext hop was refused, and the remedy. */
 const NEEDS_TLS = "needs TLS here. Use https, or set ALLOW_LOCAL_HTTP for a private network.";
@@ -28,6 +28,12 @@ export const sessionPlugin = new Elysia({ prefix: "/session" })
   .post(
     "/login",
     async ({ body, request, server, set }) => {
+      // Before the password reaches the sync server: turned off, it is not
+      // checked at all, so the form is no guessing oracle either.
+      if (passwordSignInOff(await Account.owner())) {
+        set.status = 403;
+        return { message: "Password sign-in is off: sign in with the linked identity, or use the setup token." };
+      }
       const result = await Account.signIn(request, server?.requestIP(request)?.address, body);
       if (result.ok) {
         set.headers["set-cookie"] = result.cookie;

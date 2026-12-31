@@ -8,6 +8,8 @@ export interface OidcStatus {
   issuer: string | null;
   /** One per PUBLIC_URL origin; a sign-in starts only at one of these origins. */
   callbackUrls: string[];
+  /** No PUBLIC_URL: a sign-in starts at any address, with that address's callback. */
+  anyAddress: boolean;
   link: {
     label: string | null;
     issuer: string;
@@ -15,6 +17,8 @@ export interface OidcStatus {
     current: boolean;
     createdAt: number;
     lastUsedAt: number | null;
+    /** Password sign-in is off: only this identity signs in. */
+    oidcOnly: boolean;
   } | null;
 }
 
@@ -37,8 +41,16 @@ export function useOidcStatus(): [OidcStatus | undefined | "error", () => Promis
   return [status, load];
 }
 
+/** The provider's path back to the dashboard, after the origin. */
+const CALLBACK_PATH = "/auth/oidc/callback";
+
 /** Whether a sign-in or link can start from the address this page is open at. */
 export function startsHere(status: OidcStatus): boolean {
-  return status.callbackUrls.some((url) => new URL(url).origin === window.location.origin);
+  return status.anyAddress || status.callbackUrls.some((url) => new URL(url).origin === window.location.origin);
+}
+
+/** The callback URLs to show: PUBLIC_URL's, or without it this address's own. */
+export function shownCallbackUrls(status: OidcStatus): string[] {
+  return status.anyAddress ? [`${window.location.origin}${CALLBACK_PATH}`] : status.callbackUrls;
 }
 

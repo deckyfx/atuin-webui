@@ -39,9 +39,11 @@ export interface OidcSettings {
   /** The sign-in button's text. */
   buttonText: string;
   /**
-   * Where browsers reach the dashboard, as origins: `http://atuin.home.lan`,
-   * and any other address it is served at too. A sign-in may start at any of
-   * them and comes back to the one it started at.
+   * The only addresses a sign-in may start at, as origins
+   * (`http://atuin.home.lan`), from PUBLIC_URL; each comes back to the one it
+   * started at. Empty when PUBLIC_URL is not set: then any address the
+   * browser is at may start one, and the callback URLs registered at the
+   * provider are what limit them.
    */
   publicUrls: string[];
 }
@@ -407,13 +409,14 @@ class EnvConfig {
    * Sign-in with an OpenID Connect provider (Pocket ID or any other), or null
    * while OIDC_ENABLED is not set.
    *
-   * Turned on, the issuer, the client ID and PUBLIC_URL are required, and a
-   * malformed one stops the server at startup rather than at the first
-   * sign-in. The issuer must be https (or http to this machine): the token
-   * endpoint discovered from it receives the client secret. PUBLIC_URL is
-   * where browsers reach the dashboard, one origin or several separated by
-   * commas (a LAN name and a public one); a callback URL to register at the
-   * provider is built from each, so each must be exactly that origin.
+   * Turned on, the issuer and the client ID are required, and a malformed
+   * value stops the server at startup rather than at the first sign-in. The
+   * issuer must be https (or http to this machine): the token endpoint
+   * discovered from it receives the client secret. PUBLIC_URL is optional:
+   * one origin or several separated by commas (a LAN name and a public one)
+   * that sign-ins may start at, each exactly an origin since the callback URL
+   * is built from it. Without it a sign-in starts at whatever address the
+   * browser is at.
    */
   get OIDC(): OidcSettings | null {
     const raw = Bun.env.OIDC_ENABLED;
@@ -421,14 +424,16 @@ class EnvConfig {
 
     const issuer = (Bun.env.OIDC_ISSUER ?? "").trim();
     const clientId = (Bun.env.OIDC_CLIENT_ID ?? "").trim();
+    // Blank entries are skipped before the trailing slashes go, so "/" is
+    // refused as malformed rather than taken for no PUBLIC_URL at all.
     const publicEntries = (Bun.env.PUBLIC_URL ?? "")
       .split(",")
-      .map((entry) => entry.trim().replace(/\/+$/, ""))
-      .filter(Boolean);
+      .map((entry) => entry.trim())
+      .filter(Boolean)
+      .map((entry) => entry.replace(/\/+$/, ""));
     const missing = [
       ["OIDC_ISSUER", issuer],
       ["OIDC_CLIENT_ID", clientId],
-      ["PUBLIC_URL", publicEntries.join(",")],
     ].filter(([, value]) => !value);
     if (missing.length > 0) {
       throw new Error(`OIDC_ENABLED is set, but ${missing.map(([name]) => name).join(", ")} is not.`);

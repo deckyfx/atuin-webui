@@ -11,15 +11,17 @@ import { errorMessage, postJson } from "../lib/http";
  *
  * With `oidc`, it also offers sign-in with the identity the owner linked on
  * the Profile page. That one leaves for the provider and comes back signed
- * in, so it needs no onSignedIn.
+ * in, so it needs no onSignedIn. With `oidc.only` the owner turned password
+ * sign-in off (Settings › Authentication), and that button is all there is.
  */
 export function SignInForm({
   onSignedIn,
   oidc,
 }: {
   onSignedIn: () => void;
-  oidc: { buttonText: string } | null;
+  oidc: { buttonText: string; only: boolean } | null;
 }) {
+  const passwordOff = oidc?.only === true;
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -78,70 +80,74 @@ export function SignInForm({
           Sign in
         </h1>
         <p id="signin-intro" className="text-ink-subtle text-sm mb-6">
-          Use the atuin account this dashboard's client is logged in as.
+          {passwordOff
+            ? "Use the identity linked to this dashboard. Password sign-in is off."
+            : "Use the atuin account this dashboard's client is logged in as."}
         </p>
 
-        <div className="space-y-4">
-          <div>
-            <label
-              htmlFor="signin-username"
-              className="block text-xs uppercase tracking-wider text-ink-subtle mb-2"
-            >
-              Username
-            </label>
-            <input
-              id="signin-username"
-              name="username"
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-              autoComplete="username"
-              // An identifier, not prose: never "corrected" into another name.
-              autoCapitalize="off"
-              autoCorrect="off"
-              spellCheck={false}
-              required
-              aria-invalid={error ? true : undefined}
-              aria-describedby={error ? "signin-error" : undefined}
-              className={inputClass}
-            />
-          </div>
-          <div>
-            <label
-              htmlFor="signin-password"
-              className="block text-xs uppercase tracking-wider text-ink-subtle mb-2"
-            >
-              Password
-            </label>
-            <div className="relative">
+        {!passwordOff && (
+          <div className="space-y-4">
+            <div>
+              <label
+                htmlFor="signin-username"
+                className="block text-xs uppercase tracking-wider text-ink-subtle mb-2"
+              >
+                Username
+              </label>
               <input
-                id="signin-password"
-                name="password"
-                type={showPassword ? "text" : "password"}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                autoComplete="current-password"
-                enterKeyHint="done"
+                id="signin-username"
+                name="username"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                autoComplete="username"
+                // An identifier, not prose: never "corrected" into another name.
+                autoCapitalize="off"
+                autoCorrect="off"
+                spellCheck={false}
                 required
                 aria-invalid={error ? true : undefined}
                 aria-describedby={error ? "signin-error" : undefined}
-                className={`${inputClass} pe-10`}
+                className={inputClass}
               />
-              <button
-                type="button"
-                onClick={() => setShowPassword((v) => !v)}
-                aria-pressed={showPassword}
-                className="absolute inset-y-0 end-0 px-3 text-ink-subtle hover:text-ink"
+            </div>
+            <div>
+              <label
+                htmlFor="signin-password"
+                className="block text-xs uppercase tracking-wider text-ink-subtle mb-2"
               >
-                {showPassword ? (
-                  <EyeOff size={15} aria-hidden="true" />
-                ) : (
-                  <Eye size={15} aria-hidden="true" />
-                )}
-                <span className="sr-only">Show password</span>
-              </button>
+                Password
+              </label>
+              <div className="relative">
+                <input
+                  id="signin-password"
+                  name="password"
+                  type={showPassword ? "text" : "password"}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  autoComplete="current-password"
+                  enterKeyHint="done"
+                  required
+                  aria-invalid={error ? true : undefined}
+                  aria-describedby={error ? "signin-error" : undefined}
+                  className={`${inputClass} pe-10`}
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((v) => !v)}
+                  aria-pressed={showPassword}
+                  className="absolute inset-y-0 end-0 px-3 text-ink-subtle hover:text-ink"
+                >
+                  {showPassword ? (
+                    <EyeOff size={15} aria-hidden="true" />
+                  ) : (
+                    <Eye size={15} aria-hidden="true" />
+                  )}
+                  <span className="sr-only">Show password</span>
+                </button>
+              </div>
             </div>
           </div>
-        </div>
+        )}
 
         {error && (
           <p
@@ -153,22 +159,26 @@ export function SignInForm({
           </p>
         )}
 
-        <button
-          type="submit"
-          disabled={busy}
-          className="mt-6 w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-brand-soft border border-brand/40 text-brand text-sm font-medium disabled:opacity-40 hover:brightness-110"
-        >
-          <LogIn size={15} aria-hidden="true" />
-          {busy ? "Signing in…" : "Sign in"}
-        </button>
+        {!passwordOff && (
+          <button
+            type="submit"
+            disabled={busy}
+            className="mt-6 w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-brand-soft border border-brand/40 text-brand text-sm font-medium disabled:opacity-40 hover:brightness-110"
+          >
+            <LogIn size={15} aria-hidden="true" />
+            {busy ? "Signing in…" : "Sign in"}
+          </button>
+        )}
 
         {oidc && (
           <>
-            <div className="my-4 flex items-center gap-3 text-xs text-ink-subtle" aria-hidden="true">
-              <span className="h-px flex-1 bg-line" />
-              or
-              <span className="h-px flex-1 bg-line" />
-            </div>
+            {!passwordOff && (
+              <div className="my-4 flex items-center gap-3 text-xs text-ink-subtle" aria-hidden="true">
+                <span className="h-px flex-1 bg-line" />
+                or
+                <span className="h-px flex-1 bg-line" />
+              </div>
+            )}
             <button
               type="button"
               onClick={() => void signInWithOidc()}

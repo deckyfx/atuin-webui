@@ -20,8 +20,8 @@ interface SessionState {
   authenticated: boolean;
   /** "setup": no owner yet, only the token gets in. "login": the owner's password does. */
   mode: "setup" | "login";
-  /** The OIDC sign-in button, while one is linked; null otherwise. */
-  oidc?: { buttonText: string } | null;
+  /** The OIDC sign-in button while one is linked, else null; `only` when password sign-in is off. */
+  oidc?: { buttonText: string; only: boolean } | null;
 }
 
 /**
