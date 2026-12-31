@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
-  Search,
   ChevronLeft,
   ChevronRight,
   Terminal,
@@ -22,17 +21,17 @@ import { highlightSegments } from "../lib/highlight";
 import { TableRegion } from "../components/TableRegion";
 import { SessionContext } from "../components/SessionContext";
 import { purgeRunningTitle, usePurgeRunning } from "../stores/purge-job-store";
-import { usePruneDraft } from "../stores/prune-draft-store";
-import { queryString, useRouteStore } from "../stores/route-store";
+import { queryString, toHash, useRouteStore } from "../stores/route-store";
+import { HistoryFilterFields } from "../components/HistoryFilterFields";
 import {
+  dateBounds,
   filtersFromQuery,
+  filtersToApi,
   filtersToQuery,
+  filtersNarrow,
   DEFAULT_FILTERS,
   type HistoryFilterState,
   type SearchMatch,
-  type StatusKey,
-  type SortKey,
-  type AuthorKey,
 } from "../lib/history-filters";
 
 interface HistoryRow {
@@ -67,52 +66,9 @@ function formatDuration(ns: number): string {
   return ms < 1000 ? `${ms.toFixed(0)}ms` : `${(ms / 1000).toFixed(1)}s`;
 }
 
-/**
- * Local midnight of a `yyyy-mm-dd` date input, plus `days`, as epoch ms.
- *
- * Built from parts rather than `new Date("yyyy-mm-dd")`, which parses as UTC
- * midnight and shifts the range by the user's offset — a "from today" filter
- * west of Greenwich would include yesterday evening.
- */
-export function localDayStart(value: string, days = 0): number | undefined {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
-  if (!m) return undefined;
-  // setFullYear, not the Date constructor: the constructor reads years 0-99
-  // as 1900-1999, so "0099-01-01" became a valid-looking 1999 bound.
-  const d = new Date(2000, 0, 1);
-  d.setFullYear(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + days);
-  return d.getTime();
-}
-
-/**
- * Latest epoch millisecond the history API accepts as a bound: the last one an
- * int64 of nanoseconds holds (routeApi.ts, GET /history).
- */
-const MAX_BOUND_MS = 9_223_372_036_854;
-
-/**
- * The `from` and `to` query bounds for the From and To date fields, or which
- * field cannot be sent.
- *
- * Checked here because the API refuses a bound outside 0..MAX_BOUND_MS, and a
- * refused load clears the rows and the selection: a From of 1969-12-31 (a
- * negative bound) wiped a selection the user had built across pages. Local
- * midnight east of Greenwich is before the epoch on 1 January 1970 too, so the
- * message names the limit in UTC.
- */
-export function dateBounds(
-  fromDate: string,
-  toDate: string
-): { ok: true; from?: number; to?: number } | { ok: false; field: "from" | "to"; message: string } {
-  const from = localDayStart(fromDate);
-  // Through the end of the chosen day: the server's bound is exclusive.
-  const to = localDayStart(toDate, 1);
-  const outside = (v: number | undefined) => v !== undefined && (v < 0 || v > MAX_BOUND_MS);
-  const limits = "History can be filtered between 1 January 1970 and 11 April 2262 (UTC).";
-  if (outside(from)) return { ok: false, field: "from", message: `From is out of range. ${limits}` };
-  if (outside(to)) return { ok: false, field: "to", message: `To is out of range. ${limits}` };
-  return { ok: true, from, to };
-}
+// Moved to lib/history-filters, shared with Cleanup's Custom tab; still
+// exported here for the code and tests that import them from this page.
+export { dateBounds, localDayStart } from "../lib/history-filters";
 
 /**
  * True while the user is entering text, when single-key shortcuts must stay
@@ -127,18 +83,6 @@ function isTyping(target: EventTarget | null): boolean {
     return !["checkbox", "radio", "button", "submit", "reset"].includes(target.type);
   }
   return false;
-}
-
-/**
- * Whether a prune rule (atuin's own search) means what History's literal
- * search does for `search`: plain lowercase text with no spaces. atuin's
- * prefix and full-text searches are unescaped LIKE patterns (`_`, `%`, `*`),
- * full-text reads `!`, `^`, `$`, `'`, `|` and `r/` as operators and turns
- * case-sensitive on an uppercase letter, and a trimmed space widens a prefix.
- * Anything else stays out of the shortcut.
- */
-export function pruneRuleSays(search: string): boolean {
-  return /^[a-z0-9.\-/:=@,+~]+$/.test(search);
 }
 
 /** The command with what the search matched marked. Text nodes only:
@@ -159,29 +103,8 @@ function Highlighted({ text, query, match }: { text: string; query: string; matc
   );
 }
 
-const fieldClass =
-  "bg-raised border border-line rounded-lg px-3 py-2 text-sm text-ink placeholder-ink-subtle focus:outline-none focus:border-brand/60";
-
-/**
- * Options for the host selector: the machines /api/history/hosts lists, plus
- * the selected host when that list lacks it.
- *
- * "Filter to this session" selects the session's exact atuin hostname
- * (`box:me`), while the list names machines (`box`). A controlled <select>
- * with no option for its value displays the first one, "All hosts", while the
- * filter it hides still narrows every request; with "Clear filters" leaving
- * the host alone, nothing on screen explained the missing rows.
- */
-export function hostOptions(
-  hosts: ReadonlyArray<{ hostname: string; count: number }>,
-  selected: string
-): Array<{ value: string; label: string }> {
-  const options = hosts.map((h) => ({ value: h.hostname, label: `${h.hostname} (${h.count})` }));
-  if (selected && !hosts.some((h) => h.hostname === selected)) {
-    options.unshift({ value: selected, label: selected });
-  }
-  return options;
-}
+// Moved to components/HistoryFilterFields with the filter controls.
+export { hostOptions } from "../components/HistoryFilterFields";
 
 /**
  * A command /api/history/delete-batch did not delete. Read loosely: the
@@ -262,7 +185,6 @@ export function describeHistoryDeleteFailure(err: unknown): string {
 export const MAX_BATCH = 100;
 
 export function HistoryPage() {
-  const navigate = useRouteStore((st) => st.navigate);
   const [data, setData] = useState<HistoryPageData | null>(null);
   const [hosts, setHosts] = useState<Array<{ hostname: string; count: number }>>([]);
   // Kept in the URL (#history?status=failed): other pages link in filtered,
@@ -270,7 +192,7 @@ export function HistoryPage() {
   const [filters, setFilters] = useState<HistoryFilterState>(() =>
     filtersFromQuery(useRouteStore.getState().route.query)
   );
-  const { search, match, host, session, cwd, fromDate, toDate, status, sort, author } = filters;
+  const { search, match, session, cwd, fromDate, toDate, status, sort, author, words, hour, weekday } = filters;
   /** The filters as last rendered, for the URL effect below to compare against. */
   const filtersRef = useRef(filters);
   useEffect(() => {
@@ -380,19 +302,12 @@ export function HistoryPage() {
       return;
     }
     setLoading(true);
-    const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
-    if (search) {
-      params.set("search", search);
-      if (match !== "contains") params.set("match", match);
-    }
-    if (host) params.set("hostname", host);
-    if (status) params.set("status", status);
-    if (session.trim()) params.set("session", session.trim());
-    if (cwd) params.set("cwd", cwd);
-    if (bounds.from !== undefined) params.set("from", String(bounds.from));
-    if (bounds.to !== undefined) params.set("to", String(bounds.to));
+    const params = new URLSearchParams({
+      ...filtersToApi(filters, bounds),
+      limit: String(limit),
+      offset: String(offset),
+    });
     if (sort !== "time") params.set("sort", sort);
-    if (author) params.set("author", author);
 
     // Debounce so typing does not fire a query per keystroke, and abort in
     // flight on the next change: without it a slow earlier request can resolve
@@ -434,7 +349,7 @@ export function HistoryPage() {
       clearTimeout(t);
       controller.abort();
     };
-  }, [search, match, host, session, cwd, fromDate, toDate, status, sort, author, offset, reloadKey, changeSelection, push]);
+  }, [filters, fromDate, toDate, sort, offset, reloadKey, changeSelection, push]);
 
   /**
    * Every filter change goes through here, and returns to the first page:
@@ -450,7 +365,9 @@ export function HistoryPage() {
     changeFilters((prev) => ({ ...prev, [key]: value }));
   }
 
-  const anyFilter = Boolean(session || cwd || fromDate || toDate || status || author || sort !== "time");
+  const anyFilter = Boolean(
+    session || cwd || fromDate || toDate || status || author || words || hour || weekday || sort !== "time"
+  );
   /** Clears the secondary filters; the search and host stay, as they sit apart. */
   function clearFilters() {
     changeFilters((prev) => ({ ...DEFAULT_FILTERS, search: prev.search, match: prev.match, host: prev.host }));
@@ -596,180 +513,29 @@ export function HistoryPage() {
         Plaintext, read directly from the client's history.db — no key required.
       </p>
 
-      <div className="flex gap-3 mb-3">
-        <div className="relative flex-1">
-          <Search
-            size={15}
-            className="absolute left-3 top-1/2 -translate-y-1/2 text-ink-subtle pointer-events-none"
-          />
-          <input
-            ref={searchRef}
-            type="search"
-            value={search}
-            onChange={(e) => setFilter("search", e.target.value)}
-            placeholder="Search commands…"
-            aria-label="Search commands"
-            aria-keyshortcuts="/"
-            className="w-full bg-raised border border-line rounded-lg pl-9 pr-4 py-2 text-sm text-ink placeholder-ink-subtle focus:outline-none focus:border-brand/60"
-          />
-        </div>
-        <select
-          value={match}
-          onChange={(e) => setFilter("match", e.target.value as SearchMatch)}
-          aria-label="How the search matches"
-          className="bg-raised border border-line rounded-lg px-3 py-2 text-sm text-ink"
-        >
-          <option value="contains">Contains</option>
-          <option value="prefix">Starts with</option>
-          <option value="suffix">Ends with</option>
-          <option value="exact">Exact</option>
-        </select>
-        {/* Only what a prune rule can say: the Custom tab previews it through
-            atuin, whose prefix and full-text searches are LIKE patterns with
-            no escape, so `_`, `%` and `*` there would match more than History
-            does. */}
-        {(match === "contains" || match === "prefix") && pruneRuleSays(search) && (
-          <button
-            type="button"
-            onClick={() => {
-              usePruneDraft.getState().send({ query: search, searchMode: match === "prefix" ? "prefix" : "full-text" });
-              navigate("analysis", "custom");
-            }}
-            title="Open Cleanup's Custom tab with this search as a prune rule, previewed"
-            className="shrink-0 inline-flex items-center gap-1.5 rounded-lg border border-line px-3 py-2 text-sm text-ink-muted hover:text-ink hover:bg-hover"
-          >
-            <Scissors size={14} aria-hidden="true" />
-            Prune this search…
-          </button>
-        )}
-        <select
-          value={host}
-          onChange={(e) => setFilter("host", e.target.value)}
-          aria-label="Host"
-          className="bg-raised border border-line rounded-lg px-3 py-2 text-sm text-ink"
-        >
-          <option value="">All hosts</option>
-          {hostOptions(hosts, host).map((o) => (
-            <option key={o.value} value={o.value}>
-              {o.label}
-            </option>
-          ))}
-        </select>
-      </div>
-
-      {/* Secondary filters. Labelled visibly, not by placeholder alone: a
-          placeholder disappears as soon as the field has a value. */}
-      <fieldset className="mb-3 flex flex-wrap items-end gap-3 text-xs text-ink-subtle">
-        <legend className="sr-only">More filters</legend>
-        {/* Set from a row's session context ("Filter to this session"): an
-            atuin session id is a random UUID nobody types. */}
-        {session && (
-          <div className="flex flex-col gap-1">
-            Session
-            <span className="inline-flex items-center gap-1 rounded-lg border border-brand/40 bg-brand-soft py-1.5 pl-3 pr-1 font-mono text-xs text-brand">
-              <span title={session}>{session.length > 12 ? `${session.slice(0, 12)}…` : session}</span>
-              <button
-                type="button"
-                onClick={() => setFilter("session", "")}
-                aria-label="Stop filtering to this session"
-                title="Stop filtering to this session"
-                className="rounded p-1 hover:bg-hover"
-              >
-                <X size={12} aria-hidden="true" />
-              </button>
-            </span>
-          </div>
-        )}
-        <label className="flex flex-col gap-1">
-          Directory starts with
-          <input
-            value={cwd}
-            onChange={(e) => setFilter("cwd", e.target.value)}
-            placeholder="/home/…"
-            spellCheck={false}
-            className={`${fieldClass} w-56 font-mono text-xs`}
-          />
-        </label>
-        <label className="flex flex-col gap-1">
-          From
-          <input
-            type="date"
-            value={fromDate}
-            max={toDate || undefined}
-            onChange={(e) => setFilter("fromDate", e.target.value)}
-            aria-invalid={rangeError?.field === "from" || undefined}
-            aria-describedby={rangeError?.field === "from" ? "history-range-error" : undefined}
-            className={fieldClass}
-          />
-        </label>
-        <label className="flex flex-col gap-1">
-          To
-          <input
-            type="date"
-            value={toDate}
-            min={fromDate || undefined}
-            onChange={(e) => setFilter("toDate", e.target.value)}
-            aria-invalid={rangeError?.field === "to" || undefined}
-            aria-describedby={rangeError?.field === "to" ? "history-range-error" : undefined}
-            className={fieldClass}
-          />
-        </label>
-        <label className="flex flex-col gap-1">
-          Outcome
-          <select
-            value={status}
-            onChange={(e) => setFilter("status", e.target.value as StatusKey)}
-            className={fieldClass}
-          >
-            <option value="">Any outcome</option>
-            <option value="success">Succeeded</option>
-            <option value="failed">Failed</option>
-            <option value="unknown">Exit unknown</option>
-          </select>
-        </label>
-        {/* Either column will do: the API filters on whichever this
-            history.db has (historyWhere in history-query.ts). */}
-        {(data?.capabilities?.authorKind || data?.capabilities?.author) && (
-          <label className="flex flex-col gap-1">
-            Author
-            <select
-              value={author}
-              onChange={(e) => setFilter("author", e.target.value as AuthorKey)}
-              className={fieldClass}
+      <HistoryFilterFields
+        filters={filters}
+        setFilter={setFilter}
+        hosts={hosts}
+        showAuthor={Boolean(data?.capabilities?.authorKind || data?.capabilities?.author)}
+        rangeError={rangeError}
+        rangeNote={data ? "The list below still shows the previous dates." : "History reloads once the dates are fixed."}
+        searchRef={searchRef}
+        onClear={anyFilter ? clearFilters : undefined}
+        showSort
+        actions={
+          filtersNarrow(filters) && (
+            <a
+              href={toHash("analysis", ["custom"], filtersToQuery({ ...filters, sort: "time" }))}
+              title="Open Cleanup's Custom tab with these filters, previewed as a purge"
+              className="shrink-0 inline-flex items-center gap-1.5 rounded-lg border border-line px-3 py-2 text-sm text-ink-muted hover:text-ink hover:bg-hover"
             >
-              <option value="">Anyone</option>
-              <option value="human">Human</option>
-              <option value="agent">Agent</option>
-            </select>
-          </label>
-        )}
-        <label className="flex flex-col gap-1">
-          Sort
-          <select
-            value={sort}
-            onChange={(e) => setFilter("sort", e.target.value as SortKey)}
-            className={fieldClass}
-          >
-            <option value="time">Newest first</option>
-            <option value="duration">Longest running first</option>
-          </select>
-        </label>
-        {anyFilter && (
-          <button
-            type="button"
-            onClick={clearFilters}
-            className="rounded-lg px-2 py-2 text-xs text-ink-muted hover:bg-hover hover:text-ink"
-          >
-            Clear filters
-          </button>
-        )}
-      </fieldset>
-      {rangeError && (
-        <p id="history-range-error" role="alert" className="mb-3 text-xs text-danger">
-          {rangeError.message}{" "}
-          {data ? "The list below still shows the previous dates." : "History reloads once the dates are fixed."}
-        </p>
-      )}
+              <Scissors size={14} aria-hidden="true" />
+              Prune these results…
+            </a>
+          )
+        }
+      />
 
       {/* Discoverable without a help page, and in the DOM rather than a
           tooltip so it is read in order with the controls it describes. */}

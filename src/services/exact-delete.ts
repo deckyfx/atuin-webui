@@ -335,7 +335,17 @@ export class ExactDelete {
        * about to go are compared by identity right before the delete.
        */
       confirmedCopies?: ReadonlyMap<string, string>;
-      everyCopy?: string;
+      /**
+       * Raw SQL (a category's copyPredicate), a built condition, or one built
+       * afresh at each check (History's filters: a local hour reads offsets
+       * worked out over the history as it is then).
+       */
+      everyCopy?: string | SQL | (() => SQL);
+      /**
+       * What a copy breaking `everyCopy` is, for the refusal: "not
+       * agent-run (typed since it was listed)" when unset, the category's.
+       */
+      everyCopyBroken?: string;
       /**
        * An `--author` filter for atuin's own preview and delete, matching
        * `everyCopy` (Agent-run: `$all-agent`). The dashboard's re-checks of
@@ -418,7 +428,7 @@ export class ExactDelete {
       }
 
       if (options.everyCopy !== undefined) {
-        const refusal = await this.copiesBreaking(command, options.everyCopy, options.db);
+        const refusal = await this.copiesBreaking(command, options.everyCopy, options.db, options.everyCopyBroken);
         if (refusal) {
           record({ command, ok: false, removed: 0, message: refusal });
           continue;
@@ -486,7 +496,7 @@ export class ExactDelete {
       if (options.everyCopy !== undefined) {
         // Again, as close to the delete as it gets: a copy the owner typed
         // while atuin was previewing must still stop it.
-        const refusal = await this.copiesBreaking(command, options.everyCopy, options.db);
+        const refusal = await this.copiesBreaking(command, options.everyCopy, options.db, options.everyCopyBroken);
         if (refusal) {
           record({ command, ok: false, removed: 0, message: refusal });
           continue;
@@ -605,21 +615,24 @@ export class ExactDelete {
    */
   private static async copiesBreaking(
     command: string,
-    everyCopy: string,
-    db: HistoryDb = getHistoryDb()
+    everyCopy: string | SQL | (() => SQL),
+    db: HistoryDb = getHistoryDb(),
+    broken = "not agent-run (typed since it was listed)"
   ): Promise<string | null> {
     try {
+      const rule =
+        typeof everyCopy === "string" ? sql.raw(everyCopy) : typeof everyCopy === "function" ? everyCopy() : everyCopy;
       const [row] = db.all<{ n: number }>(
         sql`select count(*) as n from history where deleted_at is null
-            and command = ${command} and not (${sql.raw(everyCopy)})`
+            and command = ${command} and not (${rule})`
       );
       const n = row?.n ?? 0;
       return n === 0
         ? null
-        : `Refusing: ${n} live ${n === 1 ? "copy is" : "copies are"} not agent-run (typed since it was listed), ` +
+        : `Refusing: ${n} live ${n === 1 ? "copy is" : "copies are"} ${broken}, ` +
             `and deleting the command would remove ${n === 1 ? "it" : "them"} too.`;
     } catch (err) {
-      return `Skipped: could not check who ran it. ${reasonOf(err, command)}`;
+      return `Skipped: could not check its copies. ${reasonOf(err, command)}`;
     }
   }
 

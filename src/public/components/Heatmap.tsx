@@ -7,6 +7,8 @@ interface Props {
   data: number[][];
   /** Shown in the accessible summary, so a reader knows whose clock this is. */
   timeZone: string;
+  /** Where a cell leads (History filtered to that weekday and hour). */
+  hrefFor?: (day: number, hour: number) => string;
 }
 
 /**
@@ -93,7 +95,7 @@ export function legendSteps(max: number): Array<{ step: number; from: number }> 
  * Zero is drawn in the neutral hover tone, not the palest accent step, so
  * "never" and "rarely" are distinguishable.
  */
-export function Heatmap({ data, timeZone }: Props) {
+export function Heatmap({ data, timeZone, hrefFor }: Props) {
   const [hover, setHover] = useState<{ day: number; hour: number } | null>(null);
   const max = Math.max(0, ...data.flat());
 
@@ -135,14 +137,18 @@ export function Heatmap({ data, timeZone }: Props) {
               </span>
               {(data[day] ?? []).map((count, hour) => {
                 const step = stepOf(count, max);
-                return (
-                  <span
-                    key={hour}
-                    className="h-5 rounded-[3px]"
-                    style={{ background: step < 0 ? "var(--c-hover)" : stepColor(step) }}
-                    onMouseEnter={() => setHover({ day, hour })}
-                    aria-hidden="true"
-                  />
+                const cell = {
+                  className: `h-5 rounded-[3px]${hrefFor ? " hover:outline hover:outline-2 hover:outline-ink" : ""}`,
+                  style: { background: step < 0 ? "var(--c-hover)" : stepColor(step) },
+                  onMouseEnter: () => setHover({ day, hour }),
+                  "aria-hidden": true as const,
+                };
+                // A pointer shortcut only: the grid is one image to assistive
+                // tech, and the table view below carries the same links.
+                return hrefFor ? (
+                  <a key={hour} href={hrefFor(day, hour)} tabIndex={-1} {...cell} />
+                ) : (
+                  <span key={hour} {...cell} />
                 );
               })}
             </React.Fragment>
@@ -208,7 +214,17 @@ export function Heatmap({ data, timeZone }: Props) {
                     </th>
                     {(data[day] ?? []).map((count, h) => (
                       <td key={h} className="px-1 text-right text-ink">
-                        {count.toLocaleString()}
+                        {hrefFor ? (
+                          <a
+                            href={hrefFor(day, h)}
+                            aria-label={`${weekdayLabel(day, "long")} ${hourRange(h)}: ${count.toLocaleString()} commands, show in History`}
+                            className="underline-offset-2 hover:underline"
+                          >
+                            {count.toLocaleString()}
+                          </a>
+                        ) : (
+                          count.toLocaleString()
+                        )}
                       </td>
                     ))}
                   </tr>

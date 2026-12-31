@@ -1,12 +1,16 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Search, Trash2, X, CopyMinus, RefreshCw, AlertTriangle, Sparkles, Check } from "lucide-react";
+import { Search, CopyMinus, RefreshCw, Sparkles, Check } from "lucide-react";
 import { NOISE_VERBS } from "../lib/noise";
 import { getJson, postJson, errorMessage, hasNumber, isArray } from "../lib/http";
 import { purgeRunningTitle, usePurgeJobStore, usePurgeRunning } from "../stores/purge-job-store";
-import { usePruneDraft, type PruneSearchMode } from "../stores/prune-draft-store";
-import type { StartAnswer } from "../lib/purge-job";
+import type { PurgeRequest, StartAnswer } from "../lib/purge-job";
 import { QueuedScopeNote } from "./QueuePanel";
-import type { PurgeJobSpec } from "../../services/purge-jobs";
+import { ConfirmDialog } from "./ConfirmDialog";
+import { SampleList } from "./SampleList";
+import { HistoryFilterFields } from "./HistoryFilterFields";
+import { FilterPurge } from "./FilterPurge";
+import { dateBounds, DEFAULT_FILTERS, filtersFromQuery, filtersToQuery, type HistoryFilterState } from "../lib/history-filters";
+import { queryString, useRouteStore } from "../stores/route-store";
 
 interface VerbCount {
   verb: string;
@@ -20,52 +24,32 @@ interface DedupPreview {
   sample: Array<{ command: string; copies: number }>;
 }
 
-interface PreviewResult {
-  /** Entries that will be deleted, duplicates included. */
-  total: number;
-  /** Distinct commands among them. */
-  unique: number;
-  sample: string[];
-}
-
-type SearchMode = PruneSearchMode;
-
-/** The shape sent to the prune endpoints. */
-interface SearchRule {
-  query: string;
-  searchMode: SearchMode;
-  filterMode: "global";
-  before?: string;
-}
-
 /**
  * Custom prunes, Cleanup's Custom tab (formerly the Batch Prune page): whole
- * verbs, a search rule, and dedup.
+ * verbs, History's filters, and dedup.
  *
- * Deletion always goes through `atuin search --delete`, never SQL: the change
- * has to be appended to the encrypted record store to sync to other machines.
- * Preview runs the identical query without `--delete`, so what is shown is
- * exactly what will be removed. A confirmed prune runs as a purge job,
+ * Deletion always goes through atuin, never SQL: the change has to be
+ * appended to the encrypted record store to sync to other machines. Each
+ * prune is previewed, then confirmed in a dialog, and runs as a purge job,
  * queued behind one that is running; its outcome shows here when it ends.
+ *
+ * The filters are History's own (HistoryFilterFields), read by the server as
+ * History's list reads them, so "Prune these results…" there opens here with
+ * exactly what it listed (the filters ride in the URL).
  */
 export function PruneTools({
   startJob,
   refreshKey,
 }: {
   /** Starts (or queues) a purge job, as the Cleanup page's usePurgeJob does. */
-  startJob: (spec: PurgeJobSpec) => Promise<StartAnswer>;
+  startJob: (spec: PurgeRequest) => Promise<StartAnswer>;
   /** Changes when a purge job ended: the verb counts are read again. */
   refreshKey: number;
 }) {
   const [verbs, setVerbs] = useState<VerbCount[]>([]);
-  const [query, setQuery] = useState("");
-  const [searchMode, setSearchMode] = useState<SearchMode>("prefix");
-  const [before, setBefore] = useState("");
-  const [preview, setPreview] = useState<PreviewResult | null>(null);
-  // The rule and verb set the preview was taken with. The confirm deletes
-  // these, not whatever the inputs hold when it is clicked: editing the query
-  // after previewing would otherwise delete something never shown.
-  const [previewedRule, setPreviewedRule] = useState<SearchRule | null>(null);
+  // The verb set the preview was taken with. The confirm deletes these, not
+  // whatever is picked when it is clicked: picking more after previewing
+  // would otherwise delete something never shown.
   const [previewedVerbs, setPreviewedVerbs] = useState<string[]>([]);
   /**
    * Two flags, not one.
@@ -85,7 +69,6 @@ export function PruneTools({
   const busy = working;
   /** The purge job this tab started (or queued), whose outcome it shows when it ends. */
   const [followed, setFollowed] = useState<string | null>(null);
-  const [confirming, setConfirming] = useState(false);
   const [result, setResult] = useState<string | null>(null);
 
   // One-click verb purge: chips are multi-selectable and previewed together.
@@ -139,12 +122,58 @@ export function PruneTools({
 
   useEffect(loadVerbs, [loadVerbs]);
 
-  const rule = () => ({
-    query,
-    searchMode,
-    filterMode: "global" as const,
-    ...(before ? { before } : {}),
+  // History's filters, kept in the URL (#analysis/custom?status=failed) as
+  // History keeps them: "Prune these results…" there lands here with them.
+  const routeQuery = useRouteStore((st) =>
+    st.route.section === "analysis" && st.route.rest[0] === "custom" ? st.route.query : null
+  );
+  const replaceQuery = useRouteStore((st) => st.replaceQuery);
+  const [filters, setFilters] = useState<HistoryFilterState>(() => {
+    const { route } = useRouteStore.getState();
+    return route.rest[0] === "custom" ? filtersFromQuery(route.query) : { ...DEFAULT_FILTERS };
   });
+  const filtersRef = useRef(filters);
+  /** The pending write of the filters to the URL. */
+  const writeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    filtersRef.current = filters;
+  }, [filters]);
+  /** Bumped when filters arrive from a link: FilterPurge previews them. */
+  const [previewKey, setPreviewKey] = useState(() => {
+    const { route } = useRouteStore.getState();
+    return route.rest[0] === "custom" && Object.keys(route.query).length > 0 ? 1 : 0;
+  });
+  useEffect(() => {
+    if (routeQuery === null) return;
+    if (queryString(filtersToQuery(filtersRef.current)) === queryString(routeQuery)) return;
+    // A write of the filters this replaces must not land after them.
+    if (writeTimer.current) clearTimeout(writeTimer.current);
+    setFilters(filtersFromQuery(routeQuery));
+    setPreviewKey((k) => k + 1);
+  }, [routeQuery]);
+  useEffect(() => {
+    writeTimer.current = setTimeout(() => {
+      // Only onto this tab's own address, never another tab's.
+      if (useRouteStore.getState().route.rest[0] === "custom") replaceQuery(filtersToQuery({ ...filters, sort: "time" }));
+    }, 300);
+    return () => {
+      if (writeTimer.current) clearTimeout(writeTimer.current);
+    };
+  }, [filters, replaceQuery]);
+  const setFilter = <K extends keyof HistoryFilterState>(key: K, value: HistoryFilterState[K]) =>
+    setFilters((prev) => ({ ...prev, [key]: value }));
+  const [hosts, setHosts] = useState<Array<{ hostname: string; count: number }>>([]);
+  const [canFilterAuthor, setCanFilterAuthor] = useState(false);
+  useEffect(() => {
+    getJson<Array<{ hostname: string; count: number }>>("/api/history/hosts", { expect: isArray })
+      .then(setHosts)
+      .catch(() => setHosts([]));
+    // Which optional columns this history.db has: the author filter needs one.
+    getJson<{ capabilities?: { authorKind: boolean; author: boolean } }>("/api/history?limit=1")
+      .then((d) => setCanFilterAuthor(Boolean(d.capabilities?.authorKind || d.capabilities?.author)))
+      .catch(() => setCanFilterAuthor(false));
+  }, []);
+  const bounds = dateBounds(filters.fromDate, filters.toDate);
 
   /** Says what became of a confirmed prune: started, or queued at a place. */
   function started(answer: StartAnswer) {
@@ -261,60 +290,6 @@ export function PruneTools({
     }
   }
 
-  async function runPreview(given?: SearchRule) {
-    const taken = given ?? rule();
-    if (!taken.query.trim()) return;
-    setPreviewBusy(true);
-    setResult(null);
-    setConfirming(false);
-    try {
-      setPreview(
-        await postJson<PreviewResult>("/api/prune/preview", taken, {
-          // Both counts: the confirm renders "N entries" and "M distinct".
-          expect: hasNumber("total", "unique"),
-        })
-      );
-      setPreviewedRule(taken);
-    } catch (err) {
-      setResult(`Preview failed: ${errorMessage(err)}`);
-      setPreview(null);
-    } finally {
-      setPreviewBusy(false);
-    }
-  }
-
-  async function runDelete() {
-    setMutating(true);
-    try {
-      if (!previewedRule) return;
-      started(await startJob({ kind: "rule", rule: previewedRule }));
-      setPreview(null);
-      setPreviewedRule(null);
-      setConfirming(false);
-      setQuery("");
-    } catch (err) {
-      setResult(`Failed: ${errorMessage(err)}`);
-    } finally {
-      setMutating(false);
-    }
-  }
-
-  // A search sent from History ("Prune this search"): fill the rule with it
-  // and preview it straight away.
-  const draft = usePruneDraft((st) => st.draft);
-  useEffect(() => {
-    if (!draft) return;
-    const taken = usePruneDraft.getState().take();
-    if (!taken) return;
-    setQuery(taken.query);
-    setSearchMode(taken.searchMode);
-    setBefore("");
-    setPreview(null);
-    void runPreview({ query: taken.query, searchMode: taken.searchMode, filterMode: "global" });
-    // runPreview reads only its argument here.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draft]);
-
   // The outcome of the prune this tab started, once its job has ended.
   const recent = usePurgeJobStore((st) => st.recent);
   useEffect(() => {
@@ -427,211 +402,48 @@ export function PruneTools({
                     </>
                   )}
                 </p>
-                {!verbConfirming ? (
-                  <button
-                    onClick={() => setVerbConfirming(true)}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-danger-soft border border-danger/40 text-danger text-sm font-medium hover:brightness-110"
-                  >
-                    <Trash2 size={14} />
-                    Delete these {verbPreview.total.toLocaleString()}…
-                  </button>
-                ) : (
-                  <>
-                    <div className="flex items-center gap-3">
-                      <span className="inline-flex items-center gap-1.5 text-danger text-sm">
-                        <AlertTriangle size={14} />
-                        Propagates to every machine. Sure?
-                      </span>
-                      <button
-                        onClick={purgeVerbs}
-                        disabled={busy}
-                        className="px-4 py-2 rounded-lg bg-danger text-surface text-sm font-medium disabled:opacity-40"
-                      >
-                        {working ? "Deleting…" : purgeRunning ? "Yes, queue it" : "Yes, purge"}
-                      </button>
-                      <button
-                        onClick={() => setVerbConfirming(false)}
-                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-ink-muted text-sm hover:text-ink"
-                      >
-                        <X size={14} />
-                        Cancel
-                      </button>
-                    </div>
-                    {/* The with-arguments half matches when it runs; the bare and separator copies hold to the preview. */}
-                    <QueuedScopeNote
-                      running={purgeRunning !== null}
-                      scope="A purge that waits removes the commands with arguments that match when each verb's turn comes, recorded meanwhile included; the bare and separator copies stay held to this preview, and if they moved only that half is refused."
-                    />
-                  </>
-                )}
+                <button
+                  onClick={() => setVerbConfirming(true)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-danger-soft border border-danger/40 text-danger text-sm font-medium hover:brightness-110"
+                >
+                  Delete these {verbPreview.total.toLocaleString()}…
+                </button>
               </div>
             )}
           </div>
         )}
       </div>
 
-      <div className="rounded-xl border border-line p-5 mb-5 space-y-4">
-        <div>
-          <label
-            htmlFor="prune-match"
-            className="block text-xs uppercase tracking-wider text-ink-subtle mb-2"
-          >
-            Match
-          </label>
-          <input
-            id="prune-match"
-            value={query}
-            onChange={(e) => {
-              setQuery(e.target.value);
-              setPreview(null);
-            }}
-            placeholder="e.g. cd"
-            className="w-full bg-raised border border-line rounded-lg px-4 py-2 text-sm font-mono text-ink placeholder-ink-subtle focus:outline-none focus:border-brand/50"
-          />
-        </div>
-
-        <div className="flex gap-4">
-          <div className="flex-1">
-            <label
-              htmlFor="prune-mode"
-              className="block text-xs uppercase tracking-wider text-ink-subtle mb-2"
-            >
-              Mode
-            </label>
-            <select
-              id="prune-mode"
-              value={searchMode}
-              onChange={(e) => {
-                setSearchMode(e.target.value as SearchMode);
-                setPreview(null);
-              }}
-              className="w-full bg-raised border border-line rounded-lg px-3 py-2 text-sm text-ink"
-            >
-              <option value="prefix">Prefix</option>
-              <option value="full-text">Contains</option>
-              <option value="fuzzy">Fuzzy</option>
-            </select>
-          </div>
-          <div className="flex-1">
-            <label
-              htmlFor="prune-before"
-              className="block text-xs uppercase tracking-wider text-ink-subtle mb-2"
-            >
-              Older than (optional)
-            </label>
-            <input
-              id="prune-before"
-              value={before}
-              onChange={(e) => {
-                setBefore(e.target.value);
-                setPreview(null);
-              }}
-              placeholder="e.g. 30 days ago"
-              className="w-full bg-raised border border-line rounded-lg px-3 py-2 text-sm text-ink placeholder-ink-subtle"
-            />
-          </div>
-        </div>
-
-        <button
-          onClick={() => void runPreview()}
-          disabled={busy || !query.trim()}
-          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-hover text-ink text-sm font-medium disabled:opacity-40 hover:brightness-110"
-        >
-          <Search size={14} />
-          {working ? "Working…" : "Preview matches"}
-        </button>
-      </div>
-
-      {preview && (
-        <div className="rounded-xl border border-warn/30 bg-warn-soft p-5 mb-5">
-          <p className="text-warn font-semibold mb-1">
-            {preview.total.toLocaleString()} entries would be deleted
-          </p>
-          <p className="text-ink-subtle text-xs mb-4">
-            {preview.unique !== preview.total && (
-              <>
-                {preview.unique.toLocaleString()} distinct commands, run{" "}
-                {preview.total.toLocaleString()} times in total.{" "}
-              </>
-            )}
-            This removes them from every synced machine on next sync.
-          </p>
-
-          {preview.total > 0 && (
-            <>
-              <div className="max-h-56 overflow-y-auto rounded-lg bg-surface border border-line p-3 mb-4">
-                {preview.sample.map((cmd, i) => (
-                  <code key={i} className="block text-xs font-mono text-ink-muted truncate">
-                    {cmd}
-                  </code>
-                ))}
-                {preview.unique > preview.sample.length && (
-                  <p className="text-ink-subtle text-xs mt-2">
-                    …and {(preview.unique - preview.sample.length).toLocaleString()} more
-                    distinct commands
-                  </p>
-                )}
-              </div>
-
-              {!confirming ? (
-                <button
-                  onClick={() => setConfirming(true)}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-danger-soft border border-danger/40 text-danger text-sm font-medium hover:brightness-110"
-                >
-                  <Trash2 size={14} />
-                  Delete these {preview.total.toLocaleString()}…
-                </button>
-              ) : (
-                <>
-                  <div className="flex items-center gap-3">
-                    <span className="inline-flex items-center gap-1.5 text-danger text-sm">
-                      <AlertTriangle size={14} />
-                      Are you sure?
-                    </span>
-                    <button
-                      onClick={runDelete}
-                      disabled={busy}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-danger text-surface text-sm font-medium disabled:opacity-40"
-                    >
-                      <Trash2 size={14} />
-                      {purgeRunning ? "Yes, queue it" : "Yes, delete"}
-                    </button>
-                    <button
-                      onClick={() => setConfirming(false)}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-ink-muted text-sm hover:text-ink"
-                    >
-                      <X size={14} />
-                      Cancel
-                    </button>
-                  </div>
-                  {/* A queued rule delete matches when it starts; the others hold to their preview. */}
-                  <QueuedScopeNote running={purgeRunning !== null} />
-                </>
-              )}
-            </>
-          )}
-        </div>
-      )}
+      <section aria-labelledby="prune-filters-title" className="rounded-xl border border-line p-5 mb-5">
+        <h2 id="prune-filters-title" className="mb-1 text-xs uppercase tracking-wider text-ink-subtle">
+          By History's filters
+        </h2>
+        <p className="mb-4 text-xs text-ink-subtle">
+          The same filters as History, read the same way: what History lists is what this previews.
+        </p>
+        <HistoryFilterFields
+          filters={filters}
+          setFilter={setFilter}
+          hosts={hosts}
+          showAuthor={canFilterAuthor}
+          rangeError={bounds.ok ? null : bounds}
+          rangeNote="Fix the date to preview."
+          idPrefix="prune"
+          onClear={() => setFilters({ ...DEFAULT_FILTERS })}
+        />
+        <FilterPurge filters={filters} startJob={startJob} onStarted={started} previewKey={previewKey} />
+      </section>
 
       <div className="flex gap-3">
         <button
-          onClick={() => {
-            // Dedup deletes across every synced machine like any other prune,
-            // so it shows its scope first and confirms second, rather than
-            // firing on a single click.
-            if (dedupConfirming && dedupPreview) {
-              void runDedup(dedupPreview.fingerprint);
-            } else {
-              void previewDedup();
-            }
-          }}
+          // Dedup deletes across every synced machine like any other prune,
+          // so it shows its scope first and confirms second.
+          onClick={() => void previewDedup()}
           disabled={busy}
           className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-raised border border-line text-ink-muted text-sm hover:text-ink hover:bg-hover disabled:opacity-40"
         >
           <CopyMinus size={14} />
-          {dedupConfirming
-            ? `Confirm: ${purgeRunning ? "queue" : "delete"} ${dedupPreview?.removable.toLocaleString() ?? ""} duplicates`
-            : "Remove duplicates"}
+          Remove duplicates…
         </button>
         <button
           onClick={() => post("/api/sync")}
@@ -644,36 +456,67 @@ export function PruneTools({
         </button>
       </div>
 
-      {dedupPreview && dedupConfirming && (
-        <div className="mt-4 rounded-xl border border-warn/30 bg-warn-soft p-5">
-          <p className="text-warn font-semibold text-sm mb-1">
-            {dedupPreview.removable.toLocaleString()} duplicate entries would be deleted
-          </p>
-          <p className="text-ink-subtle text-xs mb-3">
-            Across {dedupPreview.groups.toLocaleString()} commands that repeat with the same
-            directory and machine. One copy of each is kept.
-          </p>
-          {dedupPreview.sample.length > 0 && (
-            <div className="max-h-40 overflow-y-auto rounded-lg bg-surface border border-line p-2.5">
-              {dedupPreview.sample.map((d) => (
-                <div key={d.command} className="flex gap-3 text-xs">
-                  <code className="font-mono text-ink-muted truncate flex-1">{d.command}</code>
-                  <span className="text-ink-subtle tabular-nums shrink-0">×{d.copies}</span>
-                </div>
-              ))}
-            </div>
-          )}
-          <button
-            onClick={() => {
-              setDedupConfirming(false);
-              setDedupPreview(null);
-            }}
-            className="mt-3 text-xs text-ink-muted hover:text-ink"
-          >
-            Cancel
-          </button>
-        </div>
-      )}
+      <ConfirmDialog
+        open={dedupConfirming && dedupPreview !== null}
+        title="Remove duplicates?"
+        confirmLabel={purgeRunning ? "Queue it" : `Delete ${(dedupPreview?.removable ?? 0).toLocaleString()} duplicates`}
+        busy={mutating}
+        onConfirm={() => {
+          if (dedupPreview) void runDedup(dedupPreview.fingerprint);
+        }}
+        onClose={() => setDedupConfirming(false)}
+      >
+        <p>
+          <span className="font-semibold text-ink">{(dedupPreview?.removable ?? 0).toLocaleString()}</span> duplicate
+          entries go, across {(dedupPreview?.groups ?? 0).toLocaleString()} commands that repeat with the same directory
+          and machine. One copy of each is kept.
+        </p>
+        {dedupPreview && dedupPreview.sample.length > 0 && (
+          <SampleList>
+            {dedupPreview.sample.map((d) => (
+              <div key={d.command} className="flex gap-3 text-xs">
+                <code className="flex-1 truncate font-mono text-ink-muted">{d.command}</code>
+                <span className="shrink-0 tabular-nums text-ink-subtle">×{d.copies}</span>
+              </div>
+            ))}
+          </SampleList>
+        )}
+        <QueuedScopeNote
+          running={purgeRunning !== null}
+          scope="A purge that waits is held to this duplicate set: if it changed meanwhile, the purge is refused rather than widened."
+        />
+      </ConfirmDialog>
+      <ConfirmDialog
+        open={verbConfirming && verbPreview !== null}
+        title={`Purge ${previewedVerbs.length === 1 ? "this command" : `${previewedVerbs.length} commands`}?`}
+        confirmLabel={purgeRunning ? "Queue it" : `Purge ${(verbPreview?.total ?? 0).toLocaleString()} entries`}
+        busyLabel="Deleting…"
+        busy={mutating}
+        onConfirm={() => void purgeVerbs()}
+        onClose={() => setVerbConfirming(false)}
+      >
+        {verbPreview && (
+          <>
+            <p>
+              <span className="font-semibold text-ink">{verbPreview.total.toLocaleString()}</span> entries go: everything
+              invoking {previewedVerbs.map((v) => `\`${v}\``).join(", ")}, with arguments or bare
+              {verbPreview.bare > 0 && ` (${verbPreview.bare.toLocaleString()} bare)`}. Commands that merely share an
+              opening (<code className="font-mono">lsof</code> for <code className="font-mono">ls</code>) are not
+              touched.
+            </p>
+            {verbPreview.bareKept > 0 && (
+              <p className="text-xs">
+                {verbPreview.bareKept.toLocaleString()} bare invocation{verbPreview.bareKept === 1 ? "" : "s"} stay:
+                removing those by exact match would also take a longer command that starts the same way.
+              </p>
+            )}
+          </>
+        )}
+        <QueuedScopeNote
+          running={purgeRunning !== null}
+          scope="A purge that waits removes the commands with arguments that match when each verb's turn comes, recorded meanwhile included; the bare and separator copies stay held to this preview, and if they moved only that half is refused."
+        />
+      </ConfirmDialog>
 
       {result && (
         <pre className="mt-5 rounded-lg bg-raised border border-line p-4 text-xs text-ink-muted whitespace-pre-wrap">

@@ -5,6 +5,15 @@ import { usePurgeJobStore } from "../stores/purge-job-store";
 
 export type { PurgeJobSpec, PurgeJobState };
 
+/**
+ * A purge as the page asks for one. History's filters go as History's list
+ * sends them (lib/history-filters' filtersToBody), and the server reads them
+ * the same way it reads the list's.
+ */
+export type PurgeRequest =
+  | Exclude<PurgeJobSpec, { kind: "filter" }>
+  | { kind: "filter"; filters: Record<string, string | number> };
+
 /** Whether the page is receiving a job's progress. */
 /** What starting a purge did: started it, or queued it at `position`. */
 export type StartAnswer = { job: PurgeJobState } | { queued: QueuedPurge; position: number };
@@ -136,7 +145,7 @@ export function usePurgeJob(onFinish: (job: PurgeJobState) => void) {
    * server's reason, such as the same purge already queued.
    */
   const start = useCallback(
-    async (spec: PurgeJobSpec): Promise<StartAnswer> => {
+    async (spec: PurgeRequest): Promise<StartAnswer> => {
       const answer = await postJson<{ job: PurgeJobState } | { queued: QueuedPurge; position: number }>("/api/jobs", spec, {
         expect: (v) => {
           const b = v as { job?: { id?: unknown }; queued?: { id?: unknown } };

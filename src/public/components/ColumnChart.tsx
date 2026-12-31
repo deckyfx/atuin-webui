@@ -10,6 +10,8 @@ export interface Column {
   tick?: string;
   /** Full accessible name, e.g. "09:00–10:00: 1,204 commands". */
   description: string;
+  /** Where the column leads (History filtered to its bucket). */
+  href?: string;
 }
 
 interface Props {
@@ -24,10 +26,9 @@ interface Props {
 /**
  * Magnitude over ordered buckets (hours of the day, recent dates).
  *
- * The same anatomy as ActivityChart — one series in the accent hue, no legend,
- * two labelled gridlines, focusable columns with an exact value on hover or
- * focus — but with caller-supplied ticks and accessible names, since the
- * buckets here are not always days.
+ * One series in the accent hue, no legend, two labelled gridlines, focusable
+ * columns with an exact value on hover or focus, with caller-supplied ticks
+ * and accessible names, since the buckets are not always days.
  */
 export function ColumnChart({ columns, label, height = 160, emptyText = "Nothing recorded." }: Props) {
   // Tracked apart so the pointer leaving the plot falls back to the column
@@ -90,21 +91,35 @@ export function ColumnChart({ columns, label, height = 160, emptyText = "Nothing
           return (
             <g key={c.key}>
               {/* Hit target spans the full slot, larger than the mark, and is
-                  the focus stop that carries the exact value. */}
-              <rect
-                x={x}
-                y={0}
-                width={slot}
-                height={height}
-                fill="transparent"
-                tabIndex={0}
-                role="img"
-                aria-label={c.description}
-                onMouseEnter={() => setHover(i)}
-                onMouseLeave={() => setHover(null)}
-                onFocus={() => setFocus(i)}
-                onBlur={() => setFocus(null)}
-              />
+                  the focus stop that carries the exact value: a link when the
+                  column leads somewhere, an image otherwise. */}
+              {c.href ? (
+                <a
+                  href={c.href}
+                  aria-label={`${c.description}, show in History`}
+                  onMouseEnter={() => setHover(i)}
+                  onMouseLeave={() => setHover(null)}
+                  onFocus={() => setFocus(i)}
+                  onBlur={() => setFocus(null)}
+                >
+                  <rect x={x} y={0} width={slot} height={height} fill="transparent" className="cursor-pointer" />
+                </a>
+              ) : (
+                <rect
+                  x={x}
+                  y={0}
+                  width={slot}
+                  height={height}
+                  fill="transparent"
+                  tabIndex={0}
+                  role="img"
+                  aria-label={c.description}
+                  onMouseEnter={() => setHover(i)}
+                  onMouseLeave={() => setHover(null)}
+                  onFocus={() => setFocus(i)}
+                  onBlur={() => setFocus(null)}
+                />
+              )}
               <rect
                 x={x}
                 y={height - h}

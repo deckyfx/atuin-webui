@@ -5,7 +5,6 @@ import { flushSync } from "react-dom";
 const SECTIONS = [
   "overview",
   "analysis",
-  "insights",
   "history",
   "secrets",
   "audit",
@@ -74,6 +73,8 @@ export function parseHash(hash: string): Route {
   const [head, ...rest] = raw.split("/").filter(Boolean);
   // Batch Prune is the Cleanup page's Custom tab now; old links land there.
   if (head === "prune") return { section: "analysis", rest: ["custom"], query: {} };
+  // Insights is part of the Overview now.
+  if (head === "insights") return { section: "overview", rest: [], query: {} };
   const section = SECTIONS.find((s) => s === head);
   if (!section) return DEFAULT;
   return { section, rest: rest.map((r) => safeDecode(r)), query };

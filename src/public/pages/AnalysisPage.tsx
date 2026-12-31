@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Eraser, Trash2, Eye, AlertTriangle, X, Info, Loader2, WifiOff, Layers, SlidersHorizontal, Scissors } from "lucide-react";
+import { Eraser, Trash2, Eye, X, Info, Loader2, WifiOff, Layers, SlidersHorizontal, Scissors } from "lucide-react";
 import { Card, Skeleton } from "../components/Card";
 import { getJson, errorMessage, hasNumber } from "../lib/http";
 import type { SearchRule } from "../../services/atuin-cli";
@@ -9,6 +9,9 @@ import { estimateDuration } from "../lib/estimate-duration";
 import { MeasureCard } from "../components/MeasureCard";
 import { MEASURES } from "../../lib/measures";
 import { QueuePanel, QueuedScopeNote } from "../components/QueuePanel";
+import { ConfirmDialog } from "../components/ConfirmDialog";
+import { SampleList } from "../components/SampleList";
+import { OutcomeCleanup } from "../components/OutcomeCleanup";
 import { usePurgeJobStore } from "../stores/purge-job-store";
 import { toHash, useRouteStore } from "../stores/route-store";
 import { PruneTools } from "../components/PruneTools";
@@ -179,6 +182,7 @@ export function AnalysisPage() {
   const [busy, setBusy] = useState<string | null>(null);
   const push = useToastStore((s) => s.push);
   const seq = useRef(0);
+  const sampleSeq = useRef(0);
 
   // Near-duplicates are computed on demand: the pass is ~1.5s over the whole
   // history, which is fine for a button and wrong for a page load.
@@ -222,6 +226,7 @@ export function AnalysisPage() {
     load();
   });
   const jobRunning = purgeJob.running !== null;
+  const confirmingCategory = confirming ? analysis?.categories.find((c) => c.id === confirming.id) : undefined;
   const queued = usePurgeJobStore((st) => st.queue.length);
   const finishedLately = usePurgeJobStore((st) => st.recent.length);
   const tabParam = useRouteStore((st) => st.route.rest[0]);
@@ -234,13 +239,22 @@ export function AnalysisPage() {
     }
   }
 
+  /** Opens a category's sample, or closes it when it is the one open. */
   async function showSample(id: string) {
+    if (sample?.id === id) {
+      sampleSeq.current += 1;
+      setSample(null);
+      return;
+    }
     setSample(null);
+    // Only the latest request lands: an older one for another group must not
+    // replace the sample a confirmation is waiting for.
+    const mine = ++sampleSeq.current;
     try {
       const body = await getJson<{ sample: string[] }>(`/api/history/analysis/${id}/sample`);
-      setSample({ id, lines: body.sample });
+      if (mine === sampleSeq.current) setSample({ id, lines: body.sample });
     } catch (err) {
-      push("error", errorMessage(err, "Could not read a sample."));
+      if (mine === sampleSeq.current) push("error", errorMessage(err, "Could not read a sample."));
     }
   }
 
@@ -512,49 +526,23 @@ export function AnalysisPage() {
                   </div>
                 )}
 
-                {fuzzy.removable > 0 &&
-                  (fuzzyConfirm ? (
-                    <div className="mt-3 rounded-lg border border-danger/40 bg-danger-soft p-3">
-                      <p className="text-xs text-danger inline-flex items-center gap-1.5">
-                        <AlertTriangle size={13} />
-                        Removes {fuzzy.removable.toLocaleString()} commands on every synced
-                        machine. There is no undo.
-                      </p>
-                      <QueuedScopeNote running={jobRunning} />
-                      <div className="flex items-center gap-2 mt-3">
-                        <button
-                          onClick={() => void purgeFuzzy()}
-                          disabled={fuzzyBusy || fuzzyStarting}
-                          className="rounded-lg bg-danger px-3 py-1.5 text-xs font-medium text-surface disabled:opacity-50"
-                        >
-                          {jobRunning ? "Yes, queue it" : "Yes, purge"}
-                        </button>
-                        <button
-                          onClick={() => setFuzzyConfirm(false)}
-                          disabled={fuzzyBusy}
-                          className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs text-ink-muted hover:text-ink"
-                        >
-                          <X size={13} />
-                          Cancel
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <button
-                      onClick={() => setFuzzyConfirm(true)}
-                      disabled={fuzzyBusy}
-                      className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-danger/40 bg-danger-soft px-3 py-1.5 text-xs font-medium text-danger disabled:opacity-50 hover:brightness-110"
-                    >
-                      <Trash2 size={13} />
-                      Purge {fuzzy.removable.toLocaleString()}…
-                    </button>
-                  ))}
+                {fuzzy.removable > 0 && (
+                  <button
+                    onClick={() => setFuzzyConfirm(true)}
+                    disabled={fuzzyBusy}
+                    className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-danger/40 bg-danger-soft px-3 py-1.5 text-xs font-medium text-danger disabled:opacity-50 hover:brightness-110"
+                  >
+                    <Trash2 size={13} />
+                    Purge {fuzzy.removable.toLocaleString()}…
+                  </button>
+                )}
               </div>
             )}
           </Card>
         </>
       ) : (
         <>
+          <OutcomeCleanup startJob={purgeJob.start} onStarted={sayIfQueued} />
           {analysis.categories.map((c) => (
             <div key={c.id} className="rounded-xl border border-line bg-raised p-5">
               <div className="flex items-start justify-between gap-4">
@@ -592,14 +580,19 @@ export function AnalysisPage() {
                 <div className="flex shrink-0 gap-2">
                   <button
                     onClick={() => void showSample(c.id)}
+                    aria-expanded={sample?.id === c.id}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1.5 text-xs text-ink-muted hover:text-ink hover:bg-hover"
                   >
                     <Eye size={13} />
-                    Sample
+                    {sample?.id === c.id ? "Hide sample" : "Sample"}
                   </button>
                   {c.purgeable && c.count > 0 && (
                     <button
-                      onClick={() => setConfirming({ id: c.id, count: c.count })}
+                      onClick={() => {
+                        setConfirming({ id: c.id, count: c.count });
+                        // The dialog lists what goes: this category's sample.
+                        if (sample?.id !== c.id) void showSample(c.id);
+                      }}
                       // Queued behind a running purge, if there is one.
                       disabled={busy !== null}
                       className="inline-flex items-center gap-1.5 rounded-lg border border-danger/40 bg-danger-soft px-2.5 py-1.5 text-xs font-medium text-danger disabled:opacity-50 hover:brightness-110"
@@ -625,38 +618,74 @@ export function AnalysisPage() {
                 </div>
               )}
 
-              {confirming?.id === c.id && (
-                <div className="mt-3 rounded-lg border border-danger/40 bg-danger-soft p-3">
-                  <p className="text-xs text-danger inline-flex items-center gap-1.5">
-                    <AlertTriangle size={13} />
-                    Removes about {confirming.count.toLocaleString()} commands on every
-                    synced machine. There is no undo.
-                  </p>
-                  <QueuedScopeNote running={jobRunning} />
-                  <div className="flex items-center gap-2 mt-3">
-                    <button
-                      onClick={() => void purge(c)}
-                      disabled={busy !== null}
-                      className="rounded-lg bg-danger px-3 py-1.5 text-xs font-medium text-surface disabled:opacity-50"
-                    >
-                      {busy === c.id ? "Starting…" : jobRunning ? "Yes, queue it" : "Yes, purge"}
-                    </button>
-                    <button
-                      onClick={() => setConfirming(null)}
-                      disabled={busy === c.id}
-                      className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs text-ink-muted hover:text-ink disabled:opacity-50"
-                    >
-                      <X size={13} />
-                      Cancel
-                    </button>
-                  </div>
-                </div>
-              )}
             </div>
           ))}
         </>
       )}
     </div>
+    <ConfirmDialog
+      open={confirming !== null && confirmingCategory !== undefined}
+      title={`Purge ${confirmingCategory?.label ?? "this group"}?`}
+      confirmLabel={jobRunning ? "Queue it" : `Purge about ${(confirming?.count ?? 0).toLocaleString()}`}
+      busy={busy !== null}
+      onConfirm={() => {
+        if (confirmingCategory) void purge(confirmingCategory);
+      }}
+      onClose={() => setConfirming(null)}
+    >
+      <p>
+        Removes about <span className="font-semibold text-ink">{(confirming?.count ?? 0).toLocaleString()}</span>{" "}
+        commands: {confirmingCategory?.description}
+      </p>
+      {confirmingCategory?.cost && (
+        <p className="text-xs">
+          <span className="font-medium">What you lose:</span> {confirmingCategory.cost}
+        </p>
+      )}
+      {sample && sample.id === confirming?.id ? (
+        <SampleList>
+          {sample.lines.length === 0 && <p className="text-xs text-ink-subtle">Nothing in this group.</p>}
+          {sample.lines.map((line, i) => (
+            <code key={i} className="block truncate font-mono text-xs text-ink-muted">
+              {line.split("\n")[0]}
+              {line.includes("\n") && " …"}
+            </code>
+          ))}
+        </SampleList>
+      ) : (
+        <p className="text-xs text-ink-subtle">Loading a sample…</p>
+      )}
+      <QueuedScopeNote running={jobRunning} />
+    </ConfirmDialog>
+    <ConfirmDialog
+      open={fuzzyConfirm && fuzzy !== null}
+      title="Purge near-duplicates?"
+      confirmLabel={jobRunning ? "Queue it" : `Purge ${(fuzzy?.removable ?? 0).toLocaleString()}`}
+      busy={fuzzyBusy || fuzzyStarting}
+      onConfirm={() => void purgeFuzzy()}
+      onClose={() => setFuzzyConfirm(false)}
+    >
+      <p>
+        Removes <span className="font-semibold text-ink">{(fuzzy?.removable ?? 0).toLocaleString()}</span> commands
+        across {(fuzzy?.clusters ?? 0).toLocaleString()} clusters at {Math.round(threshold * 100)}%, keeping one of
+        each.
+      </p>
+      {fuzzy && fuzzy.sample.length > 0 && (
+        <SampleList label="Loosest matches: the ones to check">
+          {fuzzy.sample.map((cl, i) => (
+            <div key={i} className="text-xs">
+              <code className="block truncate font-mono text-ink-muted">keep: {cl.keep.split("\n")[0]}</code>
+              {cl.remove.map((r, j) => (
+                <code key={j} className="block truncate pl-4 font-mono text-ink-subtle">
+                  drop: {r.split("\n")[0]} <span className="opacity-60">({Math.round(cl.worst * 100)}%)</span>
+                </code>
+              ))}
+            </div>
+          ))}
+        </SampleList>
+      )}
+      <QueuedScopeNote running={jobRunning} />
+    </ConfirmDialog>
     <div className="hidden xl:block xl:sticky xl:top-16">
       <QueuePanel />
     </div>

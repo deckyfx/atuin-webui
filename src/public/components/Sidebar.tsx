@@ -9,7 +9,6 @@ import {
   Keyboard,
   Eraser,
   Stethoscope,
-  Lightbulb,
   ShieldAlert,
 } from "lucide-react";
 import { toHash, useRouteStore } from "../stores/route-store";
@@ -43,7 +42,6 @@ export const NAV_GROUPS: NavGroupDef[] = [
     items: [
       { id: "overview", label: "Overview", icon: LayoutDashboard },
       { id: "analysis", label: "Cleanup", icon: Eraser },
-      { id: "insights", label: "Insights", icon: Lightbulb },
       { id: "history", label: "History", icon: Terminal, rest: ["list"] },
       { id: "secrets", label: "Secrets", icon: ShieldAlert },
       { id: "audit", label: "Audit Log", icon: ScrollText },

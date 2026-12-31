@@ -6,6 +6,8 @@ import { describeCutoff, measureOf, refuseCutoff, type MeasureId } from "../lib/
 import { pruneByRule, pruneDuplicates, pruneVerbs, STOPPED_BEFORE_DELETE, type ExpectedBare } from "./prune-runs";
 import type { SearchRule } from "./atuin-cli";
 import { describeVerbPurge } from "../lib/verb-purge-result";
+import { describeFilters, type HistoryFilters } from "../stores/history-query";
+import type { SQL } from "drizzle-orm";
 
 /**
  * Purges that delete commands one at a time, run on the server.
@@ -45,7 +47,13 @@ export type PurgeJobSpec =
    */
   | { kind: "rule"; rule: SearchRule }
   | { kind: "verbs"; verbs: string[]; expected?: ExpectedBare[] }
-  | { kind: "dedup"; expectedFingerprint: string };
+  | { kind: "dedup"; expectedFingerprint: string }
+  /**
+   * What History's filters match: the commands whose every live run does,
+   * each held to the filters again right before its delete (a run recorded
+   * since that falls outside them keeps the command).
+   */
+  | { kind: "filter"; filters: HistoryFilters };
 
 export type PurgeJobStatus = "running" | "done" | "stopped" | "cancelled" | "failed";
 
@@ -124,7 +132,9 @@ const RECENT_MAX = QUEUE_MAX + 1;
 /** A spec's guards and label, worked out when it is started or queued. */
 interface Resolved {
   label: string;
-  everyCopy?: string;
+  everyCopy?: string | SQL | (() => SQL);
+  /** What a copy breaking `everyCopy` is, for the refusal (ExactDelete.run). */
+  everyCopyBroken?: string;
   atuinAuthor?: string;
 }
 
@@ -259,7 +269,11 @@ export class PurgeJobs {
       message: null,
     };
     const job = this.job;
-    void this.run(job, { everyCopy: resolved.everyCopy, atuinAuthor: resolved.atuinAuthor });
+    void this.run(job, {
+      everyCopy: resolved.everyCopy,
+      everyCopyBroken: resolved.everyCopyBroken,
+      atuinAuthor: resolved.atuinAuthor,
+    });
     return { ...job };
   }
 
@@ -292,7 +306,10 @@ export class PurgeJobs {
     return () => this.listeners.delete(listener);
   }
 
-  private async run(job: PurgeJobState, guard: { everyCopy?: string; atuinAuthor?: string }): Promise<void> {
+  private async run(
+    job: PurgeJobState,
+    guard: { everyCopy?: string | SQL | (() => SQL); everyCopyBroken?: string; atuinAuthor?: string }
+  ): Promise<void> {
     const spec = job.spec;
     if (spec.kind === "rule" || spec.kind === "verbs" || spec.kind === "dedup") return this.runPrune(job, spec);
     try {
@@ -310,7 +327,9 @@ export class PurgeJobs {
           : spec.kind === "measure"
             ? // Checked by start(): a job only exists for a known measure.
               await HistoryStore.measuredCandidates(measureOf(spec.measure)!, spec.min, asked)
-            : await HistoryStore.nearDuplicateRemovals(spec.threshold, asked);
+            : spec.kind === "filter"
+              ? HistoryStore.filterCandidates(spec.filters, asked)
+              : await HistoryStore.nearDuplicateRemovals(spec.threshold, asked);
       if (this.cancelled) return this.finish(job, "cancelled");
       const pending = listed.slice(0, this.listingMax);
       job.total = pending.length;
@@ -348,6 +367,7 @@ export class PurgeJobs {
           commands,
           run: {
             ...(guard.everyCopy !== undefined ? { everyCopy: guard.everyCopy } : {}),
+            ...(guard.everyCopyBroken !== undefined ? { everyCopyBroken: guard.everyCopyBroken } : {}),
             ...(guard.atuinAuthor !== undefined ? { atuinAuthor: guard.atuinAuthor } : {}),
             onResult: (result) => {
               tally(job, result);
@@ -542,6 +562,28 @@ function resolve(spec: PurgeJobSpec): ({ ok: true } & Resolved) | StartRefusal {
     return { ok: true, label: `Verbs: ${shown}${more}` };
   }
   if (spec.kind === "dedup") return { ok: true, label: "Exact duplicates" };
+  if (spec.kind === "filter") {
+    // Only what this history.db can apply counts: an author filter on a
+    // database without the column, or a bound past every timestamp, would
+    // leave the purge unfiltered.
+    const unappliable = HistoryStore.filtersUnappliable(spec.filters);
+    if (unappliable) return { ok: false, status: 422, message: unappliable };
+    if (!HistoryStore.filtersApply(spec.filters)) {
+      return { ok: false, status: 422, message: "Refusing a purge with no filter: it would take the whole history." };
+    }
+    const filters = spec.filters;
+    return {
+      ok: true,
+      label: `History: ${describeFilters(filters)}`,
+      // History's filters, held right before each delete to every live copy,
+      // and built afresh each time (a local hour's offsets follow the history).
+      everyCopy: () => HistoryStore.filterCondition(filters),
+      everyCopyBroken: "outside these filters (recorded since the purge listed it)",
+      // As the Agent-run category: atuin's own delete is held to agent copies
+      // too, so one a person types while it runs is never taken with them.
+      ...(filters.author === "agent" ? { atuinAuthor: "$all-agent" } : {}),
+    };
+  }
   return { ok: true, label: "Near-duplicates" };
 }
 
@@ -572,7 +614,29 @@ function specKey(spec: PurgeJobSpec): string {
       return `verbs:${JSON.stringify([...spec.verbs].map((v) => v.trim()).sort())}`;
     case "dedup":
       return "dedup";
+    case "filter":
+      // Keys sorted, words in order of no importance: the same filters spelled
+      // two ways are one purge.
+      return `filter:${JSON.stringify(canonicalFilters(spec.filters))}`;
   }
+}
+
+/**
+ * `filters` with what does not change the query left out, so the same purge
+ * spelled two ways has one key: defaults (contains, UTC), a match mode with
+ * no search, a zone with no hour or weekday, and the order of words.
+ */
+function canonicalFilters(filters: HistoryFilters): Array<[string, unknown]> {
+  const local = filters.hour !== undefined || filters.weekday !== undefined;
+  const canonical: Record<string, unknown> = {
+    ...filters,
+    match: filters.search && filters.match && filters.match !== "contains" ? filters.match : undefined,
+    words: filters.words?.length ? [...new Set(filters.words)].sort() : undefined,
+    timeZone: local ? (filters.timeZone ?? "UTC") : undefined,
+  };
+  return Object.entries(canonical)
+    .filter(([, v]) => v !== undefined && v !== "")
+    .sort(([a], [b]) => a.localeCompare(b));
 }
 
 /** What a job's audit entries name as the scope of each batch. */
@@ -584,6 +648,8 @@ function auditScope(spec: PurgeJobSpec): Record<string, string | number> {
       return { measure: spec.measure, min: spec.min };
     case "near-duplicates":
       return { nearDuplicates: spec.threshold };
+    case "filter":
+      return { filters: describeFilters(spec.filters) };
     // Not batched: each audits itself (services/prune-runs).
     case "rule":
     case "verbs":

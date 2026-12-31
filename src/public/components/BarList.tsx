@@ -5,6 +5,8 @@ interface Item {
   label: string;
   value: number;
   color?: string;
+  /** Where the row leads (History filtered to it). */
+  href?: string;
 }
 
 interface Props {
@@ -27,13 +29,17 @@ export function BarList({ items, unit, onSelect }: Props) {
     <div className="space-y-1.5">
       {items.map((item) => {
         const pct = (item.value / max) * 100;
-        const Row = onSelect ? "button" : "div";
+        const Row = item.href ? "a" : onSelect ? "button" : "div";
         return (
           <Row
             key={item.label}
-            {...(onSelect ? { onClick: () => onSelect(item.label), type: "button" as const } : {})}
-            className={`w-full flex items-center gap-3 group text-left ${
-              onSelect ? "cursor-pointer" : ""
+            {...(item.href
+              ? { href: item.href, title: `${item.label}: show in History` }
+              : onSelect
+                ? { onClick: () => onSelect(item.label), type: "button" as const }
+                : {})}
+            className={`w-full flex items-center gap-3 group text-left rounded ${
+              item.href || onSelect ? "cursor-pointer hover:bg-hover" : ""
             }`}
           >
             <span className="w-40 shrink-0 truncate font-mono text-xs text-ink-muted" title={item.label}>

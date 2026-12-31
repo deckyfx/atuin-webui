@@ -1,7 +1,9 @@
 import React, { useEffect, useId, useState } from "react";
-import { AlertTriangle, Eye, Info, Trash2, X } from "lucide-react";
+import { Eye, Info, Trash2 } from "lucide-react";
 import { Card } from "./Card";
 import { QueuedScopeNote } from "./QueuePanel";
+import { ConfirmDialog } from "./ConfirmDialog";
+import { SampleList } from "./SampleList";
 import { errorMessage, getJson, hasNumber, isAbort } from "../lib/http";
 import { estimateDuration } from "../lib/estimate-duration";
 import { describeCutoff, refuseCutoff, type Measure } from "../../lib/measures";
@@ -195,7 +197,7 @@ export function MeasureCard({
           <Eye size={13} />
           {showSample ? "Hide sample" : "Sample"}
         </button>
-        {current && current.distinct > 0 && !confirming && (
+        {current && current.distinct > 0 && (
           <button
             type="button"
             onClick={() => setConfirming(true)}
@@ -225,40 +227,31 @@ export function MeasureCard({
         </div>
       )}
 
-      {confirming && current && (
-        <div className="mt-3 rounded-lg border border-danger/40 bg-danger-soft p-3">
-          <p className="text-xs text-danger inline-flex items-center gap-1.5">
-            <AlertTriangle size={13} />
-            Removes about {current.distinct.toLocaleString()} commands ({cutoff}) on every synced machine. There
-            is no undo.
-          </p>
-          <QueuedScopeNote running={jobRunning} />
-          {startError && (
-            <p role="alert" className="text-xs text-danger mt-2">
-              {startError}
-            </p>
-          )}
-          <div className="flex items-center gap-2 mt-3">
-            <button
-              type="button"
-              onClick={() => void purge()}
-              disabled={starting}
-              className="rounded-lg bg-danger px-3 py-1.5 text-xs font-medium text-surface disabled:opacity-50"
-            >
-              {starting ? "Starting…" : jobRunning ? "Yes, queue it" : "Yes, purge"}
-            </button>
-            <button
-              type="button"
-              onClick={() => setConfirming(false)}
-              disabled={starting}
-              className="inline-flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs text-ink-muted hover:text-ink disabled:opacity-50"
-            >
-              <X size={13} />
-              Cancel
-            </button>
-          </div>
-        </div>
-      )}
+      <ConfirmDialog
+        open={confirming && current !== null && current !== undefined}
+        title={`Purge ${measure.label.toLowerCase()} (${cutoff})?`}
+        confirmLabel={jobRunning ? "Queue it" : `Purge about ${(current?.distinct ?? 0).toLocaleString()}`}
+        busy={starting}
+        error={startError}
+        onConfirm={() => void purge()}
+        onClose={() => setConfirming(false)}
+      >
+        <p>
+          Removes about <span className="font-semibold text-ink">{(current?.distinct ?? 0).toLocaleString()}</span>{" "}
+          commands ({cutoff}).
+        </p>
+        {current && current.sample.length > 0 && (
+          <SampleList label="Just over the cut-off: the ones it only just takes">
+            {current.sample.map((line, i) => (
+              <code key={i} className="block truncate font-mono text-xs text-ink-muted">
+                {line.split("\n")[0]}
+                {line.includes("\n") && " …"}
+              </code>
+            ))}
+          </SampleList>
+        )}
+        <QueuedScopeNote running={jobRunning} />
+      </ConfirmDialog>
     </Card>
   );
 }

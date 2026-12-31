@@ -1,6 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import { sql } from "drizzle-orm";
-import { historyCapabilities, searchHistory, sessionContext } from "../history-query";
+import {
+  describeFilters,
+  filterCandidates,
+  filterPreview,
+  filtersApply,
+  filtersNarrow,
+  filtersUnappliable,
+  historyCapabilities,
+  searchHistory,
+  sessionContext,
+} from "../history-query";
 import { historyFixture } from "./history-fixture";
 import type { FixtureRow } from "./history-fixture";
 
@@ -55,6 +65,27 @@ for (const modern of [true, false]) {
       expect(await ids({ search: "git push", match: "exact" })).toEqual([]);
       expect(await ids({ search: "GIT push", match: "exact" })).toEqual(["a5"]);
       expect(await ids({ search: "git", match: "contains" })).toEqual(["b2", "a5", "a1"]);
+    });
+
+    test("a machine name matches every user on it; a full hostname matches exactly", async () => {
+      expect(await ids({ hostname: "other" })).toEqual(["b2", "b1"]);
+      expect(await ids({ hostname: "other:u" })).toEqual(["b2", "b1"]);
+      expect(await ids({ hostname: "other:someone" })).toEqual([]);
+    });
+
+    test("a colon-free hostname still matches its own rows, as a session filter sends it", async () => {
+      const db2 = historyFixture(
+        [
+          { id: "m1", at: T0, command: "ls", hostname: "box.local" },
+          { id: "m2", at: T0 + 1, command: "ls", hostname: "box:me" },
+          { id: "m3", at: T0 + 2, command: "ls", hostname: "elsewhere:me" },
+        ],
+        modern
+      );
+      const q = async (hostname: string) => (await searchHistory(db2, { hostname })).rows.map((r) => r.id);
+      expect(await q("box.local")).toEqual(["m1"]);
+      // The machine name still reaches both: `.local` dropped, user dropped.
+      expect(await q("box")).toEqual(["m2", "m1"]);
     });
 
     test("filters by session", async () => {
@@ -266,5 +297,118 @@ describe("status filter, as atuin counts outcomes", () => {
     expect(await ids("success")).toEqual(["ok"]);
     expect(await ids("unknown")).toEqual(["unk"]);
     expect(await ids("failed")).toEqual(["sig", "bad"]);
+  });
+});
+
+describe("first words, failed-or-unknown, local hour and weekday", () => {
+  const at = (iso: string) => Date.parse(iso);
+  const db = historyFixture(
+    [
+      { id: "w1", at: at("2026-01-15T12:00:00Z"), command: "cd /tmp", exit: 0 },
+      { id: "w2", at: at("2026-07-15T12:00:00Z"), command: "ls -la", exit: 1 },
+      { id: "w3", at: at("2026-07-15T23:30:00Z"), command: "cdx run", exit: -1 },
+      { id: "w4", at: at("2026-07-16T08:00:00Z"), command: "pwd", exit: 0 },
+    ],
+    true
+  );
+  const ids = async (q: Parameters<typeof searchHistory>[1]) => (await searchHistory(db, q)).rows.map((r) => r.id);
+
+  test("first words match the whole first word, as the verb counts do", async () => {
+    expect(await ids({ words: ["cd", "pwd"] })).toEqual(["w4", "w1"]);
+  });
+
+  test("a first word ends at an operator or whitespace, as the failure chart reads it", async () => {
+    const words = historyFixture(
+      [
+        { id: "s1", at: T0, command: "false;false" },
+        { id: "s2", at: T0 + 1, command: "ls|grep x" },
+        { id: "s3", at: T0 + 2, command: " git status" },
+        { id: "s4", at: T0 + 3, command: "lsof -i" },
+        { id: "s5", at: T0 + 4, command: "(cd x)" },
+      ],
+      true
+    );
+    const w = async (list: string[]) => (await searchHistory(words, { words: list })).rows.map((r) => r.id);
+    expect(await w(["false"])).toEqual(["s1"]);
+    expect(await w(["ls"])).toEqual(["s2"]);
+    expect(await w(["git"])).toEqual(["s3"]);
+    expect(await w(["(cd"])).toEqual(["s5"]);
+  });
+
+  test("unsuccessful is every run but a success", async () => {
+    expect(await ids({ status: "unsuccessful" })).toEqual(["w3", "w2"]);
+  });
+
+  test("hour and weekday are read in the zone, through its DST change", async () => {
+    // 12:00 UTC is 13:00 in Berlin in January (CET) and 14:00 in July (CEST).
+    expect(await ids({ hour: 13, timeZone: "Europe/Berlin" })).toEqual(["w1"]);
+    expect(await ids({ hour: 14, timeZone: "Europe/Berlin" })).toEqual(["w2"]);
+    // 23:30 UTC on Wednesday 15 July is 01:30 on Thursday in Berlin.
+    expect(await ids({ weekday: 4, timeZone: "Europe/Berlin" })).toEqual(["w4", "w3", "w1"]);
+    expect(await ids({ weekday: 3, timeZone: "Europe/Berlin" })).toEqual(["w2"]);
+    expect(await ids({ hour: 12, weekday: 3 })).toEqual(["w2"]);
+  });
+});
+
+describe("what a purge of the filters removes and keeps", () => {
+  const db = historyFixture(
+    [
+      { id: "m1", at: T0, command: "make test", exit: 2 },
+      { id: "m2", at: T0 + 1, command: "make test", exit: 0 },
+      { id: "m3", at: T0 + 2, command: "make lint", exit: 1 },
+      { id: "m4", at: T0 + 3, command: "make lint", exit: 1 },
+      { id: "m5", at: T0 + 4, command: "ls", exit: 1 },
+      { id: "m6", at: T0 + 5, command: "make lint", exit: 1, deleted: true },
+    ],
+    true
+  );
+
+  test("removes commands whose every live run matches; keeps the rest whole and says so", () => {
+    const filters = { status: "failed" as const, search: "make", match: "prefix" as const };
+    expect(filterPreview(db, filters)).toEqual({
+      rows: 3,
+      commands: 1,
+      removableRows: 2,
+      removableUnknown: 0,
+      kept: 1,
+      keptRows: 1,
+      sample: [{ command: "make lint", copies: 2 }],
+      keptSample: [{ command: "make test", matched: 1, total: 2 }],
+    });
+    expect(filterCandidates(db, filters, 10)).toEqual(["make lint"]);
+  });
+
+  test("a purge counts only the filters this history.db can apply", () => {
+    // An older client's history.db has neither author column: History lists
+    // it unfiltered by author, so a purge must not count the filter.
+    const old = historyFixture([{ id: "o1", at: T0, command: "ls" }], false);
+    expect(filtersApply(old, { author: "agent" })).toBe(false);
+    expect(filtersApply(db, { author: "agent" })).toBe(true);
+    expect(filtersApply(db, { to: 9_223_372_036_854 })).toBe(true);
+    expect(filtersApply(db, { to: 9_223_372_036_855 })).toBe(false);
+  });
+
+  test("refuses, for a purge, an author filter the history.db cannot apply", () => {
+    const old = historyFixture([{ id: "o1", at: T0, command: "ls" }], false);
+    expect(filtersUnappliable(old, { author: "human", status: "failed" })).toContain("cannot be purged by author");
+    expect(filtersUnappliable(db, { author: "human", status: "failed" })).toBeNull();
+  });
+
+  test("names date bounds in the zone they were picked in", () => {
+    // Local midnights in Tokyo (UTC+9): 1 December up to (not including) 6 December.
+    const from = Date.parse("2026-11-30T15:00:00Z");
+    const to = Date.parse("2026-12-05T15:00:00Z");
+    expect(describeFilters({ status: "failed", from, to, timeZone: "Asia/Tokyo" })).toBe(
+      "failed, from 2026-12-01, through 2026-12-05 (Asia/Tokyo)"
+    );
+  });
+
+  test("says whether filters narrow anything, and describes them", () => {
+    expect(filtersNarrow({})).toBe(false);
+    expect(filtersNarrow({ sort: "time" } as never)).toBe(false);
+    expect(filtersNarrow({ status: "unknown" })).toBe(true);
+    expect(describeFilters({ status: "unsuccessful", words: ["cd", "ls"], hour: 9 })).toBe(
+      "failed or exit unknown, first word cd, ls, at 09:00–09:59"
+    );
   });
 });
