@@ -119,15 +119,17 @@ curl -H "Authorization: Bearer adk_…" https://<dashboard>/api/history?search=d
 
 ### Sign-in with OIDC (Pocket ID)
 
-1. Create an OIDC client with the callback `<PUBLIC_URL>/auth/oidc/callback`.
+1. Create an OIDC client with the callback `<PUBLIC_URL>/auth/oidc/callback`,
+   one per address if `PUBLIC_URL` lists several (**Settings ›
+   Authentication** shows them once OIDC is on).
    In Pocket ID, set **Allowed User Groups** to **Unrestrict** (only the linked
    identity can sign in anyway).
 2. Set `OIDC_ENABLED=1`, `OIDC_ISSUER`, `OIDC_CLIENT_ID`,
    `OIDC_CLIENT_SECRET` and `PUBLIC_URL`, then restart.
-3. Sign in with your atuin password and choose **Profile → Sign-in with OIDC →
-   Link an identity**.
+3. Sign in with your atuin password and choose **Profile → OIDC link → Link an
+   identity**.
 
-Open the dashboard at `PUBLIC_URL` for OIDC sign-in. The atuin password keeps
+OIDC sign-in starts only at a `PUBLIC_URL` address. The atuin password keeps
 working.
 
 ## Run the binary
@@ -167,7 +169,7 @@ Environment variables, read by [`src/env-config.ts`](src/env-config.ts);
 | `OIDC_ENABLED` | off | Offer OIDC sign-in; then `OIDC_ISSUER`, `OIDC_CLIENT_ID` and `PUBLIC_URL` are required. |
 | `OIDC_CLIENT_SECRET` | unset | Leave unset for a public (PKCE) client. |
 | `OIDC_BUTTON_TEXT` | `Login with OIDC` | The sign-in button's text. |
-| `PUBLIC_URL` | unset | Where browsers open the dashboard, e.g. `http://atuin.home.lan`. |
+| `PUBLIC_URL` | unset | Where browsers open the dashboard, e.g. `http://atuin.home.lan`; several origins separated by commas. |
 | `DASHBOARD_CONFIG_DIR` | `~/.local/share/atuin-dashboard` | The dashboard's database, `api-token` and downloaded atuin. |
 
 ## How it works

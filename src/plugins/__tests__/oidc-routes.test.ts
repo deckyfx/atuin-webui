@@ -252,6 +252,23 @@ describe("signing in", () => {
     expect((await call("GET", await atProvider(secondUrl), { cookie: jar })).status).toBe(200);
   });
 
+  test("starts at any PUBLIC_URL origin, with that origin's callback", async () => {
+    await link(await signedIn());
+    const other = "https://atuin.example.com";
+    Bun.env.PUBLIC_URL = `${PUBLIC},${other}`;
+    const start = await call("POST", "/auth/oidc/login", { origin: other }, {});
+    expect(start.status).toBe(200);
+    const { url } = (await start.json()) as { url: string };
+    expect(new URL(url).searchParams.get("redirect_uri")).toBe(`${other}/auth/oidc/callback`);
+    const status = await call("GET", "/api/oidc", { cookie: cookieHeader(await signedIn()) });
+    expect(((await status.json()) as { callbackUrls: string[] }).callbackUrls).toEqual([
+      `${PUBLIC}/auth/oidc/callback`,
+      `${other}/auth/oidc/callback`,
+    ]);
+    const refused = await call("POST", "/auth/oidc/login", { origin: "http://evil.test" }, {});
+    expect(((await refused.json()) as { message: string }).message).toContain(`${PUBLIC} or ${other}`);
+  });
+
   test("refuses a start from another origin than PUBLIC_URL", async () => {
     await link(await signedIn());
     const res = await call("POST", "/auth/oidc/login", { origin: "http://evil.test" }, {});
@@ -310,7 +327,7 @@ describe("GET /api/oidc", () => {
     expect(await res.json()).toMatchObject({
       enabled: true,
       buttonText: "Login with OIDC",
-      callbackUrl: `${PUBLIC}/auth/oidc/callback`,
+      callbackUrls: [`${PUBLIC}/auth/oidc/callback`],
       link: { label: "ana@example.com", issuer: idp.issuer, current: true },
     });
 

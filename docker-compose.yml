@@ -66,7 +66,7 @@ services:
       # over the compose network, never crossing the host.
       ATUIN_SYNC_ADDRESS: "http://atuin:8888"
       # Optional sign-in with Pocket ID or another OpenID Connect provider;
-      # see the README. Register <PUBLIC_URL>/auth/oidc/callback there.
+      # see the README. Register <origin>/auth/oidc/callback there for each PUBLIC_URL origin.
       # OIDC_ENABLED: "1"
       # OIDC_ISSUER: "https://id.example.com"
       # OIDC_CLIENT_ID: "..."

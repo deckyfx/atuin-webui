@@ -10,6 +10,7 @@ import {
   Eraser,
   Stethoscope,
   ShieldAlert,
+  LockKeyhole,
 } from "lucide-react";
 import { toHash, useRouteStore } from "../stores/route-store";
 import { useStatusStore } from "../stores/status-store";
@@ -55,6 +56,10 @@ export const NAV_GROUPS: NavGroupDef[] = [
       { id: "sessions", label: "Sessions", icon: KeyRound },
       { id: "activity", label: "Activity", icon: Activity },
     ],
+  },
+  {
+    title: "Settings",
+    items: [{ id: "settings", label: "Authentication", icon: LockKeyhole, rest: ["authentication"] }],
   },
 ];
 

@@ -5,6 +5,7 @@ import { Avatar } from "../components/Avatar";
 import { deleteJson, errorMessage, getJson, HttpError, isArray, postJson, putJson } from "../lib/http";
 import { shownName, useProfileStore, type OwnerProfile } from "../stores/profile-store";
 import { useToastStore } from "../stores/toast-store";
+import { startsHere, useOidcStatus, type OidcStatus } from "../lib/oidc-status";
 
 /** An API key as GET /api/keys lists it: never the key itself. */
 interface ApiKey {
@@ -570,49 +571,25 @@ function AtuinKey() {
   );
 }
 
-/** GET /api/oidc: the OIDC settings and the owner's linked identity. */
-interface OidcStatus {
-  enabled: boolean;
-  buttonText: string | null;
-  issuer: string | null;
-  callbackUrl: string | null;
-  link: {
-    label: string | null;
-    issuer: string;
-    /** False when linked at another issuer than the one configured now. */
-    current: boolean;
-    createdAt: number;
-    lastUsedAt: number | null;
-  } | null;
-}
-
 /**
- * Sign-in with an OpenID Connect provider (Pocket ID): the callback URL to
- * register, and linking the one identity that may sign in.
+ * The one identity at the OIDC provider that may sign in, linked or unlinked
+ * here (the provider's settings are under Settings › Authentication).
  *
  * Linking asks for the atuin password, then leaves for the provider and comes
  * back here. Unlinking takes no password: the atuin password always still
  * signs in, so it can never lock the owner out.
  */
-function OidcSignIn() {
-  /** undefined: loading; "error": could not be loaded. */
-  const [status, setStatus] = useState<OidcStatus | undefined | "error">(undefined);
+function OidcLink({ status, reload }: { status: OidcStatus; reload: () => Promise<void> }) {
   const [prompting, setPrompting] = useState(false);
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [copied, setCopied] = useState(false);
   /** Unlink was pressed once and waits for its confirm. */
   const [confirmingUnlink, setConfirmingUnlink] = useState(false);
   const push = useToastStore((s) => s.push);
   const id = useId();
 
-  const load = () =>
-    getJson<OidcStatus>("/api/oidc")
-      .then(setStatus)
-      .catch(() => setStatus("error"));
   useEffect(() => {
-    void load();
     // Back from the provider with the browser's back button, the page can
     // come out of the back-forward cache still busy, every button disabled.
     const onShow = (e: PageTransitionEvent) => {
@@ -648,7 +625,7 @@ function OidcSignIn() {
     try {
       await deleteJson("/api/oidc/link");
       push("success", "Unlinked. Sign in with your atuin password from now on.");
-      await load();
+      await reload();
     } catch (err) {
       push("error", errorMessage(err, "Could not unlink."));
     } finally {
@@ -657,56 +634,12 @@ function OidcSignIn() {
     }
   }
 
-  async function copy(text: string) {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopied(true);
-    } catch {
-      // Refused clipboard: the URL stays selectable for a manual copy.
-    }
-  }
-
-  if (status === undefined) return <Skeleton height={80} />;
-  if (status === "error") {
-    return <p className="text-sm text-danger">Could not load the sign-in settings. Reload to try again.</p>;
-  }
-  if (!status.enabled) {
-    return (
-      <p className="text-xs text-ink-muted">
-        Off. To sign in with Pocket ID or another OpenID Connect provider, set{" "}
-        <code className="font-mono">OIDC_ENABLED=1</code>, <code className="font-mono">OIDC_ISSUER</code>,{" "}
-        <code className="font-mono">OIDC_CLIENT_ID</code>, <code className="font-mono">OIDC_CLIENT_SECRET</code> and{" "}
-        <code className="font-mono">PUBLIC_URL</code>, then restart. The README has the steps.
-      </p>
-    );
-  }
-
   const link = status.link;
+  // The provider sends the browser back to the address the link started at,
+  // so it can start only at one PUBLIC_URL lists.
+  const here = startsHere(status);
   return (
     <div className="space-y-4">
-      <div>
-        <p className={labelClass}>Callback URL to register at the provider</p>
-        <div className="flex items-center gap-2">
-          <code className="font-mono text-xs text-ink bg-surface border border-line rounded-lg px-3 py-2 break-all select-all flex-1">
-            {status.callbackUrl}
-          </code>
-          <button
-            type="button"
-            onClick={() => status.callbackUrl && void copy(status.callbackUrl)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-xs text-ink-muted hover:text-ink hover:bg-hover"
-          >
-            {copied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
-            {copied ? "Copied" : "Copy"}
-          </button>
-        </div>
-        <p className="text-xs text-ink-subtle mt-1">
-          Provider: <span className="font-mono">{status.issuer}</span>. In Pocket ID, a new client is limited to
-          user groups: under Allowed User Groups, choose Unrestrict (or add your group), or sign-in there fails
-          with "You're not allowed to access this service". Only the identity linked here can sign in to the
-          dashboard either way.
-        </p>
-      </div>
-
       <div>
         <p className={labelClass}>Linked identity</p>
         {link ? (
@@ -781,10 +714,17 @@ function OidcSignIn() {
         </form>
       ) : (
         <div className="flex flex-wrap gap-2">
+          {!here && (
+            <p role="note" className="basis-full text-xs text-warn">
+              Linking starts only at{" "}
+              {status.callbackUrls.map((url) => new URL(url).origin).join(" or ")}, the addresses in PUBLIC_URL. Open
+              the dashboard there; Settings › Authentication says how to add this one.
+            </p>
+          )}
           <button
             type="button"
             onClick={() => setPrompting(true)}
-            disabled={busy}
+            disabled={busy || !here}
             className="inline-flex items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-xs text-ink-muted hover:text-ink hover:bg-hover disabled:opacity-40"
           >
             <Link2 size={13} aria-hidden="true" />
@@ -838,6 +778,7 @@ export function ProfilePage() {
   const ensure = useProfileStore((s) => s.ensure);
   const retry = useProfileStore((s) => s.retry);
   useEffect(ensure, [ensure]);
+  const [oidc, reloadOidc] = useOidcStatus();
 
   return (
     <div className="p-8 max-w-3xl space-y-6">
@@ -873,9 +814,20 @@ export function ProfilePage() {
         <AtuinKey />
       </Card>
 
-      <Card title="Sign-in with OIDC" sub="Pocket ID or another OpenID Connect provider">
-        <OidcSignIn />
-      </Card>
+      {/* Only while OIDC is on: off, there is nothing to link (Settings ›
+          Authentication says how to turn it on). A failed load shows, so the
+          link controls never vanish without a word. */}
+      {oidc === "error" ? (
+        <Card title="OIDC link">
+          <p className="text-sm text-danger">Could not load the sign-in settings. Reload to try again.</p>
+        </Card>
+      ) : (
+        oidc?.enabled && (
+          <Card title="OIDC link" sub={`The identity that signs in with “${oidc.buttonText ?? "OIDC"}”`}>
+            <OidcLink status={oidc} reload={reloadOidc} />
+          </Card>
+        )
+      )}
 
       <Card title="API keys" sub="For agents and scripts">
         <div className="flex items-start gap-2 mb-1">
