@@ -63,48 +63,52 @@ interface Shot {
 }
 
 const SHOTS: Shot[] = [
-  { name: "overview-light", route: "overview", theme: "light" },
-  { name: "overview-dark", route: "overview", theme: "dark" },
-  { name: "history", route: "history/list", theme: "dark" },
+  { name: "overview", route: "overview", theme: "light" },
+  // History's filters as a link carries them: commands starting with "git".
+  { name: "history", route: "history/list?search=git&match=prefix", theme: "light" },
   {
     name: "secrets",
     route: "secrets",
-    theme: "dark",
+    theme: "light",
     // The scan runs on mount; wait for its result rather than the skeleton.
     act: async (page) => {
       await page.getByText("Commands scanned").waitFor();
     },
   },
+  { name: "analysis", route: "analysis/groups", theme: "light" },
   {
-    name: "analysis",
-    // Scan is on the Thresholds tab; Groups is the default.
+    name: "thresholds",
     route: "analysis/thresholds",
-    theme: "dark",
+    theme: "light",
     act: async (page) => {
       await page.getByRole("button", { name: "Scan" }).click();
-      await page.getByText(/removable across/).waitFor();
+      const result = page.getByText(/removable across/);
+      await result.waitFor();
+      // The card's heading at the top, its clusters below.
+      await page.getByText("Near-duplicates", { exact: true }).evaluate((el) => el.scrollIntoView({ block: "start" }));
     },
   },
   {
-    name: "prune-preview",
-    route: "prune",
-    theme: "dark",
+    name: "custom-purge",
+    // History's filters sent to the Custom tab: every failed run. The preview
+    // only counts; the purge button that would open the confirm is never pressed.
+    route: "analysis/custom?status=failed",
+    theme: "light",
     act: async (page) => {
-      // The rule preview runs `atuin search` without --delete. The confirm
-      // button that would delete is never pressed.
-      await page.getByLabel("Match").fill("demo_");
-      await page.getByLabel("Mode").selectOption("full-text");
-      await page.getByRole("button", { name: "Preview matches" }).click();
-      await page.getByText(/entries would be deleted/).waitFor();
+      await page.getByRole("button", { name: "Preview purge" }).click();
+      const result = page.getByText(/runs match\. A purge/);
+      await result.waitFor();
+      // The filters' last row and the preview below them.
+      await result.evaluate((el) => el.scrollIntoView({ block: "center" }));
     },
   },
-  { name: "doctor", route: "doctor", theme: "dark" },
-  { name: "users", route: "users", theme: "dark" },
-  { name: "activity", route: "activity", theme: "dark" },
+  { name: "doctor", route: "doctor", theme: "light" },
+  { name: "users", route: "users", theme: "light" },
+  { name: "activity", route: "activity", theme: "light" },
   {
     name: "mobile-nav",
     route: "overview",
-    theme: "dark",
+    theme: "light",
     mobile: true,
     act: async (page) => {
       const menu = page.getByRole("button", { name: "Menu" });
