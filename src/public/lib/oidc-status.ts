@@ -6,10 +6,23 @@ export interface OidcStatus {
   enabled: boolean;
   buttonText: string | null;
   issuer: string | null;
-  /** One per PUBLIC_URL origin; a sign-in starts only at one of these origins. */
+  /** One per allowed address (PUBLIC_URL); a sign-in starts only at one of these origins. */
   callbackUrls: string[];
-  /** No PUBLIC_URL: a sign-in starts at any address, with that address's callback. */
+  /** No allowed addresses: a sign-in starts at any address, with that address's callback. */
   anyAddress: boolean;
+  /** What Settings › Authentication edits; never the client secret. */
+  settings: {
+    enabled: boolean;
+    issuer: string;
+    clientId: string;
+    hasClientSecret: boolean;
+    buttonText: string;
+    publicUrl: string;
+    /** "env" until saved on the page, "saved" after. */
+    source: "env" | "saved";
+    /** OIDC_ENABLED=0 in the environment: off whatever is saved. */
+    forcedOff: boolean;
+  };
   link: {
     label: string | null;
     issuer: string;
@@ -49,7 +62,7 @@ export function startsHere(status: OidcStatus): boolean {
   return status.anyAddress || status.callbackUrls.some((url) => new URL(url).origin === window.location.origin);
 }
 
-/** The callback URLs to show: PUBLIC_URL's, or without it this address's own. */
+/** The callback URLs to show: the allowed addresses', or without them this address's own. */
 export function shownCallbackUrls(status: OidcStatus): string[] {
   return status.anyAddress ? [`${window.location.origin}${CALLBACK_PATH}`] : status.callbackUrls;
 }

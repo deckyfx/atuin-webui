@@ -49,15 +49,47 @@ export interface OidcSettings {
 }
 
 /**
- * One PUBLIC_URL entry as the origin browsers send, or a startup error. The
- * value is not echoed: a URL can carry a password.
+ * What the OIDC settings' errors call each field: the environment variable,
+ * or the label on Settings › Authentication.
  */
-function publicOriginOf(entry: string): string {
+export interface OidcFieldNames {
+  /** Leads a "required" error: "OIDC_ENABLED is set" or "Sign-in with OIDC is on". */
+  turnedOn: string;
+  issuer: string;
+  clientId: string;
+  buttonText: string;
+  publicUrl: string;
+}
+
+/** The names the environment variables give the fields. */
+export const OIDC_ENV_NAMES: OidcFieldNames = {
+  turnedOn: "OIDC_ENABLED is set",
+  issuer: "OIDC_ISSUER",
+  clientId: "OIDC_CLIENT_ID",
+  buttonText: "OIDC_BUTTON_TEXT",
+  publicUrl: "PUBLIC_URL",
+};
+
+/** The OIDC settings as typed: into the environment or on the Settings page. */
+export interface OidcInput {
+  issuer: string;
+  clientId: string;
+  clientSecret: string;
+  buttonText: string;
+  /** One origin or several, separated by commas; blank for any address. */
+  publicUrl: string;
+}
+
+/**
+ * One PUBLIC_URL entry as the origin browsers send, or an error. The value is
+ * not echoed: a URL can carry a password.
+ */
+function publicOriginOf(entry: string, name = "PUBLIC_URL"): string {
   let url: URL;
   try {
     url = new URL(entry);
   } catch {
-    throw new Error("Invalid PUBLIC_URL: expected an origin such as http://atuin.home.lan.");
+    throw new Error(`Invalid ${name}: expected an origin such as http://atuin.home.lan.`);
   }
   if (
     (url.protocol !== "http:" && url.protocol !== "https:") ||
@@ -67,7 +99,7 @@ function publicOriginOf(entry: string): string {
     /[?#]/.test(entry)
   ) {
     throw new Error(
-      "Invalid PUBLIC_URL: expected only a scheme and host, such as http://atuin.home.lan, with no path."
+      `Invalid ${name}: expected only a scheme and host, such as http://atuin.home.lan, with no path.`
     );
   }
   return url.origin;
@@ -117,7 +149,8 @@ class EnvConfig {
     void this.PORT;
     void this.HOST;
     void this.TRUST_PROXY_HOPS;
-    void this.OIDC;
+    // OIDC is checked by server.ts once the database is up: settings saved
+    // on the Settings page make the environment's irrelevant.
 
     if (this.KEY_INLINE && this.KEY_FILE) {
       throw new Error(
@@ -421,63 +454,87 @@ class EnvConfig {
   get OIDC(): OidcSettings | null {
     const raw = Bun.env.OIDC_ENABLED;
     if (!(raw === "1" || raw?.toLowerCase() === "true")) return null;
+    return parseOidcSettings(
+      {
+        issuer: Bun.env.OIDC_ISSUER ?? "",
+        clientId: Bun.env.OIDC_CLIENT_ID ?? "",
+        clientSecret: Bun.env.OIDC_CLIENT_SECRET ?? "",
+        buttonText: Bun.env.OIDC_BUTTON_TEXT ?? "",
+        publicUrl: Bun.env.PUBLIC_URL ?? "",
+      },
+      OIDC_ENV_NAMES
+    );
+  }
 
-    const issuer = (Bun.env.OIDC_ISSUER ?? "").trim();
-    const clientId = (Bun.env.OIDC_CLIENT_ID ?? "").trim();
-    // Blank entries are skipped before the trailing slashes go, so "/" is
-    // refused as malformed rather than taken for no PUBLIC_URL at all.
-    const publicEntries = (Bun.env.PUBLIC_URL ?? "")
-      .split(",")
-      .map((entry) => entry.trim())
-      .filter(Boolean)
-      .map((entry) => entry.replace(/\/+$/, ""));
-    const missing = [
-      ["OIDC_ISSUER", issuer],
-      ["OIDC_CLIENT_ID", clientId],
-    ].filter(([, value]) => !value);
-    if (missing.length > 0) {
-      throw new Error(`OIDC_ENABLED is set, but ${missing.map(([name]) => name).join(", ")} is not.`);
-    }
-
-    // The values are not echoed in these errors: a URL can carry a password.
-    let issuerUrl: URL;
-    try {
-      issuerUrl = new URL(issuer);
-    } catch {
-      throw new Error("Invalid OIDC_ISSUER: expected a URL such as https://id.example.com.");
-    }
-    const secureIssuer =
-      issuerUrl.protocol === "https:" ||
-      (issuerUrl.protocol === "http:" && isLoopbackHostname(issuerUrl.hostname));
-    // "?" and "#" are tested on the text: an empty query or fragment parses
-    // to "", yet the issuer must still match the provider's name exactly.
-    if (!secureIssuer || /[?#]/.test(issuer) || issuerUrl.username || issuerUrl.password) {
-      throw new Error(
-        "Invalid OIDC_ISSUER: it must be https (http only to this machine), with no query, fragment or user name."
-      );
-    }
-
-    // The parsed origins, so a default port written out (:443) or a
-    // trailing slash matches the Origin header browsers send.
-    const publicUrls = [...new Set(publicEntries.map(publicOriginOf))];
-
-    const buttonText = (Bun.env.OIDC_BUTTON_TEXT ?? "").trim() || "Login with OIDC";
-    if (buttonText.length > OIDC_BUTTON_TEXT_MAX) {
-      throw new Error(`OIDC_BUTTON_TEXT is longer than ${OIDC_BUTTON_TEXT_MAX} characters.`);
-    }
-
-    return {
-      issuer,
-      clientId,
-      clientSecret: Bun.env.OIDC_CLIENT_SECRET ?? "",
-      buttonText,
-      publicUrls,
-    };
+  /**
+   * OIDC_ENABLED set to 0, false or off: OIDC is off whatever the Settings
+   * page saved. The way back to the password from the host, should a saved
+   * provider ever stand in the way.
+   */
+  get OIDC_FORCED_OFF(): boolean {
+    const raw = Bun.env.OIDC_ENABLED?.trim().toLowerCase();
+    return raw === "0" || raw === "false" || raw === "off";
   }
 
   get NODE_ENV(): string {
     return Bun.env.NODE_ENV ?? "development";
   }
+}
+
+/**
+ * OIDC settings as typed, checked: the issuer and client ID are required, the
+ * issuer must be https (or http to this machine) since the token endpoint
+ * discovered from it receives the client secret, and each allowed address
+ * must be exactly an origin, since a callback URL is built from it.
+ *
+ * @param names What the errors call each field (environment variable or label).
+ * @throws Error naming the field; values are never echoed (a URL can carry a password).
+ */
+export function parseOidcSettings(input: OidcInput, names: OidcFieldNames): OidcSettings {
+  const issuer = input.issuer.trim();
+  const clientId = input.clientId.trim();
+  // Blank entries are skipped before the trailing slashes go, so "/" is
+  // refused as malformed rather than taken for no PUBLIC_URL at all.
+  const publicEntries = input.publicUrl
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .map((entry) => entry.replace(/\/+$/, ""));
+  const missing = [
+    [names.issuer, issuer],
+    [names.clientId, clientId],
+  ].filter(([, value]) => !value);
+  if (missing.length > 0) {
+    throw new Error(`${names.turnedOn}, but ${missing.map(([name]) => name).join(", ")} is not.`);
+  }
+
+  let issuerUrl: URL;
+  try {
+    issuerUrl = new URL(issuer);
+  } catch {
+    throw new Error(`Invalid ${names.issuer}: expected a URL such as https://id.example.com.`);
+  }
+  const secureIssuer =
+    issuerUrl.protocol === "https:" ||
+    (issuerUrl.protocol === "http:" && isLoopbackHostname(issuerUrl.hostname));
+  // "?" and "#" are tested on the text: an empty query or fragment parses
+  // to "", yet the issuer must still match the provider's name exactly.
+  if (!secureIssuer || /[?#]/.test(issuer) || issuerUrl.username || issuerUrl.password) {
+    throw new Error(
+      `Invalid ${names.issuer}: it must be https (http only to this machine), with no query, fragment or user name.`
+    );
+  }
+
+  // The parsed origins, so a default port written out (:443) or a trailing
+  // slash matches the Origin header browsers send.
+  const publicUrls = [...new Set(publicEntries.map((entry) => publicOriginOf(entry, names.publicUrl)))];
+
+  const buttonText = input.buttonText.trim() || "Login with OIDC";
+  if (buttonText.length > OIDC_BUTTON_TEXT_MAX) {
+    throw new Error(`${names.buttonText} is longer than ${OIDC_BUTTON_TEXT_MAX} characters.`);
+  }
+
+  return { issuer, clientId, clientSecret: input.clientSecret, buttonText, publicUrls };
 }
 
 export const envConfig = EnvConfig.getInstance();

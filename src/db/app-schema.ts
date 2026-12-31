@@ -218,3 +218,26 @@ export const oidcLinks = sqliteTable(
 );
 
 export type OidcLinkRow = typeof oidcLinks.$inferSelect;
+
+/**
+ * Sign-in with OIDC as saved on Settings › Authentication: one row, id 1, or
+ * none. While there is none the OIDC_* environment variables apply; once
+ * saved, this row does (OIDC_ENABLED=0 aside, which turns OIDC off).
+ *
+ * The client secret is kept here as typed, like the environment holds it: it
+ * is never sent back to a browser.
+ */
+export const oidcSettings = sqliteTable("oidc_settings", {
+  id: integer("id").primaryKey(),
+  enabled: integer("enabled", { mode: "boolean" }).notNull(),
+  issuer: text("issuer").notNull(),
+  clientId: text("client_id").notNull(),
+  clientSecret: text("client_secret").notNull(),
+  buttonText: text("button_text").notNull(),
+  /** Allowed addresses, as PUBLIC_URL takes them; blank for any. */
+  publicUrl: text("public_url").notNull(),
+  /** Epoch milliseconds. */
+  updatedAt: integer("updated_at").notNull(),
+});
+
+export type OidcSettingsRow = typeof oidcSettings.$inferSelect;

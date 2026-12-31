@@ -1,5 +1,6 @@
 import { Elysia, t } from "elysia";
 import { envConfig, type OidcSettings } from "../env-config";
+import { OidcConfig } from "../services/oidc-config";
 import { Account, LoginThrottle, actorOf, sameAccount, type Authentication } from "../services/account";
 import { clientAddressOf, overTls, transportAllowed } from "../services/auth";
 import { OidcError, oidcClient, randomToken } from "../services/oidc";
@@ -25,7 +26,7 @@ export const CALLBACK_PATH = "/auth/oidc/callback";
  * or without PUBLIC_URL, when each address the dashboard is opened at has its
  * own and registering it at the provider is what lets it sign in.
  */
-export function callbackUrls(settings: OidcSettings | null = envConfig.OIDC): string[] {
+export function callbackUrls(settings: OidcSettings | null = OidcConfig.current()): string[] {
   return settings ? settings.publicUrls.map((origin) => `${origin}${CALLBACK_PATH}`) : [];
 }
 
@@ -69,8 +70,7 @@ let exchanges = 0;
  * The link that signs the owner in now, or null: OIDC is on, and the current
  * owner linked an identity at the configured issuer.
  */
-export function liveOidcLink(owner: string | null): OidcLinkRow | null {
-  const settings = envConfig.OIDC;
+export function liveOidcLink(owner: string | null, settings = OidcConfig.current()): OidcLinkRow | null {
   if (!settings || !owner) return null;
   const link = OidcLinkStore.get();
   return link && link.issuer === settings.issuer && sameAccount(link.owner, owner) ? link : null;
@@ -82,8 +82,9 @@ export function liveOidcLink(owner: string | null): OidcLinkRow | null {
  * fail. `only` when the owner turned password sign-in off.
  */
 export function oidcSignInOffer(owner: string | null): { buttonText: string; only: boolean } | null {
-  const link = liveOidcLink(owner);
-  return link ? { buttonText: envConfig.OIDC!.buttonText, only: link.oidcOnly } : null;
+  const settings = OidcConfig.current();
+  const link = liveOidcLink(owner, settings);
+  return link && settings ? { buttonText: settings.buttonText, only: link.oidcOnly } : null;
 }
 
 /**
@@ -119,7 +120,7 @@ function startProblem(
     if (page === null) {
       return {
         ok: false,
-        message: "Start the sign-in from the dashboard page. Behind a proxy that changes the Host header, set PUBLIC_URL.",
+        message: "Start the sign-in from the dashboard page. Behind a proxy that changes the Host header, set the allowed addresses on Settings › Authentication.",
       };
     }
     return { ok: true, origin: page };
@@ -199,7 +200,7 @@ function linkAuth(flow: OidcFlow): Authentication | null {
  */
 export const oidcPlugin = new Elysia({ prefix: "/auth/oidc" })
   .post("/login", async ({ request, server, set }) => {
-    const settings = envConfig.OIDC;
+    const settings = OidcConfig.current();
     if (!settings) {
       set.status = 404;
       return { message: "Sign-in with OIDC is not turned on." };
@@ -226,10 +227,10 @@ export const oidcPlugin = new Elysia({ prefix: "/auth/oidc" })
   .post(
     "/link",
     async ({ request, server, set, body }) => {
-      const settings = envConfig.OIDC;
+      const settings = OidcConfig.current();
       if (!settings) {
         set.status = 404;
-        return { message: "Sign-in with OIDC is not turned on: set OIDC_ENABLED and its settings." };
+        return { message: "Sign-in with OIDC is not turned on: turn it on in Settings › Authentication." };
       }
       const peer = server?.requestIP(request)?.address;
       const start = startProblem(request, peer, settings);
@@ -325,7 +326,8 @@ export const oidcPlugin = new Elysia({ prefix: "/auth/oidc" })
         const said = query.error_description || query.error;
         return fail("The identity provider did not sign you in", `It said: ${said.slice(0, 300)}`);
       }
-      const settings = envConfig.OIDC;
+      const settings = OidcConfig.current();
+      const revision = OidcConfig.revision();
       if (!settings) return fail("Sign-in with OIDC is off", "It was turned off while you were signing in.");
       // RFC 9207: a provider that names itself must be the one this flow went to.
       if (query.iss !== undefined && query.iss !== settings.issuer) {
@@ -334,8 +336,8 @@ export const oidcPlugin = new Elysia({ prefix: "/auth/oidc" })
       if (!query.code) return fail("No sign-in code", "The identity provider sent the browser back without a code.");
 
       return flow.intent === "login"
-        ? finishLogin(flow, query.code, settings, request, peer)
-        : finishLink(flow, query.code, settings);
+        ? finishLogin(flow, query.code, settings, revision, request, peer)
+        : finishLink(flow, query.code, settings, revision);
     },
     {
       query: t.Object(
@@ -360,10 +362,21 @@ export const oidcPlugin = new Elysia({ prefix: "/auth/oidc" })
  * state single-use and bound to this browser, so a failure there is not a
  * guess at a secret.
  */
+/**
+ * Whether the settings a callback read before its exchange are still the
+ * ones in force: not turned off, and neither saved again on the Settings page
+ * (any field, the client ID included) nor pointed at another issuer.
+ */
+function stillConfigured(settings: OidcSettings, revision: number): boolean {
+  const now = OidcConfig.current();
+  return now !== null && now.issuer === settings.issuer && OidcConfig.revision() === revision;
+}
+
 async function finishLogin(
   flow: OidcFlow,
   code: string,
   settings: OidcSettings,
+  revision: number,
   request: Request,
   peer: string | null | undefined
 ): Promise<Response> {
@@ -393,10 +406,16 @@ async function finishLogin(
   }
 
   // Resolved after the exchange, which can take a while: the owner then is
-  // the one the session is granted to.
+  // the one the session is granted to, and the settings then are the ones
+  // that count. Turned off or pointed at another provider meanwhile (the
+  // Settings page), the link no longer signs in.
   const owner = await Account.owner();
-  const link = OidcLinkStore.find(identity.issuer, identity.subject);
-  if (!owner || !link || !sameAccount(link.owner, owner)) {
+  const live = liveOidcLink(owner);
+  const link = live && live.issuer === identity.issuer && live.subject === identity.subject ? live : null;
+  if (!stillConfigured(settings, revision)) {
+    return fail("The OIDC settings changed", "They were changed while you were signing in. Start again.");
+  }
+  if (!owner || !link) {
     LoginThrottle.fail(throttleKey);
     console.warn(`OIDC sign-in refused: an identity at ${identity.issuer} that is not linked to the owner.`);
     return fail(
@@ -417,13 +436,24 @@ async function finishLogin(
 }
 
 /** Links the identity for the owner and session that started the flow. */
-async function finishLink(flow: OidcFlow, code: string, settings: OidcSettings): Promise<Response> {
+async function finishLink(
+  flow: OidcFlow,
+  code: string,
+  settings: OidcSettings,
+  revision: number
+): Promise<Response> {
   const fail = (title: string, message: string) => callbackPage({ ok: false, title, message, ...BACK.link });
   const auth = linkAuth(flow);
   const owner = flow.owner;
   // The session that started it must still be live and the owner's: signed
   // out, or the owner changed meanwhile, nothing is linked.
-  const stillAllowed = () => auth !== null && owner !== undefined && Account.stillAuthorised(auth, owner);
+  // The provider too must still be the one the flow went to: the Settings
+  // page may have turned OIDC off or changed it during the exchange.
+  const stillAllowed = () =>
+    auth !== null &&
+    owner !== undefined &&
+    Account.stillAuthorised(auth, owner) &&
+    stillConfigured(settings, revision);
   if (!stillAllowed()) return fail("You were signed out meanwhile", "Sign in again and start over.");
 
   let identity;
@@ -451,9 +481,9 @@ async function finishLink(flow: OidcFlow, code: string, settings: OidcSettings):
     succeeded: linked,
     output: linked
       ? `Linked ${identity.label ?? "an identity"} at ${identity.issuer}.`
-      : "Not linked: the session ended or the owner changed during the sign-in.",
+      : "Not linked: the session ended, the owner changed or the provider settings changed during the sign-in.",
   });
-  if (!linked) return fail("You were signed out meanwhile", "Sign in again and start over.");
+  if (!linked) return fail("Not linked", "You were signed out, or the OIDC settings changed meanwhile. Start over.");
   return callbackPage({
     ok: true,
     title: "Linked",
@@ -464,7 +494,7 @@ async function finishLink(flow: OidcFlow, code: string, settings: OidcSettings):
 
 /** The OIDC settings and the owner's link, for Settings › Authentication and the Profile page. */
 export async function oidcStatus() {
-  const settings = envConfig.OIDC;
+  const settings = OidcConfig.current();
   const owner = await Account.owner();
   const link = OidcLinkStore.get();
   const current = link && owner && sameAccount(link.owner, owner) ? link : null;
@@ -475,6 +505,8 @@ export async function oidcStatus() {
     callbackUrls: callbackUrls(settings),
     // No PUBLIC_URL: every address the dashboard is opened at has its own callback.
     anyAddress: settings !== null && settings.publicUrls.length === 0,
+    // What the Settings page edits; never the client secret.
+    settings: OidcConfig.form(),
     link: current
       ? {
           label: current.label,

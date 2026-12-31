@@ -1,6 +1,8 @@
 import React, { useEffect, useId, useState } from "react";
 import { UserRound, KeyRound, Copy, Check, Trash2, AlertTriangle, Plus, X, Eye, ShieldAlert, LogIn, Link2 } from "lucide-react";
 import { Card, Skeleton } from "../components/Card";
+import { ConfirmDialog } from "../components/ConfirmDialog";
+import { PasswordDialog } from "../components/PasswordDialog";
 import { Avatar } from "../components/Avatar";
 import { deleteJson, errorMessage, getJson, HttpError, isArray, postJson, putJson } from "../lib/http";
 import { shownName, useProfileStore, type OwnerProfile } from "../stores/profile-store";
@@ -401,7 +403,6 @@ function AtuinKey() {
   /** undefined: loading; null: no key yet; "error": could not be loaded. */
   const [keyId, setKeyId] = useState<string | null | undefined | "error">(undefined);
   const [prompting, setPrompting] = useState(false);
-  const [password, setPassword] = useState("");
   const [words, setWords] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -421,13 +422,8 @@ function AtuinKey() {
     return () => clearTimeout(timer);
   }, [words]);
 
-  async function reveal(e: React.FormEvent) {
-    e.preventDefault();
+  async function reveal(password: string) {
     setError(null);
-    if (!password) {
-      setError("Enter your atuin password.");
-      return;
-    }
     setBusy(true);
     try {
       const body = await postJson<{ words: string }>("/api/atuin-key/reveal", { password }, {
@@ -439,8 +435,6 @@ function AtuinKey() {
     } catch (err) {
       setError(errorMessage(err, "Could not show the key."));
     } finally {
-      // Never kept once used, right or wrong.
-      setPassword("");
       setBusy(false);
     }
   }
@@ -507,56 +501,6 @@ function AtuinKey() {
             </button>
           </div>
         </div>
-      ) : prompting ? (
-        <form onSubmit={reveal} noValidate className="flex flex-wrap items-start gap-2">
-          <div className="flex-1 min-w-48">
-            <label htmlFor={`${id}-password`} className={labelClass}>
-              atuin password
-            </label>
-            <input
-              id={`${id}-password`}
-              name="password"
-              type="password"
-              autoComplete="current-password"
-              autoFocus
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              aria-invalid={error ? true : undefined}
-              aria-describedby={error ? `${id}-password-error` : `${id}-password-hint`}
-              className={inputClass}
-            />
-            {error ? (
-              <p id={`${id}-password-error`} role="alert" className="text-xs text-danger mt-1">
-                {error}
-              </p>
-            ) : (
-              <p id={`${id}-password-hint`} className="text-xs text-ink-subtle mt-1">
-                Checked by your sync server, as at sign-in.
-              </p>
-            )}
-          </div>
-          <button
-            type="submit"
-            disabled={busy}
-            className="mt-6 inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-brand-soft border border-brand/40 text-brand text-sm font-medium disabled:opacity-40 hover:brightness-110"
-          >
-            {busy ? "Checking…" : "Show key"}
-          </button>
-          <button
-            type="button"
-            // Not while the reveal is in flight: its answer would still show
-            // the key after the user had cancelled.
-            disabled={busy}
-            onClick={() => {
-              setPrompting(false);
-              setPassword("");
-              setError(null);
-            }}
-            className="mt-6 px-2 py-2 text-xs text-ink-muted hover:text-ink disabled:opacity-40"
-          >
-            Cancel
-          </button>
-        </form>
       ) : (
         <button
           type="button"
@@ -567,6 +511,21 @@ function AtuinKey() {
           Show atuin key
         </button>
       )}
+      <PasswordDialog
+        open={prompting}
+        title="Show the atuin key"
+        confirmLabel="Show key"
+        busy={busy}
+        error={error}
+        confirmIcon={<Eye size={14} aria-hidden="true" />}
+        onSubmit={(password) => void reveal(password)}
+        onClose={() => {
+          setPrompting(false);
+          setError(null);
+        }}
+      >
+        <p>Anyone with the key and your password can read all your synced history.</p>
+      </PasswordDialog>
     </div>
   );
 }
@@ -581,13 +540,11 @@ function AtuinKey() {
  */
 function OidcLink({ status, reload }: { status: OidcStatus; reload: () => Promise<void> }) {
   const [prompting, setPrompting] = useState(false);
-  const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   /** Unlink was pressed once and waits for its confirm. */
   const [confirmingUnlink, setConfirmingUnlink] = useState(false);
   const push = useToastStore((s) => s.push);
-  const id = useId();
 
   useEffect(() => {
     // Back from the provider with the browser's back button, the page can
@@ -599,13 +556,8 @@ function OidcLink({ status, reload }: { status: OidcStatus; reload: () => Promis
     return () => window.removeEventListener("pageshow", onShow);
   }, []);
 
-  async function startLink(e: React.FormEvent) {
-    e.preventDefault();
+  async function startLink(password: string) {
     setError(null);
-    if (!password) {
-      setError("Enter your atuin password.");
-      return;
-    }
     setBusy(true);
     try {
       const body = await postJson<{ url: string }>("/auth/oidc/link", { password }, {
@@ -615,8 +567,6 @@ function OidcLink({ status, reload }: { status: OidcStatus; reload: () => Promis
     } catch (err) {
       setError(errorMessage(err, "Could not start linking."));
       setBusy(false);
-    } finally {
-      setPassword("");
     }
   }
 
@@ -636,7 +586,7 @@ function OidcLink({ status, reload }: { status: OidcStatus; reload: () => Promis
 
   const link = status.link;
   // The provider sends the browser back to the address the link started at,
-  // so with PUBLIC_URL set it can start only at one it lists.
+  // so with allowed addresses set it can start only at one of them.
   const here = startsHere(status);
   return (
     <div className="space-y-4">
@@ -663,110 +613,75 @@ function OidcLink({ status, reload }: { status: OidcStatus; reload: () => Promis
         )}
       </div>
 
-      {prompting ? (
-        <form onSubmit={startLink} noValidate className="flex flex-wrap items-start gap-2">
-          <div className="flex-1 min-w-48">
-            <label htmlFor={`${id}-password`} className={labelClass}>
-              atuin password
-            </label>
-            <input
-              id={`${id}-password`}
-              name="password"
-              type="password"
-              autoComplete="current-password"
-              autoFocus
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              aria-invalid={error ? true : undefined}
-              aria-describedby={error ? `${id}-password-error` : `${id}-password-hint`}
-              className={inputClass}
-            />
-            {error ? (
-              <p id={`${id}-password-error`} role="alert" className="text-xs text-danger mt-1">
-                {error}
-              </p>
-            ) : (
-              <p id={`${id}-password-hint`} className="text-xs text-ink-subtle mt-1">
-                A linked identity is a new way in, so it takes your password. You then sign in at the provider.
-              </p>
-            )}
-          </div>
-          <button
-            type="submit"
-            disabled={busy}
-            className="mt-6 inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-brand-soft border border-brand/40 text-brand text-sm font-medium disabled:opacity-40 hover:brightness-110"
-          >
-            <LogIn size={14} aria-hidden="true" />
-            {busy ? "Redirecting…" : "Continue"}
-          </button>
+      <div className="flex flex-wrap gap-2">
+        {!here && (
+          <p role="note" className="basis-full text-xs text-warn">
+            Linking starts only at {status.callbackUrls.map((url) => new URL(url).origin).join(" or ")}, the
+            allowed addresses. Open the dashboard there; Settings › Authentication says how to add this one.
+          </p>
+        )}
+        <button
+          type="button"
+          onClick={() => {
+            setError(null);
+            setPrompting(true);
+          }}
+          disabled={busy || !here}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-xs text-ink-muted hover:text-ink hover:bg-hover disabled:opacity-40"
+        >
+          <Link2 size={13} aria-hidden="true" />
+          {link ? "Replace with another identity" : "Link an identity"}
+        </button>
+        {link && (
           <button
             type="button"
+            onClick={() => setConfirmingUnlink(true)}
             disabled={busy}
-            onClick={() => {
-              setPrompting(false);
-              setPassword("");
-              setError(null);
-            }}
-            className="mt-6 px-2 py-2 text-xs text-ink-muted hover:text-ink disabled:opacity-40"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-xs text-ink-muted hover:text-danger hover:bg-hover disabled:opacity-40"
           >
-            Cancel
+            <Trash2 size={13} aria-hidden="true" />
+            Unlink…
           </button>
-        </form>
-      ) : (
-        <div className="flex flex-wrap gap-2">
-          {!here && (
-            <p role="note" className="basis-full text-xs text-warn">
-              Linking starts only at{" "}
-              {status.callbackUrls.map((url) => new URL(url).origin).join(" or ")}, the addresses in PUBLIC_URL. Open
-              the dashboard there; Settings › Authentication says how to add this one.
-            </p>
-          )}
-          <button
-            type="button"
-            onClick={() => setPrompting(true)}
-            disabled={busy || !here}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-xs text-ink-muted hover:text-ink hover:bg-hover disabled:opacity-40"
-          >
-            <Link2 size={13} aria-hidden="true" />
-            {link ? "Replace with another identity" : "Link an identity"}
-          </button>
-          {link &&
-            (confirmingUnlink ? (
-              <span role="group" aria-label="Confirm unlinking" className="inline-flex items-center gap-2">
-                <span className="text-xs text-ink-muted">
-                  Unlink {link.label ?? "this identity"}? The button leaves the sign-in screen
-                  {link.oidcOnly ? " and the password form comes back." : "."}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void unlink()}
-                  disabled={busy}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-danger/40 bg-danger-soft px-3 py-1.5 text-xs text-danger disabled:opacity-40"
-                >
-                  <Trash2 size={13} aria-hidden="true" />
-                  {busy ? "Unlinking…" : "Unlink"}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConfirmingUnlink(false)}
-                  disabled={busy}
-                  className="px-2 py-1.5 text-xs text-ink-muted hover:text-ink disabled:opacity-40"
-                >
-                  Cancel
-                </button>
-              </span>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setConfirmingUnlink(true)}
-                disabled={busy}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-xs text-ink-muted hover:text-danger hover:bg-hover disabled:opacity-40"
-              >
-                <Trash2 size={13} aria-hidden="true" />
-                Unlink…
-              </button>
-            ))}
-        </div>
+        )}
+      </div>
+
+      <PasswordDialog
+        open={prompting}
+        title={link ? "Link another identity" : "Link an identity"}
+        confirmLabel="Continue"
+        busyLabel="Redirecting…"
+        busy={busy}
+        error={error}
+        confirmIcon={<LogIn size={14} aria-hidden="true" />}
+        onSubmit={(password) => void startLink(password)}
+        onClose={() => {
+          setPrompting(false);
+          setError(null);
+        }}
+      >
+        <p>
+          A linked identity is a new way in, so it takes your password. You then sign in at the provider, which
+          sends you back here.
+          {link && " It replaces the identity linked now."}
+        </p>
+      </PasswordDialog>
+
+      {link && (
+        <ConfirmDialog
+          open={confirmingUnlink}
+          title={`Unlink ${link.label ?? "this identity"}`}
+          confirmLabel="Unlink"
+          busyLabel="Unlinking…"
+          busy={busy}
+          footnote={null}
+          onConfirm={() => void unlink()}
+          onClose={() => setConfirmingUnlink(false)}
+        >
+          <p>
+            The "{status.buttonText}" button leaves the sign-in screen
+            {link.oidcOnly ? ", and the username and password form comes back." : "."} You can link it again later.
+          </p>
+        </ConfirmDialog>
       )}
     </div>
   );

@@ -125,19 +125,21 @@ curl -H "Authorization: Bearer adk_…" https://<dashboard>/api/history?search=d
    shows it once OIDC is on).
    In Pocket ID, set **Allowed User Groups** to **Unrestrict** (only the linked
    identity can sign in anyway).
-2. Set `OIDC_ENABLED=1`, `OIDC_ISSUER`, `OIDC_CLIENT_ID`,
-   and `OIDC_CLIENT_SECRET`, then restart.
-3. Sign in with your atuin password and choose **Profile → OIDC link → Link an
-   identity**.
+2. Sign in with your atuin password, open **Settings › Authentication**, tick
+   **Offer sign-in with OIDC**, fill in the issuer, client ID and secret, and
+   save (it asks for the password).
+   The `OIDC_*` variables below work too, until the first save there.
+3. Choose **Profile → OIDC link → Link an identity**.
 
 Sign-in works at every address whose callback is registered at the provider.
-To allow only some addresses, list them in `PUBLIC_URL`; set it too behind a
-proxy that rewrites the `Host` header.
+To allow only some, list them under **Allowed addresses** (or `PUBLIC_URL`);
+do so too behind a proxy that rewrites the `Host` header.
 
-Once the linked identity has signed in, **Settings › Authentication → Sign in
-only with OIDC** can drop the username and password form. The setup token
-(`/auth?token=…`) still opens the dashboard if the provider is down; unlinking
-or turning OIDC off brings the password back.
+Once an identity is linked, **Settings › Authentication → Sign in only with
+OIDC** can drop the username and password form. The setup token
+(`/auth?token=…`) still opens the dashboard if the provider is down, and can
+turn OIDC off there; so can `OIDC_ENABLED=0` and a restart. Unlinking brings
+the password back too.
 
 ## Run the binary
 
@@ -173,7 +175,7 @@ Environment variables, read by [`src/env-config.ts`](src/env-config.ts);
 | `ALLOW_LOCAL_HTTP` | off | Allow sign-in over plain HTTP from private networks. |
 | `TRUST_PROXY_HEADERS` | off | Honour `X-Forwarded-Proto` / `X-Forwarded-For` from a trusted proxy. |
 | `TRUST_PROXY_HOPS` | `1` | Number of chained proxies. Must match exactly. |
-| `OIDC_ENABLED` | off | Offer OIDC sign-in; then `OIDC_ISSUER` and `OIDC_CLIENT_ID` are required. |
+| `OIDC_ENABLED` | off | Offer OIDC sign-in; then `OIDC_ISSUER` and `OIDC_CLIENT_ID` are required. These `OIDC_*` settings apply until saved on Settings › Authentication; `0` turns OIDC off whatever was saved. |
 | `OIDC_CLIENT_SECRET` | unset | Leave unset for a public (PKCE) client. |
 | `OIDC_BUTTON_TEXT` | `Login with OIDC` | The sign-in button's text. |
 | `PUBLIC_URL` | unset | Limit OIDC sign-in to these origins, e.g. `http://atuin.home.lan`; several separated by commas. Unset: any address. |
