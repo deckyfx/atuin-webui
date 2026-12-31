@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { hostOptions, MAX_BATCH } from "../HistoryPage";
+import { hostOptions, MAX_BATCH, pruneRuleSays } from "../HistoryPage";
 import { MAX_COMMAND_BATCH } from "../../../services/exact-delete";
 
 /**
@@ -31,5 +31,15 @@ describe("host selector options", () => {
 describe("batch delete limit", () => {
   test("the page's limit is the one the API enforces", () => {
     expect(MAX_BATCH).toBe(MAX_COMMAND_BATCH);
+  });
+});
+
+describe("pruneRuleSays", () => {
+  test("only plain lowercase text without spaces goes to a prune rule", () => {
+    expect(pruneRuleSays("git")).toBe(true);
+    expect(pruneRuleSays("docker-compose")).toBe(true);
+    for (const s of ["", "rm ", "git push", "my_var", "50%", "a*b", "!x", "^x", "x$", "it's", "a|b", "Git"]) {
+      expect(pruneRuleSays(s)).toBe(false);
+    }
   });
 });

@@ -16,12 +16,30 @@ export type AuthorFilter = "human" | "agent";
 
 const AUTHOR_KIND: Record<AuthorFilter, number> = { human: 1, agent: 2 };
 
+/**
+ * How `search` matches the command. Prefix, contains and suffix compare
+ * ASCII case-insensitively, as atuin's own prefix and full-text searches do;
+ * exact is the whole command as written.
+ */
+export type SearchMatch = "prefix" | "contains" | "suffix" | "exact";
+
+/**
+ * A run's outcome, as atuin defines it: exit 0 succeeded, -1 was never
+ * recorded (an imported entry, or a command still running), anything else
+ * failed.
+ */
+export type ExitStatus = "success" | "failed" | "unknown";
+
 /** Every filter the history list accepts. All optional; all ANDed. */
 export interface HistoryFilters {
-  /** Literal substring of the command, ASCII case-insensitive. */
+  /** Literal text matched against the command, as `match` says. */
   search?: string;
+  /** How `search` matches; contains when unset. */
+  match?: SearchMatch;
   hostname?: string;
   exit?: number;
+  /** The run's outcome; any when unset. */
+  status?: ExitStatus;
   /** Exact atuin session id. */
   session?: string;
   /** Literal prefix of the working directory. */
@@ -122,13 +140,12 @@ function msToNs(ms: number): bigint | null {
  */
 export function historyWhere(filters: HistoryFilters, caps: HistoryCapabilities): SQL | undefined {
   const conds: SQL[] = [isNull(clientHistory.deletedAt)];
-  if (filters.search) {
-    // lower() is ASCII-only in SQLite, which is what the UI's highlighter
-    // assumes too, so the two agree on what a match is.
-    conds.push(sql`instr(lower(${clientHistory.command}), lower(${filters.search})) > 0`);
-  }
+  if (filters.search) conds.push(searchCondition(filters.search, filters.match ?? "contains"));
   if (filters.hostname) conds.push(eq(clientHistory.hostname, filters.hostname));
   if (filters.exit !== undefined) conds.push(eq(clientHistory.exit, filters.exit));
+  if (filters.status === "success") conds.push(eq(clientHistory.exit, 0));
+  else if (filters.status === "unknown") conds.push(eq(clientHistory.exit, -1));
+  else if (filters.status === "failed") conds.push(sql`${clientHistory.exit} not in (0, -1)`);
   if (filters.session) conds.push(eq(clientHistory.session, filters.session));
   if (filters.cwdPrefix) {
     // length() in SQL, not `.length` in JS: substr counts characters, JS
@@ -162,6 +179,29 @@ export function historyWhere(filters: HistoryFilters, caps: HistoryCapabilities)
     conds.push(sql`author_kind = ${AUTHOR_KIND[filters.author]}`);
   }
   return and(...conds);
+}
+
+/**
+ * The command matching `search` as `match` says.
+ *
+ * lower() is ASCII-only in SQLite, which is what the UI's highlighter assumes
+ * too, so the two agree on what a match is. Lengths are taken in SQL: substr
+ * counts characters, and JS's `.length` counts UTF-16 units.
+ */
+function searchCondition(search: string, match: SearchMatch): SQL {
+  const command = sql`lower(${clientHistory.command})`;
+  const needle = sql`lower(${search})`;
+  switch (match) {
+    case "prefix":
+      return sql`substr(${command}, 1, length(${needle})) = ${needle}`;
+    case "suffix":
+      // A negative start counts from the end: the last length(needle) characters.
+      return sql`substr(${command}, -length(${needle})) = ${needle}`;
+    case "exact":
+      return eq(clientHistory.command, search);
+    case "contains":
+      return sql`instr(${command}, ${needle}) > 0`;
+  }
 }
 
 /**
