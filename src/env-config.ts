@@ -424,10 +424,13 @@ class EnvConfig {
 
     const issuer = (Bun.env.OIDC_ISSUER ?? "").trim();
     const clientId = (Bun.env.OIDC_CLIENT_ID ?? "").trim();
+    // Blank entries are skipped before the trailing slashes go, so "/" is
+    // refused as malformed rather than taken for no PUBLIC_URL at all.
     const publicEntries = (Bun.env.PUBLIC_URL ?? "")
       .split(",")
-      .map((entry) => entry.trim().replace(/\/+$/, ""))
-      .filter(Boolean);
+      .map((entry) => entry.trim())
+      .filter(Boolean)
+      .map((entry) => entry.replace(/\/+$/, ""));
     const missing = [
       ["OIDC_ISSUER", issuer],
       ["OIDC_CLIENT_ID", clientId],

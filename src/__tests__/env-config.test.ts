@@ -83,6 +83,11 @@ describe("OIDC", () => {
     expect(envConfig.OIDC?.publicUrls).toEqual([]);
   });
 
+  test.each(["/", "///", "http://atuin.home.lan, /"])("refuses PUBLIC_URL %p rather than allow any address", (url) => {
+    Bun.env.PUBLIC_URL = url;
+    expect(() => envConfig.OIDC).toThrow(/Invalid PUBLIC_URL/);
+  });
+
   test.each(["http://id.decky.win", "https://id.decky.win?x=1", "https://id.decky.win?", "https://id.decky.win#", "not a url"])(
     "refuses the issuer %s",
     (issuer) => {
