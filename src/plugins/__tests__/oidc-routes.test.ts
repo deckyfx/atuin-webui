@@ -4,7 +4,7 @@ import { apiPlugin } from "../routeApi";
 import { appPlugin } from "../routeApp";
 import { oidcPlugin } from "../routeOidc";
 import { getAppDb } from "../../db/app";
-import { apiKeys, dashboardOwner, dashboardSessions, oidcLinks, pruneAudit } from "../../db/app-schema";
+import { apiKeys, dashboardOwner, dashboardSessions, oidcLinks, oidcSettings, pruneAudit } from "../../db/app-schema";
 import { Account, LoginThrottle } from "../../services/account";
 import { apiToken } from "../../services/auth";
 import { oidcClient } from "../../services/oidc";
@@ -42,7 +42,7 @@ afterAll(() => {
 
 beforeEach(() => {
   const db = getAppDb();
-  for (const table of [dashboardOwner, dashboardSessions, apiKeys, oidcLinks, pruneAudit]) db.delete(table).run();
+  for (const table of [dashboardOwner, dashboardSessions, apiKeys, oidcLinks, oidcSettings, pruneAudit]) db.delete(table).run();
   Account.forget();
   LoginThrottle.reset();
   Account.failureFloorMs = 0;
@@ -298,7 +298,7 @@ describe("signing in", () => {
     ]) {
       const res = await call("POST", "/auth/oidc/login", headers, {});
       expect(res.status).toBe(403);
-      expect(((await res.json()) as { message: string }).message).toContain("PUBLIC_URL");
+      expect(((await res.json()) as { message: string }).message).toContain("allowed addresses");
     }
   });
 
@@ -396,14 +396,10 @@ describe("Sign in only with OIDC", () => {
     return jar;
   }
 
-  test("turns on only after one OIDC sign-in, and with the atuin password", async () => {
+  test("turns on once an identity is linked, with the atuin password", async () => {
     const jar = await signedIn();
+    expect((await setOnly(jar, { on: true, password: "correct horse" })).status).toBe(409);
     await link(jar);
-    const untried = await setOnly(jar, { on: true, password: "correct horse" });
-    expect(untried.status).toBe(409);
-    expect(((await untried.json()) as { message: string }).message).toContain("once first");
-
-    expect((await oidcSignIn()).status).toBe(200);
     expect((await setOnly(jar, { on: true })).status).toBe(403);
     expect((await setOnly(jar, { on: true, password: "wrong" })).status).toBe(403);
     expect(OidcLinkStore.get()?.oidcOnly).toBe(false);
@@ -459,5 +455,105 @@ describe("Sign in only with OIDC", () => {
     expect(await (await call("GET", "/api/oidc", { cookie: cookieHeader(jar) })).json()).toMatchObject({
       link: { oidcOnly: true },
     });
+  });
+});
+
+describe("PUT /api/oidc/settings", () => {
+  const form = {
+    enabled: true,
+    issuer: "",
+    clientId: "",
+    buttonText: "Login with Pocket ID",
+    publicUrl: "",
+  };
+  const save = (headers: Headers, body: Record<string, unknown>) => call("PUT", "/api/oidc/settings", headers, body);
+  const statusOf = async (jar: Record<string, string>) =>
+    (await (await call("GET", "/api/oidc", { cookie: cookieHeader(jar) })).json()) as {
+      enabled: boolean;
+      buttonText: string | null;
+      settings: Record<string, unknown>;
+    };
+
+  test("shows the environment's settings until saved, never the secret", async () => {
+    const jar = await signedIn();
+    const status = await statusOf(jar);
+    expect(status.settings).toEqual({
+      enabled: true,
+      issuer: idp.issuer,
+      clientId: idp.clientId,
+      hasClientSecret: true,
+      buttonText: "",
+      publicUrl: PUBLIC,
+      source: "env",
+      forcedOff: false,
+    });
+    expect(JSON.stringify(status)).not.toContain(idp.clientSecret);
+  });
+
+  test("saves with the atuin password, and the saved settings win over the environment", async () => {
+    const jar = await signedIn();
+    const body = { ...form, issuer: idp.issuer, clientId: idp.clientId };
+    expect((await save({ cookie: cookieHeader(jar) }, body)).status).toBe(403);
+    expect((await save({ cookie: cookieHeader(jar) }, { ...body, password: "wrong" })).status).toBe(403);
+    const saved = await save({ cookie: cookieHeader(jar) }, { ...body, password: "correct horse" });
+    expect(saved.status).toBe(200);
+    // Saved blank: any address, and the secret kept from the environment.
+    expect(await saved.json()).toMatchObject({
+      enabled: true,
+      buttonText: "Login with Pocket ID",
+      anyAddress: true,
+      settings: { source: "saved", hasClientSecret: true, publicUrl: "" },
+    });
+    // The environment no longer applies.
+    delete Bun.env.OIDC_ENABLED;
+    expect((await statusOf(jar)).enabled).toBe(true);
+    // And the saved provider signs in, its secret kept.
+    await link(jar);
+    expect((await oidcSignIn()).status).toBe(200);
+  });
+
+  test("refuses bad settings before asking for the password, naming the field", async () => {
+    const jar = await signedIn();
+    const res = await save({ cookie: cookieHeader(jar) }, { ...form, issuer: "http://id.example.com", clientId: "x" });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { message: string }).message).toContain("Invalid Issuer");
+    const missing = await save({ cookie: cookieHeader(jar) }, { ...form, password: "correct horse" });
+    expect(((await missing.json()) as { message: string }).message).toContain("Issuer, Client ID is not");
+  });
+
+  test("turns off without a password, with the setup token too; OIDC_ENABLED=0 overrides a save", async () => {
+    const jar = await signedIn();
+    await link(jar);
+    const off = await save({ "x-dashboard-token": apiToken() }, { ...form, enabled: false });
+    expect(off.status).toBe(200);
+    expect((await call("POST", "/auth/oidc/login", { origin: PUBLIC }, {})).status).toBe(404);
+    // Turning it back on is for a browser with the password, not the token.
+    const on = await save(
+      { "x-dashboard-token": apiToken() },
+      { ...form, issuer: idp.issuer, clientId: idp.clientId, password: "correct horse" }
+    );
+    expect(on.status).toBe(403);
+    await save({ cookie: cookieHeader(jar) }, { ...form, issuer: idp.issuer, clientId: idp.clientId, password: "correct horse" });
+    expect((await statusOf(jar)).enabled).toBe(true);
+    Bun.env.OIDC_ENABLED = "0";
+    const forced = await statusOf(jar);
+    expect(forced.enabled).toBe(false);
+    expect(forced.settings).toMatchObject({ forcedOff: true });
+  });
+
+  test("replaces the secret only when one is typed, and is not for an API key", async () => {
+    const jar = await signedIn();
+    const body = { ...form, issuer: idp.issuer, clientId: idp.clientId, password: "correct horse" };
+    await save({ cookie: cookieHeader(jar) }, { ...body, clientSecret: "not-the-secret" });
+    await link(jar).catch(() => undefined);
+    // A wrong secret: the token exchange fails, so nothing got linked.
+    expect(OidcLinkStore.get()).toBeUndefined();
+    await save({ cookie: cookieHeader(jar) }, { ...body, clientSecret: idp.clientSecret });
+    await save({ cookie: cookieHeader(jar) }, body);
+    expect((await link(jar)).status).toBe(200);
+
+    const key = await call("POST", "/api/keys", { cookie: cookieHeader(jar) }, { name: "agent" });
+    const { key: secret } = (await key.json()) as { key: string };
+    expect((await save({ authorization: `Bearer ${secret}` }, { ...form, enabled: false })).status).toBe(403);
   });
 });

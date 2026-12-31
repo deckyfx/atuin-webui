@@ -67,6 +67,7 @@ services:
       ATUIN_SYNC_ADDRESS: "http://atuin:8888"
       # Optional sign-in with Pocket ID or another OpenID Connect provider;
       # see the README. Register <address>/auth/oidc/callback there for each address you use.
+      # Settings › Authentication edits these too; once saved there, only OIDC_ENABLED=0 still applies.
       # OIDC_ENABLED: "1"
       # OIDC_ISSUER: "https://id.example.com"
       # OIDC_CLIENT_ID: "..."

@@ -24,6 +24,9 @@ import { ApiKeys, MAX_KEY_NAME } from "../services/api-keys";
 import { MAX_DISPLAY_NAME, Profile } from "../services/profile";
 import { sessionPlugin } from "./routeSession";
 import { liveOidcLink, oidcStatus } from "./routeOidc";
+import { OidcConfig } from "../services/oidc-config";
+import { oidcClient } from "../services/oidc";
+import { oidcFlows } from "../services/oidc-flows";
 import { OidcLinkStore } from "../stores/oidc-link-store";
 import { APP_VERSION } from "../version";
 import { InsightsStore } from "../stores/insights-store";
@@ -1026,11 +1029,83 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
     }
     return await oidcStatus();
   })
+  // The provider settings. Saved with OIDC on, they take the browser session
+  // and the atuin password: pointing sign-in at another provider is a new
+  // way in. Saved off, they take neither, so the setup token can always turn
+  // OIDC off. Every save is audited, never with the secret.
+  .put(
+    "/oidc/settings",
+    async ({ body, request, server, set, auth }) => {
+      if (auth.ok && auth.via === "key") {
+        set.status = 403;
+        return { message: "Sign-in settings are for a signed-in browser or the setup token, not an API key." };
+      }
+      const input = {
+        enabled: body.enabled,
+        issuer: body.issuer,
+        clientId: body.clientId,
+        // Blank keeps the secret set now: the form never holds it.
+        clientSecret: body.clientSecret ? body.clientSecret : null,
+        buttonText: body.buttonText,
+        publicUrl: body.publicUrl,
+      };
+      const problem = OidcConfig.problem(input);
+      if (problem) {
+        set.status = 400;
+        return { message: problem };
+      }
+      const auditId = await AuditStore.begin({ action: "oidc-settings", profile: envConfig.PROFILE, actor: actorOf(auth) });
+      if (input.enabled) {
+        const confirmed = await Account.confirmPassword(
+          request,
+          server?.requestIP(request)?.address,
+          auth,
+          body.password ?? ""
+        );
+        if (!confirmed.ok) {
+          const refusal = {
+            "not-browser": [403, "Turn OIDC on or change its provider from a signed-in browser, not with a token or API key."],
+            transport: [403, "This needs TLS here."],
+            throttled: [429, "Too many wrong passwords. Try again later."],
+            setup: [409, "This dashboard is not set up yet."],
+            // 403, not 401: the request is signed in, and the UI reads any
+            // 401 as a lost sign-in.
+            refused: [403, "The password is wrong, or the sync server could not check it."],
+          } as const;
+          const [status, message] = refusal[confirmed.reason];
+          await AuditStore.complete(auditId, { succeeded: false, output: `Not saved: ${message}` });
+          set.status = status;
+          if (confirmed.reason === "throttled") set.headers["retry-after"] = String(confirmed.retryAfterS);
+          return { message };
+        }
+      }
+      OidcConfig.save(input);
+      // Discovery and keys belong to the provider saved before, and flows
+      // under way were started with its settings.
+      oidcClient.forget();
+      oidcFlows.clear();
+      await AuditStore.complete(auditId, {
+        succeeded: true,
+        output: input.enabled ? `OIDC on, at ${input.issuer.trim()}.` : "OIDC turned off.",
+      });
+      return await oidcStatus();
+    },
+    {
+      body: t.Object({
+        enabled: t.Boolean(),
+        issuer: t.String({ maxLength: 2048 }),
+        clientId: t.String({ maxLength: 512 }),
+        clientSecret: t.Optional(t.String({ maxLength: 4096 })),
+        buttonText: t.String({ maxLength: 256 }),
+        publicUrl: t.String({ maxLength: 4096 }),
+        password: t.Optional(t.String({ minLength: 1, maxLength: 1024 })),
+      }),
+    }
+  )
   // OIDC only (password sign-in off), or the password back. Turning it on
-  // takes the browser session, the atuin password, and an identity already
-  // used to sign in, so the switch is never thrown blind. Turning it off
-  // takes none of them, so the setup token is a way back in when the
-  // provider is down.
+  // takes a linked identity, the browser session and the atuin password.
+  // Turning it off takes neither, so the setup token is a way back in when
+  // the provider is down.
   .put(
     "/oidc/only",
     async ({ body, request, server, set, auth }) => {
@@ -1042,10 +1117,6 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       if (!link) {
         set.status = 409;
         return { message: "No identity is linked at the configured provider." };
-      }
-      if (body.on && link.lastUsedAt === null) {
-        set.status = 409;
-        return { message: "Sign in with the linked identity once first, so you know it works." };
       }
       const action = body.on ? "oidc-only-on" : "oidc-only-off";
       const auditId = await AuditStore.begin({ action, profile: envConfig.PROFILE, actor: actorOf(auth) });
@@ -1075,7 +1146,7 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       }
       // Read again after the password check: the link may have been
       // replaced or removed meanwhile, and the switch belongs to it alone.
-      // The write checks the id (and, turning it on, a sign-in) once more.
+      // The write checks the id once more.
       if (liveOidcLink(await Account.owner())?.id !== link.id || !OidcLinkStore.setOidcOnly(link.id, body.on)) {
         await AuditStore.complete(auditId, { succeeded: false, output: "Not changed: the link changed meanwhile." });
         set.status = 409;

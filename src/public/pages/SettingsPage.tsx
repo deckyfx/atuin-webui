@@ -1,20 +1,15 @@
 import React, { useId, useState } from "react";
-import { LockKeyhole, Copy, Check, UserRound, KeyRound } from "lucide-react";
+import { LockKeyhole, Copy, Check, KeyRound, Save } from "lucide-react";
 import { Card, Skeleton } from "../components/Card";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { errorMessage, putJson } from "../lib/http";
 import { shownCallbackUrls, startsHere, useOidcStatus, type OidcStatus } from "../lib/oidc-status";
-import { toHash } from "../stores/route-store";
 import { useToastStore } from "../stores/toast-store";
 
 const labelClass = "block text-xs uppercase tracking-wider text-ink-subtle mb-1.5";
 
-/**
- * The OIDC provider as the dashboard is configured for it: off (with how to
- * turn it on), or the callback URL to register and the identity linked.
- * Linking itself is on the Profile page, where the provider sends you back.
- */
-function OidcSettings({ status }: { status: OidcStatus }) {
+/** The callback URL(s) to register at the provider, each with a Copy button. */
+function CallbackUrls({ status }: { status: OidcStatus }) {
   /** The callback URL last copied. */
   const [copied, setCopied] = useState<string | null>(null);
 
@@ -27,93 +22,265 @@ function OidcSettings({ status }: { status: OidcStatus }) {
     }
   }
 
-  if (!status.enabled) {
-    return (
-      <p className="text-xs text-ink-muted">
-        Off. To sign in with Pocket ID or another OpenID Connect provider, set{" "}
-        <code className="font-mono">OIDC_ENABLED=1</code>, <code className="font-mono">OIDC_ISSUER</code>,{" "}
-        <code className="font-mono">OIDC_CLIENT_ID</code> and <code className="font-mono">OIDC_CLIENT_SECRET</code>,
-        then restart. The README has the steps.
-      </p>
-    );
-  }
-
-  const link = status.link;
   const urls = shownCallbackUrls(status);
   return (
+    <div>
+      <p className={labelClass}>
+        {urls.length > 1 ? "Callback URLs to register at the provider" : "Callback URL to register at the provider"}
+      </p>
+      <ul className="space-y-2">
+        {urls.map((url) => (
+          <li key={url} className="flex items-center gap-2">
+            <code className="font-mono text-xs text-ink bg-surface border border-line rounded-lg px-3 py-2 break-all select-all flex-1">
+              {url}
+            </code>
+            <button
+              type="button"
+              onClick={() => void copy(url)}
+              aria-label={`Copy ${url}`}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-xs text-ink-muted hover:text-ink hover:bg-hover"
+            >
+              {copied === url ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+              {copied === url ? "Copied" : "Copy"}
+            </button>
+          </li>
+        ))}
+      </ul>
+      {status.anyAddress && (
+        <p className="text-xs text-ink-muted mt-2">
+          This is the callback for the address you are at now. Each address you open the dashboard at has its own:
+          register one for each, and sign-in works at every address registered.
+        </p>
+      )}
+      {!startsHere(status) && (
+        <p role="note" className="text-xs text-warn mt-2">
+          This address ({window.location.origin}) is not among the allowed addresses, so OIDC sign-in cannot start
+          here. Add it below, and register its callback URL.
+        </p>
+      )}
+      <p className="text-xs text-ink-subtle mt-2">
+        In Pocket ID, a new client is limited to user groups: under Allowed User Groups, choose Unrestrict (or add
+        your group), or sign-in there fails with "You're not allowed to access this service". Only the identity linked
+        on your Profile can sign in to the dashboard either way.
+      </p>
+    </div>
+  );
+}
+
+/**
+ * The OIDC provider, edited here: the environment's OIDC_* settings until
+ * the first save, the saved ones after. Saving with OIDC on asks for the
+ * atuin password in a dialog (a new provider is a new way in); saving it off
+ * does not, so turning OIDC off never stands in the way.
+ */
+function OidcProvider({ status, reload }: { status: OidcStatus; reload: () => Promise<void> }) {
+  const push = useToastStore((s) => s.push);
+  const id = useId();
+  const saved = status.settings;
+  const [enabled, setEnabled] = useState(saved.enabled);
+  const [issuer, setIssuer] = useState(saved.issuer);
+  const [clientId, setClientId] = useState(saved.clientId);
+  const [clientSecret, setClientSecret] = useState("");
+  const [buttonText, setButtonText] = useState(saved.buttonText);
+  const [publicUrl, setPublicUrl] = useState(saved.publicUrl);
+  const [asking, setAsking] = useState(false);
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function save(withPassword: boolean) {
+    setBusy(true);
+    setError(null);
+    try {
+      await putJson("/api/oidc/settings", {
+        enabled,
+        issuer,
+        clientId,
+        ...(clientSecret ? { clientSecret } : {}),
+        buttonText,
+        publicUrl,
+        ...(withPassword ? { password } : {}),
+      });
+      push("success", enabled ? "OIDC settings saved." : "Sign-in with OIDC is off.");
+      setAsking(false);
+      setPassword("");
+      setClientSecret("");
+      await reload();
+    } catch (err) {
+      const message = errorMessage(err, "Could not save.");
+      if (withPassword) setError(message);
+      else push("error", message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (enabled) {
+      setError(null);
+      setAsking(true);
+    } else {
+      void save(false);
+    }
+  }
+
+  const inputClass = "w-full bg-surface border border-line rounded-lg px-3 py-2 text-sm text-ink";
+  const field = (key: string, label: string, input: React.ReactNode, hint?: string) => (
+    <div>
+      <label htmlFor={`${id}-${key}`} className={labelClass}>
+        {label}
+      </label>
+      {input}
+      {hint && (
+        <p id={`${id}-${key}-hint`} className="text-xs text-ink-subtle mt-1">
+          {hint}
+        </p>
+      )}
+    </div>
+  );
+
+  return (
     <div className="space-y-4">
-      <div>
-        <p className={labelClass}>
-          {urls.length > 1 ? "Callback URLs to register at the provider" : "Callback URL to register at the provider"}
+      {saved.forcedOff && (
+        <p role="note" className="text-xs text-warn">
+          <code className="font-mono">OIDC_ENABLED=0</code> is set in the environment, so OIDC is off whatever is
+          saved here. Remove it and restart to use these settings.
         </p>
-        <ul className="space-y-2">
-          {urls.map((url) => (
-            <li key={url} className="flex items-center gap-2">
-              <code className="font-mono text-xs text-ink bg-surface border border-line rounded-lg px-3 py-2 break-all select-all flex-1">
-                {url}
-              </code>
-              <button
-                type="button"
-                onClick={() => void copy(url)}
-                aria-label={`Copy ${url}`}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-xs text-ink-muted hover:text-ink hover:bg-hover"
-              >
-                {copied === url ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
-                {copied === url ? "Copied" : "Copy"}
-              </button>
-            </li>
-          ))}
-        </ul>
-        {status.anyAddress && (
-          <p className="text-xs text-ink-muted mt-2">
-            This is the callback for the address you are at now. Each address you open the dashboard at has its
-            own: register one for each, and sign-in works at every address registered. To allow only some, list
-            them in <code className="font-mono">PUBLIC_URL</code>.
-          </p>
-        )}
-        {!startsHere(status) && (
-          <p role="note" className="text-xs text-warn mt-2">
-            This address ({window.location.origin}) is not in <code className="font-mono">PUBLIC_URL</code>, so OIDC
-            sign-in cannot start here. Add it (origins separated by commas), register its callback URL, and restart.
-          </p>
-        )}
-        <p className="text-xs text-ink-subtle mt-1">
-          Provider: <span className="font-mono">{status.issuer}</span>. In Pocket ID, a new client is limited to
-          user groups: under Allowed User Groups, choose Unrestrict (or add your group), or sign-in there fails
-          with "You're not allowed to access this service". Only the identity linked on your Profile can sign in
-          to the dashboard either way.
-        </p>
-      </div>
+      )}
+      <p className="text-xs text-ink-muted">
+        {saved.source === "env"
+          ? "From the OIDC_* environment variables. Saving here keeps the settings in the dashboard, and the environment no longer applies."
+          : "Saved here; the OIDC_* environment variables no longer apply (OIDC_ENABLED=0 still turns OIDC off)."}
+      </p>
 
-      <div>
-        <p className={labelClass}>Sign-in button</p>
-        <p className="text-sm text-ink">{status.buttonText}</p>
-      </div>
+      {status.enabled && <CallbackUrls status={status} />}
 
-      <div>
-        <p className={labelClass}>Linked identity</p>
-        <p className="text-sm text-ink">
-          {link ? (
-            <>
-              {link.label ?? "An identity"} <span className="text-ink-subtle text-xs">at {link.issuer}</span>
-              {!link.current && (
-                <span role="note" className="block text-xs text-warn mt-1">
-                  Linked at another provider than the one configured now, so it signs nobody in.
-                </span>
-              )}
-            </>
-          ) : (
-            <span className="text-xs text-ink-muted">None yet, so the sign-in screen does not offer the button.</span>
-          )}
-        </p>
-        <a
-          href={toHash("profile")}
-          className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-xs text-ink-muted hover:text-ink hover:bg-hover"
+      <form onSubmit={submit} noValidate className="space-y-4">
+        <label className="flex items-center gap-2 text-sm text-ink">
+          <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
+          Offer sign-in with OIDC
+        </label>
+        {field(
+          "issuer",
+          "Issuer",
+          <input
+            id={`${id}-issuer`}
+            type="url"
+            inputMode="url"
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="https://id.example.com"
+            value={issuer}
+            onChange={(e) => setIssuer(e.target.value)}
+            className={inputClass}
+          />
+        )}
+        {field(
+          "client-id",
+          "Client ID",
+          <input
+            id={`${id}-client-id`}
+            autoComplete="off"
+            spellCheck={false}
+            value={clientId}
+            onChange={(e) => setClientId(e.target.value)}
+            className={inputClass}
+          />
+        )}
+        {field(
+          "client-secret",
+          "Client secret",
+          <input
+            id={`${id}-client-secret`}
+            type="password"
+            autoComplete="new-password"
+            placeholder={saved.hasClientSecret ? "Set; leave blank to keep it" : "Not set (a public client)"}
+            value={clientSecret}
+            onChange={(e) => setClientSecret(e.target.value)}
+            aria-describedby={`${id}-client-secret-hint`}
+            className={inputClass}
+          />,
+          "Never shown once saved."
+        )}
+        {field(
+          "button",
+          "Button text",
+          <input
+            id={`${id}-button`}
+            placeholder="Login with OIDC"
+            maxLength={64}
+            value={buttonText}
+            onChange={(e) => setButtonText(e.target.value)}
+            className={inputClass}
+          />
+        )}
+        {field(
+          "addresses",
+          "Allowed addresses",
+          <input
+            id={`${id}-addresses`}
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="Any address"
+            value={publicUrl}
+            onChange={(e) => setPublicUrl(e.target.value)}
+            aria-describedby={`${id}-addresses-hint`}
+            className={inputClass}
+          />,
+          "Optional. Origins such as http://atuin.home.lan, separated by commas; sign-in starts only there. Blank: any address whose callback is registered."
+        )}
+        <button
+          type="submit"
+          disabled={busy}
+          className="inline-flex items-center gap-1.5 rounded-lg bg-brand-soft border border-brand/40 px-3 py-2 text-sm font-medium text-brand disabled:opacity-40 hover:brightness-110"
         >
-          <UserRound size={13} aria-hidden="true" />
-          {link ? "Manage the link on your Profile" : "Link an identity on your Profile"}
-        </a>
-      </div>
+          <Save size={14} aria-hidden="true" />
+          {busy && !asking ? "Saving…" : "Save"}
+        </button>
+      </form>
+
+      <ConfirmDialog
+        open={asking}
+        title="Save the OIDC settings"
+        confirmLabel="Save"
+        busyLabel="Saving…"
+        busy={busy}
+        error={error}
+        errorId={`${id}-save-error`}
+        footnote={null}
+        confirmIcon={<Save size={14} aria-hidden="true" />}
+        onConfirm={() => void save(true)}
+        onClose={() => {
+          setAsking(false);
+          setPassword("");
+        }}
+      >
+        <p>
+          The provider decides who can sign in, so changing it takes your atuin password. Turning OIDC off does not.
+        </p>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!busy) void save(true);
+          }}
+        >
+          <label htmlFor={`${id}-save-password`} className={labelClass}>
+            atuin password
+          </label>
+          <input
+            id={`${id}-save-password`}
+            name="password"
+            type="password"
+            autoComplete="current-password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            aria-invalid={error ? true : undefined}
+            aria-describedby={error ? `${id}-save-error` : undefined}
+            className={inputClass}
+          />
+        </form>
+      </ConfirmDialog>
     </div>
   );
 }
@@ -121,8 +288,8 @@ function OidcSettings({ status }: { status: OidcStatus }) {
 /**
  * OIDC only: password sign-in off, so the linked identity is the one way in
  * (the setup token aside). Turning it on asks for the atuin password in a
- * dialog, and only once that identity has signed in; turning it off does not,
- * so it never stands between the owner and the password.
+ * dialog; turning it off does not, so it never stands between the owner and
+ * the password.
  */
 function OidcOnly({ status, reload }: { status: OidcStatus; reload: () => Promise<void> }) {
   const push = useToastStore((s) => s.push);
@@ -176,25 +343,18 @@ function OidcOnly({ status, reload }: { status: OidcStatus; reload: () => Promis
     );
   }
 
-  const tried = link.lastUsedAt !== null;
   return (
     <div className="space-y-3 text-xs text-ink-muted">
       <p>
         Off. Turn it on and only <span className="text-ink">{who}</span> signs in: the username and password form
         leaves the sign-in screen.
       </p>
-      {!tried && (
-        <p role="note" className="text-warn">
-          Sign in with "{status.buttonText}" once first, so you know it works before the password goes.
-        </p>
-      )}
       <button
         type="button"
         onClick={() => {
           setError(null);
           setAsking(true);
         }}
-        disabled={!tried}
         className="inline-flex items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-xs text-ink-muted hover:text-ink hover:bg-hover disabled:opacity-40"
       >
         <LockKeyhole size={13} aria-hidden="true" />
@@ -271,7 +431,8 @@ function AuthenticationSettings() {
         ) : status === "error" ? (
           <p className="text-sm text-danger">Could not load the sign-in settings. Reload to try again.</p>
         ) : (
-          <OidcSettings status={status} />
+          // Keyed on what was loaded, so a reload after a save refills the form.
+          <OidcProvider key={JSON.stringify(status.settings)} status={status} reload={reload} />
         )}
       </Card>
       {live && (

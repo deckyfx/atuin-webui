@@ -1,5 +1,6 @@
 import { Elysia, t } from "elysia";
 import { envConfig, type OidcSettings } from "../env-config";
+import { OidcConfig } from "../services/oidc-config";
 import { Account, LoginThrottle, actorOf, sameAccount, type Authentication } from "../services/account";
 import { clientAddressOf, overTls, transportAllowed } from "../services/auth";
 import { OidcError, oidcClient, randomToken } from "../services/oidc";
@@ -25,7 +26,7 @@ export const CALLBACK_PATH = "/auth/oidc/callback";
  * or without PUBLIC_URL, when each address the dashboard is opened at has its
  * own and registering it at the provider is what lets it sign in.
  */
-export function callbackUrls(settings: OidcSettings | null = envConfig.OIDC): string[] {
+export function callbackUrls(settings: OidcSettings | null = OidcConfig.current()): string[] {
   return settings ? settings.publicUrls.map((origin) => `${origin}${CALLBACK_PATH}`) : [];
 }
 
@@ -69,8 +70,7 @@ let exchanges = 0;
  * The link that signs the owner in now, or null: OIDC is on, and the current
  * owner linked an identity at the configured issuer.
  */
-export function liveOidcLink(owner: string | null): OidcLinkRow | null {
-  const settings = envConfig.OIDC;
+export function liveOidcLink(owner: string | null, settings = OidcConfig.current()): OidcLinkRow | null {
   if (!settings || !owner) return null;
   const link = OidcLinkStore.get();
   return link && link.issuer === settings.issuer && sameAccount(link.owner, owner) ? link : null;
@@ -82,8 +82,9 @@ export function liveOidcLink(owner: string | null): OidcLinkRow | null {
  * fail. `only` when the owner turned password sign-in off.
  */
 export function oidcSignInOffer(owner: string | null): { buttonText: string; only: boolean } | null {
-  const link = liveOidcLink(owner);
-  return link ? { buttonText: envConfig.OIDC!.buttonText, only: link.oidcOnly } : null;
+  const settings = OidcConfig.current();
+  const link = liveOidcLink(owner, settings);
+  return link && settings ? { buttonText: settings.buttonText, only: link.oidcOnly } : null;
 }
 
 /**
@@ -119,7 +120,7 @@ function startProblem(
     if (page === null) {
       return {
         ok: false,
-        message: "Start the sign-in from the dashboard page. Behind a proxy that changes the Host header, set PUBLIC_URL.",
+        message: "Start the sign-in from the dashboard page. Behind a proxy that changes the Host header, set the allowed addresses on Settings › Authentication.",
       };
     }
     return { ok: true, origin: page };
@@ -199,7 +200,7 @@ function linkAuth(flow: OidcFlow): Authentication | null {
  */
 export const oidcPlugin = new Elysia({ prefix: "/auth/oidc" })
   .post("/login", async ({ request, server, set }) => {
-    const settings = envConfig.OIDC;
+    const settings = OidcConfig.current();
     if (!settings) {
       set.status = 404;
       return { message: "Sign-in with OIDC is not turned on." };
@@ -226,10 +227,10 @@ export const oidcPlugin = new Elysia({ prefix: "/auth/oidc" })
   .post(
     "/link",
     async ({ request, server, set, body }) => {
-      const settings = envConfig.OIDC;
+      const settings = OidcConfig.current();
       if (!settings) {
         set.status = 404;
-        return { message: "Sign-in with OIDC is not turned on: set OIDC_ENABLED and its settings." };
+        return { message: "Sign-in with OIDC is not turned on: turn it on in Settings › Authentication." };
       }
       const peer = server?.requestIP(request)?.address;
       const start = startProblem(request, peer, settings);
@@ -325,7 +326,7 @@ export const oidcPlugin = new Elysia({ prefix: "/auth/oidc" })
         const said = query.error_description || query.error;
         return fail("The identity provider did not sign you in", `It said: ${said.slice(0, 300)}`);
       }
-      const settings = envConfig.OIDC;
+      const settings = OidcConfig.current();
       if (!settings) return fail("Sign-in with OIDC is off", "It was turned off while you were signing in.");
       // RFC 9207: a provider that names itself must be the one this flow went to.
       if (query.iss !== undefined && query.iss !== settings.issuer) {
@@ -464,7 +465,7 @@ async function finishLink(flow: OidcFlow, code: string, settings: OidcSettings):
 
 /** The OIDC settings and the owner's link, for Settings › Authentication and the Profile page. */
 export async function oidcStatus() {
-  const settings = envConfig.OIDC;
+  const settings = OidcConfig.current();
   const owner = await Account.owner();
   const link = OidcLinkStore.get();
   const current = link && owner && sameAccount(link.owner, owner) ? link : null;
@@ -475,6 +476,8 @@ export async function oidcStatus() {
     callbackUrls: callbackUrls(settings),
     // No PUBLIC_URL: every address the dashboard is opened at has its own callback.
     anyAddress: settings !== null && settings.publicUrls.length === 0,
+    // What the Settings page edits; never the client secret.
+    settings: OidcConfig.form(),
     link: current
       ? {
           label: current.label,

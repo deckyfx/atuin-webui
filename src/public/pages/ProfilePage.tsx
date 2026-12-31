@@ -636,7 +636,7 @@ function OidcLink({ status, reload }: { status: OidcStatus; reload: () => Promis
 
   const link = status.link;
   // The provider sends the browser back to the address the link started at,
-  // so with PUBLIC_URL set it can start only at one it lists.
+  // so with allowed addresses set it can start only at one of them.
   const here = startsHere(status);
   return (
     <div className="space-y-4">
@@ -717,7 +717,7 @@ function OidcLink({ status, reload }: { status: OidcStatus; reload: () => Promis
           {!here && (
             <p role="note" className="basis-full text-xs text-warn">
               Linking starts only at{" "}
-              {status.callbackUrls.map((url) => new URL(url).origin).join(" or ")}, the addresses in PUBLIC_URL. Open
+              {status.callbackUrls.map((url) => new URL(url).origin).join(" or ")}, the allowed addresses. Open
               the dashboard there; Settings › Authentication says how to add this one.
             </p>
           )}

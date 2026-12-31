@@ -57,6 +57,13 @@
       "when": 1798723086329,
       "tag": "0007_oidc_only",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1798753558109,
+      "tag": "0008_oidc_settings",
+      "breakpoints": true
     }
   ]
 }

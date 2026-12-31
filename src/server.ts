@@ -3,6 +3,7 @@ import { apiPlugin } from "./plugins/routeApi";
 import { appPlugin } from "./plugins/routeApp";
 import { CALLBACK_PATH, callbackUrls, oidcPlugin } from "./plugins/routeOidc";
 import { envConfig } from "./env-config";
+import { OidcConfig } from "./services/oidc-config";
 import { Migrator } from "./db/migrator";
 import { startupUrl, tokenPath } from "./services/auth";
 import { APP_VERSION } from "./version";
@@ -62,7 +63,7 @@ void upgradeManagedAtuin().then((outcome) => {
 // reliably sees it; the visit exchanges it for a cookie and drops it.
 console.log(`Atuin Dashboard ${APP_VERSION} running at ${startupUrl()}`);
 console.log(`Token file: ${tokenPath()} (mode 0600)`);
-const oidc = envConfig.OIDC;
+const oidc = OidcConfig.current();
 if (oidc) {
   console.log(
     `Sign-in with OIDC is on (${oidc.issuer}). Register at the provider: ${
