@@ -1,7 +1,7 @@
 import React, { useId, useState } from "react";
 import { LockKeyhole, Copy, Check, KeyRound, Save } from "lucide-react";
 import { Card, Skeleton } from "../components/Card";
-import { ConfirmDialog } from "../components/ConfirmDialog";
+import { PasswordDialog } from "../components/PasswordDialog";
 import { errorMessage, putJson } from "../lib/http";
 import { shownCallbackUrls, startsHere, useOidcStatus, type OidcStatus } from "../lib/oidc-status";
 import { useToastStore } from "../stores/toast-store";
@@ -84,11 +84,12 @@ function OidcProvider({ status, reload }: { status: OidcStatus; reload: () => Pr
   const [buttonText, setButtonText] = useState(saved.buttonText);
   const [publicUrl, setPublicUrl] = useState(saved.publicUrl);
   const [asking, setAsking] = useState(false);
-  const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  async function save(withPassword: boolean) {
+  /** Saves the form; with OIDC on, `password` is the atuin password from the dialog. */
+  async function save(password?: string) {
+    const withPassword = password !== undefined;
     setBusy(true);
     setError(null);
     try {
@@ -103,7 +104,6 @@ function OidcProvider({ status, reload }: { status: OidcStatus; reload: () => Pr
       });
       push("success", enabled ? "OIDC settings saved." : "Sign-in with OIDC is off.");
       setAsking(false);
-      setPassword("");
       setClientSecret("");
       await reload();
     } catch (err) {
@@ -121,7 +121,7 @@ function OidcProvider({ status, reload }: { status: OidcStatus; reload: () => Pr
       setError(null);
       setAsking(true);
     } else {
-      void save(false);
+      void save();
     }
   }
 
@@ -240,47 +240,21 @@ function OidcProvider({ status, reload }: { status: OidcStatus; reload: () => Pr
         </button>
       </form>
 
-      <ConfirmDialog
+      <PasswordDialog
         open={asking}
         title="Save the OIDC settings"
         confirmLabel="Save"
         busyLabel="Saving…"
         busy={busy}
         error={error}
-        errorId={`${id}-save-error`}
-        footnote={null}
         confirmIcon={<Save size={14} aria-hidden="true" />}
-        onConfirm={() => void save(true)}
-        onClose={() => {
-          setAsking(false);
-          setPassword("");
-        }}
+        onSubmit={(password) => void save(password)}
+        onClose={() => setAsking(false)}
       >
         <p>
           The provider decides who can sign in, so changing it takes your atuin password. Turning OIDC off does not.
         </p>
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (!busy) void save(true);
-          }}
-        >
-          <label htmlFor={`${id}-save-password`} className={labelClass}>
-            atuin password
-          </label>
-          <input
-            id={`${id}-save-password`}
-            name="password"
-            type="password"
-            autoComplete="current-password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            aria-invalid={error ? true : undefined}
-            aria-describedby={error ? `${id}-save-error` : undefined}
-            className={inputClass}
-          />
-        </form>
-      </ConfirmDialog>
+      </PasswordDialog>
     </div>
   );
 }
@@ -293,22 +267,20 @@ function OidcProvider({ status, reload }: { status: OidcStatus; reload: () => Pr
  */
 function OidcOnly({ status, reload }: { status: OidcStatus; reload: () => Promise<void> }) {
   const push = useToastStore((s) => s.push);
-  const id = useId();
   const [asking, setAsking] = useState(false);
-  const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const link = status.link!;
   const who = link.label ?? "the linked identity";
 
-  async function change(on: boolean) {
+  /** Turning it on takes `password`, the atuin password from the dialog. */
+  async function change(on: boolean, password?: string) {
     setBusy(true);
     setError(null);
     try {
       await putJson("/api/oidc/only", on ? { on, password } : { on });
       push("success", on ? "Password sign-in is off." : "Password sign-in is back on.");
       setAsking(false);
-      setPassword("");
       await reload();
     } catch (err) {
       const message = errorMessage(err, "Could not change it.");
@@ -361,49 +333,23 @@ function OidcOnly({ status, reload }: { status: OidcStatus; reload: () => Promis
         <LockKeyhole size={13} aria-hidden="true" />
         Sign in only with OIDC…
       </button>
-      <ConfirmDialog
+      <PasswordDialog
         open={asking}
         title="Sign in only with OIDC"
         confirmLabel="Turn password sign-in off"
         busyLabel="Turning off…"
         busy={busy}
         error={error}
-        errorId={`${id}-error`}
-        footnote={null}
         confirmIcon={<LockKeyhole size={14} aria-hidden="true" />}
-        onConfirm={() => void change(true)}
-        onClose={() => {
-          setAsking(false);
-          setPassword("");
-        }}
+        onSubmit={(password) => void change(true, password)}
+        onClose={() => setAsking(false)}
       >
         <p>
           From your next sign-in, the sign-in screen offers only "{status.buttonText}" for {who}; this browser stays
           signed in. If the provider is down, the setup token still opens the dashboard, and you can turn this off
           there.
         </p>
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (!busy) void change(true);
-          }}
-        >
-          <label htmlFor={`${id}-password`} className={labelClass}>
-            atuin password
-          </label>
-          <input
-            id={`${id}-password`}
-            name="password"
-            type="password"
-            autoComplete="current-password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            aria-invalid={error ? true : undefined}
-            aria-describedby={error ? `${id}-error` : undefined}
-            className="w-full bg-surface border border-line rounded-lg px-3 py-2 text-sm text-ink"
-          />
-        </form>
-      </ConfirmDialog>
+      </PasswordDialog>
     </div>
   );
 }
