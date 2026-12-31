@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { isValidTimeZone } from "../zone-clock";
+import { isValidTimeZone, ZoneClock } from "../zone-clock";
 
 describe("isValidTimeZone", () => {
   test.each(["UTC", "Asia/Kolkata", "Asia/Kathmandu", "Etc/GMT+5", "Europe/Berlin"])(
@@ -17,5 +17,17 @@ describe("isValidTimeZone", () => {
 
   test("rejects an unknown name", () => {
     expect(isValidTimeZone("Mars/Olympus_Mons")).toBe(false);
+  });
+});
+
+describe("offsetRuns", () => {
+  test("one run per offset, starting at each transition", () => {
+    const runs = new ZoneClock("Europe/Berlin").offsetRuns(Date.parse("2026-01-01T00:00:00Z"), Date.parse("2026-12-31T00:00:00Z"));
+    expect(runs).toEqual([
+      { fromMs: Date.parse("2026-01-01T00:00:00Z"), offsetMs: 3_600_000 },
+      { fromMs: Date.parse("2026-03-29T01:00:00Z"), offsetMs: 7_200_000 },
+      { fromMs: Date.parse("2026-10-25T01:00:00Z"), offsetMs: 3_600_000 },
+    ]);
+    expect(new ZoneClock("Asia/Jakarta").offsetRuns(0, Date.parse("2026-12-31T00:00:00Z"))).toHaveLength(1);
   });
 });

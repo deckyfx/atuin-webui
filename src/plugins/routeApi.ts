@@ -28,6 +28,7 @@ import { OidcLinkStore } from "../stores/oidc-link-store";
 import { APP_VERSION } from "../version";
 import { InsightsStore } from "../stores/insights-store";
 import { insightsGuard, insightsQuerySchema, topCommandsQuerySchema } from "./insights-params";
+import { historyFiltersSchema, toHistoryFilters } from "./history-params";
 import { measureOf, refuseCutoff } from "../lib/measures";
 import { pruneByRule, pruneDuplicates, pruneVerbs } from "../services/prune-runs";
 
@@ -503,47 +504,28 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .get("/client/overview", async () => await HistoryStore.overview())
   .get(
     "/history",
-    async ({ query }) =>
-      await HistoryStore.search({
-        search: query.search,
-        match: query.match,
-        hostname: query.hostname,
-        exit: query.exit,
-        status: query.status,
-        session: query.session,
-        cwdPrefix: query.cwd,
-        from: query.from,
-        to: query.to,
-        author: query.author,
+    async ({ query, set }) => {
+      const parsed = toHistoryFilters(query);
+      if (!parsed.ok) {
+        set.status = 400;
+        return { message: parsed.message };
+      }
+      return await HistoryStore.search({
+        ...parsed.filters,
         sort: query.sort,
         limit: query.limit,
         offset: query.offset,
-      }),
+      });
+    },
     {
-      // t.Numeric coerces and *validates*: as t.String() these reached
-      // Number() unchecked, so "abc" became NaN and silently changed the query.
-      query: t.Object({
-        search: t.Optional(t.String()),
-        match: t.Optional(
-          t.Union([t.Literal("prefix"), t.Literal("contains"), t.Literal("suffix"), t.Literal("exact")])
-        ),
-        hostname: t.Optional(t.String()),
-        exit: t.Optional(t.Numeric()),
-        status: t.Optional(t.Union([t.Literal("success"), t.Literal("failed"), t.Literal("unknown")])),
-        session: t.Optional(t.String({ maxLength: 128 })),
-        cwd: t.Optional(t.String({ maxLength: 4096 })),
-        // Whole epoch milliseconds; `to` is exclusive. Integer, not Numeric:
-        // the store converts to nanoseconds by truncating, so `from=1.5`
-        // would silently mean 1 and admit a row at 1.2ms. The maximum is the
-        // last millisecond an int64 of nanoseconds holds (April 2262); past
-        // it there is no timestamp to compare with.
-        from: t.Optional(t.Integer({ minimum: 0, maximum: 9_223_372_036_854 })),
-        to: t.Optional(t.Integer({ minimum: 0, maximum: 9_223_372_036_854 })),
-        author: t.Optional(t.Union([t.Literal("human"), t.Literal("agent")])),
-        sort: t.Optional(t.Union([t.Literal("time"), t.Literal("duration")])),
-        limit: t.Optional(t.Numeric({ minimum: 1, maximum: 500 })),
-        offset: t.Optional(t.Numeric({ minimum: 0 })),
-      }),
+      query: t.Composite([
+        historyFiltersSchema,
+        t.Object({
+          sort: t.Optional(t.Union([t.Literal("time"), t.Literal("duration")])),
+          limit: t.Optional(t.Numeric({ minimum: 1, maximum: 500 })),
+          offset: t.Optional(t.Numeric({ minimum: 0 })),
+        }),
+      ]),
     }
   )
   .post(

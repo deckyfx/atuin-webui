@@ -268,3 +268,35 @@ describe("status filter, as atuin counts outcomes", () => {
     expect(await ids("failed")).toEqual(["sig", "bad"]);
   });
 });
+
+describe("first words, failed-or-unknown, local hour and weekday", () => {
+  const at = (iso: string) => Date.parse(iso);
+  const db = historyFixture(
+    [
+      { id: "w1", at: at("2026-01-15T12:00:00Z"), command: "cd /tmp", exit: 0 },
+      { id: "w2", at: at("2026-07-15T12:00:00Z"), command: "ls -la", exit: 1 },
+      { id: "w3", at: at("2026-07-15T23:30:00Z"), command: "cdx run", exit: -1 },
+      { id: "w4", at: at("2026-07-16T08:00:00Z"), command: "pwd", exit: 0 },
+    ],
+    true
+  );
+  const ids = async (q: Parameters<typeof searchHistory>[1]) => (await searchHistory(db, q)).rows.map((r) => r.id);
+
+  test("first words match the whole first word, as the verb counts do", async () => {
+    expect(await ids({ words: ["cd", "pwd"] })).toEqual(["w4", "w1"]);
+  });
+
+  test("unsuccessful is every run but a success", async () => {
+    expect(await ids({ status: "unsuccessful" })).toEqual(["w3", "w2"]);
+  });
+
+  test("hour and weekday are read in the zone, through its DST change", async () => {
+    // 12:00 UTC is 13:00 in Berlin in January (CET) and 14:00 in July (CEST).
+    expect(await ids({ hour: 13, timeZone: "Europe/Berlin" })).toEqual(["w1"]);
+    expect(await ids({ hour: 14, timeZone: "Europe/Berlin" })).toEqual(["w2"]);
+    // 23:30 UTC on Wednesday 15 July is 01:30 on Thursday in Berlin.
+    expect(await ids({ weekday: 4, timeZone: "Europe/Berlin" })).toEqual(["w4", "w3", "w1"]);
+    expect(await ids({ weekday: 3, timeZone: "Europe/Berlin" })).toEqual(["w2"]);
+    expect(await ids({ hour: 12, weekday: 3 })).toEqual(["w2"]);
+  });
+});

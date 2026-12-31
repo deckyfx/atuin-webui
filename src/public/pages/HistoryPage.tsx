@@ -19,13 +19,16 @@ import {
   type RefusedLine,
 } from "../lib/batch-delete";
 import { highlightSegments } from "../lib/highlight";
+import { hourRange, weekdayLabel, WEEK_ORDER } from "../lib/insights";
 import { TableRegion } from "../components/TableRegion";
 import { SessionContext } from "../components/SessionContext";
 import { purgeRunningTitle, usePurgeRunning } from "../stores/purge-job-store";
 import { usePruneDraft } from "../stores/prune-draft-store";
 import { queryString, useRouteStore } from "../stores/route-store";
 import {
+  dateBounds,
   filtersFromQuery,
+  filtersToApi,
   filtersToQuery,
   DEFAULT_FILTERS,
   type HistoryFilterState,
@@ -67,52 +70,9 @@ function formatDuration(ns: number): string {
   return ms < 1000 ? `${ms.toFixed(0)}ms` : `${(ms / 1000).toFixed(1)}s`;
 }
 
-/**
- * Local midnight of a `yyyy-mm-dd` date input, plus `days`, as epoch ms.
- *
- * Built from parts rather than `new Date("yyyy-mm-dd")`, which parses as UTC
- * midnight and shifts the range by the user's offset — a "from today" filter
- * west of Greenwich would include yesterday evening.
- */
-export function localDayStart(value: string, days = 0): number | undefined {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
-  if (!m) return undefined;
-  // setFullYear, not the Date constructor: the constructor reads years 0-99
-  // as 1900-1999, so "0099-01-01" became a valid-looking 1999 bound.
-  const d = new Date(2000, 0, 1);
-  d.setFullYear(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + days);
-  return d.getTime();
-}
-
-/**
- * Latest epoch millisecond the history API accepts as a bound: the last one an
- * int64 of nanoseconds holds (routeApi.ts, GET /history).
- */
-const MAX_BOUND_MS = 9_223_372_036_854;
-
-/**
- * The `from` and `to` query bounds for the From and To date fields, or which
- * field cannot be sent.
- *
- * Checked here because the API refuses a bound outside 0..MAX_BOUND_MS, and a
- * refused load clears the rows and the selection: a From of 1969-12-31 (a
- * negative bound) wiped a selection the user had built across pages. Local
- * midnight east of Greenwich is before the epoch on 1 January 1970 too, so the
- * message names the limit in UTC.
- */
-export function dateBounds(
-  fromDate: string,
-  toDate: string
-): { ok: true; from?: number; to?: number } | { ok: false; field: "from" | "to"; message: string } {
-  const from = localDayStart(fromDate);
-  // Through the end of the chosen day: the server's bound is exclusive.
-  const to = localDayStart(toDate, 1);
-  const outside = (v: number | undefined) => v !== undefined && (v < 0 || v > MAX_BOUND_MS);
-  const limits = "History can be filtered between 1 January 1970 and 11 April 2262 (UTC).";
-  if (outside(from)) return { ok: false, field: "from", message: `From is out of range. ${limits}` };
-  if (outside(to)) return { ok: false, field: "to", message: `To is out of range. ${limits}` };
-  return { ok: true, from, to };
-}
+// Moved to lib/history-filters, shared with Cleanup's Custom tab; still
+// exported here for the code and tests that import them from this page.
+export { dateBounds, localDayStart } from "../lib/history-filters";
 
 /**
  * True while the user is entering text, when single-key shortcuts must stay
@@ -270,7 +230,7 @@ export function HistoryPage() {
   const [filters, setFilters] = useState<HistoryFilterState>(() =>
     filtersFromQuery(useRouteStore.getState().route.query)
   );
-  const { search, match, host, session, cwd, fromDate, toDate, status, sort, author } = filters;
+  const { search, match, host, session, cwd, fromDate, toDate, status, sort, author, words, hour, weekday } = filters;
   /** The filters as last rendered, for the URL effect below to compare against. */
   const filtersRef = useRef(filters);
   useEffect(() => {
@@ -380,19 +340,12 @@ export function HistoryPage() {
       return;
     }
     setLoading(true);
-    const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
-    if (search) {
-      params.set("search", search);
-      if (match !== "contains") params.set("match", match);
-    }
-    if (host) params.set("hostname", host);
-    if (status) params.set("status", status);
-    if (session.trim()) params.set("session", session.trim());
-    if (cwd) params.set("cwd", cwd);
-    if (bounds.from !== undefined) params.set("from", String(bounds.from));
-    if (bounds.to !== undefined) params.set("to", String(bounds.to));
+    const params = new URLSearchParams({
+      ...filtersToApi(filters, bounds),
+      limit: String(limit),
+      offset: String(offset),
+    });
     if (sort !== "time") params.set("sort", sort);
-    if (author) params.set("author", author);
 
     // Debounce so typing does not fire a query per keystroke, and abort in
     // flight on the next change: without it a slow earlier request can resolve
@@ -434,7 +387,7 @@ export function HistoryPage() {
       clearTimeout(t);
       controller.abort();
     };
-  }, [search, match, host, session, cwd, fromDate, toDate, status, sort, author, offset, reloadKey, changeSelection, push]);
+  }, [filters, fromDate, toDate, sort, offset, reloadKey, changeSelection, push]);
 
   /**
    * Every filter change goes through here, and returns to the first page:
@@ -450,7 +403,9 @@ export function HistoryPage() {
     changeFilters((prev) => ({ ...prev, [key]: value }));
   }
 
-  const anyFilter = Boolean(session || cwd || fromDate || toDate || status || author || sort !== "time");
+  const anyFilter = Boolean(
+    session || cwd || fromDate || toDate || status || author || words || hour || weekday || sort !== "time"
+  );
   /** Clears the secondary filters; the search and host stay, as they sit apart. */
   function clearFilters() {
     changeFilters((prev) => ({ ...DEFAULT_FILTERS, search: prev.search, match: prev.match, host: prev.host }));
@@ -725,6 +680,40 @@ export function HistoryPage() {
             <option value="success">Succeeded</option>
             <option value="failed">Failed</option>
             <option value="unknown">Exit unknown</option>
+            <option value="unsuccessful">Failed or unknown</option>
+          </select>
+        </label>
+        <label className="flex flex-col gap-1">
+          First word
+          <input
+            value={words}
+            onChange={(e) => setFilter("words", e.target.value)}
+            placeholder="cd, ls"
+            spellCheck={false}
+            title="Commands whose first word is one of these, comma-separated"
+            className={`${fieldClass} w-36 font-mono text-xs`}
+          />
+        </label>
+        <label className="flex flex-col gap-1">
+          Hour
+          <select value={hour} onChange={(e) => setFilter("hour", e.target.value)} className={fieldClass}>
+            <option value="">Any hour</option>
+            {Array.from({ length: 24 }, (_, h) => (
+              <option key={h} value={String(h)}>
+                {hourRange(h)}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="flex flex-col gap-1">
+          Weekday
+          <select value={weekday} onChange={(e) => setFilter("weekday", e.target.value)} className={fieldClass}>
+            <option value="">Any day</option>
+            {WEEK_ORDER.map((d) => (
+              <option key={d} value={String(d)}>
+                {weekdayLabel(d, "long")}
+              </option>
+            ))}
           </select>
         </label>
         {/* Either column will do: the API filters on whichever this

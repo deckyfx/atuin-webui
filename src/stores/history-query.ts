@@ -4,6 +4,7 @@ import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import { clientHistory } from "../db/history-schema";
 import type * as historySchema from "../db/history-schema";
 import { agentPredicate } from "./insights-store";
+import { ZoneClock } from "../lib/zone-clock";
 
 /** A handle on a client history.db; the live one, or a fixture in tests. */
 export type HistoryDb = BunSQLiteDatabase<typeof historySchema>;
@@ -26,9 +27,15 @@ export type SearchMatch = "prefix" | "contains" | "suffix" | "exact";
 /**
  * A run's outcome, as atuin defines it: exit 0 succeeded, -1 was never
  * recorded (an imported entry, or a command still running), anything else
- * failed.
+ * failed. `unsuccessful` is failed or unknown: every run but a success.
  */
-export type ExitStatus = "success" | "failed" | "unknown";
+export type ExitStatus = "success" | "failed" | "unknown" | "unsuccessful";
+
+/**
+ * A command's first word, as the verb counts (HistoryStore.topVerbs) and the
+ * noise tile read it: up to the first space.
+ */
+export const FIRST_WORD = sql`substr(${clientHistory.command}, 1, instr(${clientHistory.command} || ' ', ' ') - 1)`;
 
 /** Every filter the history list accepts. All optional; all ANDed. */
 export interface HistoryFilters {
@@ -40,6 +47,14 @@ export interface HistoryFilters {
   exit?: number;
   /** The run's outcome; any when unset. */
   status?: ExitStatus;
+  /** First words (FIRST_WORD) to keep: a command starting with any of them. */
+  words?: string[];
+  /** Local hour, 0-23, in `timeZone`. */
+  hour?: number;
+  /** Local weekday, 0 = Sunday … 6, in `timeZone`. */
+  weekday?: number;
+  /** IANA zone the hour and weekday are read in; UTC when unset. */
+  timeZone?: string;
   /** Exact atuin session id. */
   session?: string;
   /** Literal prefix of the working directory. */
@@ -138,7 +153,12 @@ function msToNs(ms: number): bigint | null {
  * highlighted neither, and a path prefix is full of underscores. `instr` and
  * `substr` compare the text as written.
  */
-export function historyWhere(filters: HistoryFilters, caps: HistoryCapabilities): SQL | undefined {
+export function historyWhere(
+  filters: HistoryFilters,
+  caps: HistoryCapabilities,
+  /** Each row's local time in epoch ms (localTime), for the hour and weekday filters. */
+  local?: SQL
+): SQL | undefined {
   const conds: SQL[] = [isNull(clientHistory.deletedAt)];
   if (filters.search) conds.push(searchCondition(filters.search, filters.match ?? "contains"));
   if (filters.hostname) conds.push(eq(clientHistory.hostname, filters.hostname));
@@ -146,6 +166,17 @@ export function historyWhere(filters: HistoryFilters, caps: HistoryCapabilities)
   if (filters.status === "success") conds.push(eq(clientHistory.exit, 0));
   else if (filters.status === "unknown") conds.push(eq(clientHistory.exit, -1));
   else if (filters.status === "failed") conds.push(sql`${clientHistory.exit} not in (0, -1)`);
+  else if (filters.status === "unsuccessful") conds.push(sql`${clientHistory.exit} <> 0`);
+  if (filters.words?.length) {
+    conds.push(sql`${FIRST_WORD} in (${sql.join(filters.words.map((w) => sql`${w}`), sql`, `)})`);
+  }
+  // Without the local time they would be read in no zone at all: left out,
+  // as a filter this history.db cannot apply is (author, below).
+  if (local && filters.hour !== undefined) conds.push(sql`(${local} / 3600000) % 24 = ${sql.raw(String(Math.trunc(filters.hour)))}`);
+  // 1 January 1970 was a Thursday (4).
+  if (local && filters.weekday !== undefined) {
+    conds.push(sql`(${local} / 86400000 + 4) % 7 = ${sql.raw(String(Math.trunc(filters.weekday)))}`);
+  }
   if (filters.session) conds.push(eq(clientHistory.session, filters.session));
   if (filters.cwdPrefix) {
     // length() in SQL, not `.length` in JS: substr counts characters, JS
@@ -179,6 +210,30 @@ export function historyWhere(filters: HistoryFilters, caps: HistoryCapabilities)
     conds.push(sql`author_kind = ${AUTHOR_KIND[filters.author]}`);
   }
   return and(...conds);
+}
+
+/**
+ * Each row's wall-clock time in `timeZone`, as epoch milliseconds: the UTC
+ * timestamp plus the zone's offset at that moment.
+ *
+ * SQLite has no zone database, so the offsets come from ZoneClock as runs
+ * over the history's own span (about two a year with DST) and are applied
+ * with a CASE. Numbers are inlined, not bound: a bound JS number may reach
+ * SQLite as REAL, and REAL division does not truncate.
+ */
+export function localTime(db: HistoryDb, timeZone: string): SQL {
+  const [span] = db.all<{ lo: number | null; hi: number | null }>(
+    sql`select min(timestamp) / 1000000 as lo, max(timestamp) / 1000000 as hi from history`
+  );
+  const ms = sql`(${clientHistory.timestamp} / 1000000)`;
+  if (span?.lo == null || span.hi == null) return ms;
+  const runs = new ZoneClock(timeZone).offsetRuns(span.lo, span.hi);
+  if (runs.length <= 1) return sql`(${ms} + ${sql.raw(String(runs[0]?.offsetMs ?? 0))})`;
+  const cases = runs
+    .slice(1)
+    .map((run, i) => `when timestamp / 1000000 < ${run.fromMs} then ${runs[i]!.offsetMs}`)
+    .join(" ");
+  return sql`(${ms} + case ${sql.raw(cases)} else ${sql.raw(String(runs.at(-1)!.offsetMs))} end)`;
 }
 
 /**
@@ -234,7 +289,9 @@ export async function searchHistory(db: HistoryDb, query: HistoryQuery): Promise
   const limit = Math.min(Math.max(Math.trunc(query.limit ?? 50), 1), 500);
   const offset = Math.max(Math.trunc(query.offset ?? 0), 0);
   const capabilities = historyCapabilities(db);
-  const where = historyWhere(query, capabilities);
+  const local =
+    query.hour !== undefined || query.weekday !== undefined ? localTime(db, query.timeZone ?? "UTC") : undefined;
+  const where = historyWhere(query, capabilities, local);
 
   // The id tiebreak keeps pages stable: rows sharing a timestamp (or a
   // duration of 0) otherwise come back in arbitrary order, and paging can

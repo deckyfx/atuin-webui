@@ -117,6 +117,31 @@ export class ZoneClock {
     return cached ?? this.rawOffset(epochMs);
   }
 
+  /**
+   * The zone's offset over `fromMs`..`toMs` as runs of one offset each,
+   * oldest first: each applies from its `fromMs` until the next one's.
+   *
+   * Walked a UTC day at a time on the per-day cache; only a day with a
+   * transition inside it is stepped slot by slot (transitions fall on slot
+   * boundaries). A history with DST has about two runs a year.
+   */
+  offsetRuns(fromMs: number, toMs: number): Array<{ fromMs: number; offsetMs: number }> {
+    const runs: Array<{ fromMs: number; offsetMs: number }> = [];
+    const add = (at: number, offset: number) => {
+      if (runs.at(-1)?.offsetMs !== offset) runs.push({ fromMs: at, offsetMs: offset });
+    };
+    for (let day = Math.floor(fromMs / DAY_MS); day <= Math.floor(toMs / DAY_MS); day++) {
+      const start = day * DAY_MS;
+      const offset = this.offsetMs(start);
+      if (this.dayOffsets.get(day) !== null) {
+        add(start, offset);
+        continue;
+      }
+      for (let at = start; at < start + DAY_MS; at += SLOT_MS) add(at, this.rawOffset(at));
+    }
+    return runs;
+  }
+
   /** Wall-clock date, weekday and hour of `epochMs` in this zone. */
   parts(epochMs: number): LocalParts {
     const local = new Date(epochMs + this.offsetMs(epochMs));
