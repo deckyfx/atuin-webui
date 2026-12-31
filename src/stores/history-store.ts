@@ -1,8 +1,8 @@
 import { and, desc, isNull, sql, count, type SQL } from "drizzle-orm";
 import { getHistoryDb, readClientMeta } from "../db/history";
 import { clientHistory } from "../db/history-schema";
-import { searchHistory, sessionContext } from "./history-query";
-import type { HistoryListPage, HistoryQuery, SessionContext } from "./history-query";
+import { filterCandidates, filterCondition, filterPreview, searchHistory, sessionContext } from "./history-query";
+import type { FilterPreview, HistoryFilters, HistoryListPage, HistoryQuery, SessionContext } from "./history-query";
 import { envConfig } from "../env-config";
 import { categoriesFor, type ResolvedCategory } from "../lib/categories";
 import { InsightsStore } from "./insights-store";
@@ -456,6 +456,21 @@ export class HistoryStore {
       .where(and(this.liveOnly(), sql.raw(category.predicate)))
       .limit(limit);
     return rows.map((r) => r.command);
+  }
+
+  /** What a purge of History's `filters` would remove and keep (history-query's filterPreview). */
+  static filterPreview(filters: HistoryFilters, db: HistoryDb = getHistoryDb()): FilterPreview {
+    return filterPreview(db, filters);
+  }
+
+  /** The commands a purge of `filters` removes, for a purge job: every live run of each matches. */
+  static filterCandidates(filters: HistoryFilters, limit = 500, db: HistoryDb = getHistoryDb()): string[] {
+    return filterCandidates(db, filters, limit);
+  }
+
+  /** `filters` as a condition on a row, with its local time worked out: a purge's per-copy rule. */
+  static filterCondition(filters: HistoryFilters, db: HistoryDb = getHistoryDb()): SQL {
+    return filterCondition(db, filters);
   }
 
   /**

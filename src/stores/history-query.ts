@@ -370,3 +370,128 @@ export async function sessionContext(
 
   return { anchor, before: before.reverse(), after };
 }
+
+/** Whether `filters` reads the local time (an hour or a weekday). */
+function readsLocalTime(filters: HistoryFilters): boolean {
+  return filters.hour !== undefined || filters.weekday !== undefined;
+}
+
+/**
+ * The condition for `filters` with all it needs worked out (the local time,
+ * for an hour or weekday): what History lists, and what a purge of it holds
+ * every copy to.
+ */
+export function filterCondition(db: HistoryDb, filters: HistoryFilters): SQL {
+  const local = readsLocalTime(filters) ? localTime(db, filters.timeZone ?? "UTC") : undefined;
+  return historyWhere(filters, historyCapabilities(db), local) ?? sql`1`;
+}
+
+/** Whether `filters` narrows anything: with none, a purge would take the whole history. */
+export function filtersNarrow(filters: HistoryFilters): boolean {
+  return Boolean(
+    filters.search ||
+      filters.hostname ||
+      filters.exit !== undefined ||
+      filters.status ||
+      filters.session ||
+      filters.cwdPrefix ||
+      filters.from !== undefined ||
+      filters.to !== undefined ||
+      filters.author ||
+      filters.words?.length ||
+      readsLocalTime(filters)
+  );
+}
+
+/**
+ * What a purge of History's filters would do.
+ *
+ * atuin deletes a command with every copy of it, never one run alone, so a
+ * purge takes only the commands whose every live run matches. One with runs
+ * outside the filters (`make` failed once and succeeded ten times) is kept
+ * whole, and said to be.
+ */
+export interface FilterPreview {
+  /** Live runs the filters match: what History lists. */
+  rows: number;
+  /** Distinct commands whose every live run matches: what a purge removes. */
+  commands: number;
+  /** Their runs. */
+  removableRows: number;
+  /** Distinct commands with runs outside the filters too: kept. */
+  kept: number;
+  /** Of the matching runs, those of kept commands: they stay. */
+  keptRows: number;
+  /** Removable commands, most runs first. */
+  sample: Array<{ command: string; copies: number }>;
+  /** Kept commands, most matching runs first. */
+  keptSample: Array<{ command: string; matched: number; total: number }>;
+}
+
+/** Every live run of each command the filters match, and how many of them match. */
+function perCommand(where: SQL): SQL {
+  return sql`select command, count(*) as total, sum(case when ${where} then 1 else 0 end) as matched
+    from history
+    where deleted_at is null and command in (select command from history where ${where})
+    group by command`;
+}
+
+/** {@link FilterPreview} for `filters`, in one read transaction so the counts agree. */
+export function filterPreview(db: HistoryDb, filters: HistoryFilters, sampleSize = 20): FilterPreview {
+  const by = perCommand(filterCondition(db, filters));
+  return db.transaction(() => {
+    const [t] = db.all<{ rows: number; commands: number; removableRows: number; kept: number; keptRows: number }>(sql`
+      select coalesce(sum(matched), 0) as rows,
+             coalesce(sum(matched = total), 0) as commands,
+             coalesce(sum(case when matched = total then total else 0 end), 0) as removableRows,
+             coalesce(sum(matched < total), 0) as kept,
+             coalesce(sum(case when matched < total then matched else 0 end), 0) as keptRows
+      from (${by})`);
+    const sample = db.all<{ command: string; copies: number }>(sql`
+      select command, total as copies from (${by}) where matched = total
+      order by total desc, command limit ${sampleSize}`);
+    const keptSample = db.all<{ command: string; matched: number; total: number }>(sql`
+      select command, matched, total from (${by}) where matched < total
+      order by matched desc, command limit ${sampleSize}`);
+    return {
+      rows: t?.rows ?? 0,
+      commands: t?.commands ?? 0,
+      removableRows: t?.removableRows ?? 0,
+      kept: t?.kept ?? 0,
+      keptRows: t?.keptRows ?? 0,
+      sample,
+      keptSample,
+    };
+  });
+}
+
+/** The commands a purge of `filters` removes (every live run matching), for a purge job. */
+export function filterCandidates(db: HistoryDb, filters: HistoryFilters, limit: number): string[] {
+  const by = perCommand(filterCondition(db, filters));
+  return db
+    .all<{ command: string }>(sql`select command from (${by}) where matched = total order by command limit ${limit}`)
+    .map((r) => r.command);
+}
+
+/** `filters` in words, for the queue and the audit log: "failed, containing “git”". */
+export function describeFilters(filters: HistoryFilters): string {
+  const parts: string[] = [];
+  const status = { success: "succeeded", failed: "failed", unknown: "exit unknown", unsuccessful: "failed or exit unknown" };
+  if (filters.status) parts.push(status[filters.status]);
+  if (filters.search) {
+    const how = { prefix: "starting with", contains: "containing", suffix: "ending with", exact: "exactly" };
+    parts.push(`${how[filters.match ?? "contains"]} “${filters.search}”`);
+  }
+  if (filters.words?.length) parts.push(`first word ${filters.words.join(", ")}`);
+  if (filters.exit !== undefined) parts.push(`exit ${filters.exit}`);
+  if (filters.hostname) parts.push(`on ${filters.hostname}`);
+  if (filters.cwdPrefix) parts.push(`in ${filters.cwdPrefix}`);
+  if (filters.session) parts.push(`in session ${filters.session.slice(0, 8)}…`);
+  if (filters.author) parts.push(filters.author === "agent" ? "by agents" : "by people");
+  const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+  if (filters.from !== undefined) parts.push(`from ${day(filters.from)}`);
+  if (filters.to !== undefined) parts.push(`before ${day(filters.to)}`);
+  if (filters.weekday !== undefined) parts.push(`on ${["Sundays", "Mondays", "Tuesdays", "Wednesdays", "Thursdays", "Fridays", "Saturdays"][filters.weekday]}`);
+  if (filters.hour !== undefined) parts.push(`at ${String(filters.hour).padStart(2, "0")}:00–${String(filters.hour).padStart(2, "0")}:59`);
+  return parts.join(", ");
+}

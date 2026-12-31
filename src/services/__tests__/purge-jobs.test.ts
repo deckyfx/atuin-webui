@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { PurgeJobs, QUEUE_MAX, type PurgeJobState } from "../purge-jobs";
 import { ExactDelete, type ExactDeleteResult } from "../exact-delete";
@@ -650,5 +651,38 @@ describe("one-call purges in the queue", () => {
     const jobs = new PurgeJobs();
     jobs.start({ kind: "verbs", verbs: ["cd"] }, "owner");
     expect((await settled(jobs)).status).toBe("failed");
+  });
+});
+
+describe("a purge of History's filters", () => {
+  test("lists what the filters remove, and holds every copy to them before each delete", async () => {
+    const filters = { status: "failed" as const, search: "make", match: "prefix" as const };
+    restore.push(spyOn(HistoryStore, "filterCandidates").mockReturnValue(["make test", "make lint"]));
+    const condition = spyOn(HistoryStore, "filterCondition").mockReturnValue(sql`1`);
+    restore.push(condition);
+    const run = deleting();
+    const jobs = new PurgeJobs();
+    const started = jobs.start({ kind: "filter", filters }, "owner");
+    expect(started).toMatchObject({ ok: true, job: { label: "History: failed, starting with “make”" } });
+    const job = await settled(jobs);
+    expect(job).toMatchObject({ status: "done", deleted: 2 });
+    expect(condition).toHaveBeenCalledWith(filters);
+    const options = run.mock.calls[0]?.[1];
+    expect(options?.everyCopy).toBeDefined();
+    expect(options?.everyCopyBroken).toContain("outside these filters");
+  });
+
+  test("refuses filters that narrow nothing, and treats the same filters as one purge", async () => {
+    restore.push(spyOn(HistoryStore, "filterCondition").mockReturnValue(sql`1`));
+    restore.push(spyOn(HistoryStore, "filterCandidates").mockReturnValue([]));
+    const jobs = new PurgeJobs();
+    expect(jobs.start({ kind: "filter", filters: {} }, "owner")).toMatchObject({ ok: false, status: 422 });
+    listing(["a"]);
+    deleting(() => false, 30);
+    jobs.start({ kind: "category", category: "agent-run" }, "owner");
+    expect(jobs.start({ kind: "filter", filters: { words: ["cd", "ls"] } }, "owner").ok).toBe(true);
+    expect(jobs.start({ kind: "filter", filters: { words: ["ls", "cd"] } }, "owner")).toMatchObject({ ok: false, status: 409 });
+    for (const q of jobs.overview().queue) jobs.cancel(q.id);
+    await settled(jobs);
   });
 });

@@ -1,6 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { sql } from "drizzle-orm";
-import { historyCapabilities, searchHistory, sessionContext } from "../history-query";
+import {
+  describeFilters,
+  filterCandidates,
+  filterPreview,
+  filtersNarrow,
+  historyCapabilities,
+  searchHistory,
+  sessionContext,
+} from "../history-query";
 import { historyFixture } from "./history-fixture";
 import type { FixtureRow } from "./history-fixture";
 
@@ -298,5 +306,42 @@ describe("first words, failed-or-unknown, local hour and weekday", () => {
     expect(await ids({ weekday: 4, timeZone: "Europe/Berlin" })).toEqual(["w4", "w3", "w1"]);
     expect(await ids({ weekday: 3, timeZone: "Europe/Berlin" })).toEqual(["w2"]);
     expect(await ids({ hour: 12, weekday: 3 })).toEqual(["w2"]);
+  });
+});
+
+describe("what a purge of the filters removes and keeps", () => {
+  const db = historyFixture(
+    [
+      { id: "m1", at: T0, command: "make test", exit: 2 },
+      { id: "m2", at: T0 + 1, command: "make test", exit: 0 },
+      { id: "m3", at: T0 + 2, command: "make lint", exit: 1 },
+      { id: "m4", at: T0 + 3, command: "make lint", exit: 1 },
+      { id: "m5", at: T0 + 4, command: "ls", exit: 1 },
+      { id: "m6", at: T0 + 5, command: "make lint", exit: 1, deleted: true },
+    ],
+    true
+  );
+
+  test("removes commands whose every live run matches; keeps the rest whole and says so", () => {
+    const filters = { status: "failed" as const, search: "make", match: "prefix" as const };
+    expect(filterPreview(db, filters)).toEqual({
+      rows: 3,
+      commands: 1,
+      removableRows: 2,
+      kept: 1,
+      keptRows: 1,
+      sample: [{ command: "make lint", copies: 2 }],
+      keptSample: [{ command: "make test", matched: 1, total: 2 }],
+    });
+    expect(filterCandidates(db, filters, 10)).toEqual(["make lint"]);
+  });
+
+  test("says whether filters narrow anything, and describes them", () => {
+    expect(filtersNarrow({})).toBe(false);
+    expect(filtersNarrow({ sort: "time" } as never)).toBe(false);
+    expect(filtersNarrow({ status: "unknown" })).toBe(true);
+    expect(describeFilters({ status: "unsuccessful", words: ["cd", "ls"], hour: 9 })).toBe(
+      "failed or exit unknown, first word cd, ls, at 09:00–09:59"
+    );
   });
 });

@@ -6,7 +6,7 @@ import { HistoryStore } from "../stores/history-store";
 import { AtuinCli } from "../services/atuin-cli";
 import { ExactDelete, MAX_COMMAND_BATCH } from "../services/exact-delete";
 import { runExactBatch, type ExactBatchRequest } from "../services/exact-batch";
-import { purgeJobs, type PurgeJobState } from "../services/purge-jobs";
+import { purgeJobs, type PurgeJobSpec, type PurgeJobState } from "../services/purge-jobs";
 import type { SearchRule } from "../services/atuin-cli";
 import { readClientMeta, historyAvailable, HistoryUnavailableError, readClientSession } from "../db/history";
 import { AuditStore, redactCommand } from "../stores/audit-store";
@@ -528,6 +528,20 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
       ]),
     }
   )
+  // What a purge of History's filters would remove, and keep: atuin deletes
+  // a command with every copy, so one with runs outside them stays whole.
+  .post(
+    "/history/filter-preview",
+    ({ body, set }) => {
+      const parsed = toHistoryFilters(body);
+      if (!parsed.ok) {
+        set.status = 400;
+        return { message: parsed.message };
+      }
+      return HistoryStore.filterPreview(parsed.filters);
+    },
+    { body: historyFiltersSchema }
+  )
   .post(
     "/history/preview-exact",
     async ({ body, set }) => {
@@ -751,7 +765,17 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
   .post(
     "/jobs",
     ({ body, set, auth }) => {
-      const started = purgeJobs.start(body, actorOf(auth));
+      // History's filters, read as its list reads them.
+      let spec: PurgeJobSpec;
+      if (body.kind === "filter") {
+        const parsed = toHistoryFilters(body.filters);
+        if (!parsed.ok) {
+          set.status = 400;
+          return { message: parsed.message };
+        }
+        spec = { kind: "filter", filters: parsed.filters };
+      } else spec = body;
+      const started = purgeJobs.start(spec, actorOf(auth));
       if (!started.ok) {
         set.status = started.status;
         return { message: started.message, ...(started.current ? { job: started.current } : {}) };
@@ -777,6 +801,8 @@ export const apiPlugin = new Elysia({ prefix: "/api" })
         t.Object({ kind: t.Literal("rule"), rule: ruleSchema }),
         t.Object({ kind: t.Literal("verbs"), ...verbListSchema.properties, expected: t.Optional(expectedBareSchema) }),
         t.Object({ kind: t.Literal("dedup"), expectedFingerprint: t.String({ minLength: 1 }) }),
+        // What History's filters match (Cleanup's Custom tab, or History itself).
+        t.Object({ kind: t.Literal("filter"), filters: historyFiltersSchema }),
       ]),
     }
   )
