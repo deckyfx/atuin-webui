@@ -277,7 +277,12 @@ describe("/prune/execute-verbs needs the previewed copies, not only their count"
 
 describe("/history/filter-preview reads the filters the page sends", () => {
   test("the wrapped filters reach the preview, numbers and word lists included", async () => {
-    const spies = [spyOn(auth, "isAuthorised").mockReturnValue(true)];
+    // filtersUnappliable reads history.db's columns: stubbed, so the test
+    // needs no history.db (CI has none unless an earlier test made one).
+    const spies = [
+      spyOn(auth, "isAuthorised").mockReturnValue(true),
+      spyOn(HistoryStore, "filtersUnappliable").mockReturnValue(null),
+    ];
     const preview = spyOn(HistoryStore, "filterPreview").mockReturnValue({
       rows: 0,
       commands: 0,

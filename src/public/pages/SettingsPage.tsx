@@ -253,7 +253,12 @@ function AuthenticationSettings() {
   const passwordOff = live?.link?.oidcOnly === true;
   return (
     <>
-      <Card title="atuin password" sub={passwordOff ? "Off for sign-in" : "On"}>
+      <Card
+        title="atuin password"
+        // Claimed only from a status that loaded: until then (or after a
+        // failed reload) whether it signs in is not known here.
+        sub={status === undefined ? "Checking…" : status === "error" ? "Unknown" : passwordOff ? "Off for sign-in" : "On"}
+      >
         <p className="text-xs text-ink-muted">
           {passwordOff
             ? "The owner's atuin password no longer signs in: Sign in only with OIDC is on. It still confirms sensitive steps, checked by the sync server and never stored."
