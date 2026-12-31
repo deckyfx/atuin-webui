@@ -66,13 +66,13 @@ services:
       # over the compose network, never crossing the host.
       ATUIN_SYNC_ADDRESS: "http://atuin:8888"
       # Optional sign-in with Pocket ID or another OpenID Connect provider;
-      # see the README. Register <origin>/auth/oidc/callback there for each PUBLIC_URL origin.
+      # see the README. Register <address>/auth/oidc/callback there for each address you use.
       # OIDC_ENABLED: "1"
       # OIDC_ISSUER: "https://id.example.com"
       # OIDC_CLIENT_ID: "..."
       # OIDC_CLIENT_SECRET: "..."
       # OIDC_BUTTON_TEXT: "Login with OIDC"
-      # PUBLIC_URL: "http://atuin.home.lan"
+      # PUBLIC_URL: "http://atuin.home.lan"  # optional: allow only these addresses
     volumes:
       # Same host directory, same container path as the server. Read-write:
       # SQLite in WAL mode writes the -shm file even to read, and the admin

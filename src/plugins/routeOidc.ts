@@ -16,12 +16,37 @@ import {
 import { AuditStore } from "../stores/audit-store";
 import { OidcLinkStore } from "../stores/oidc-link-store";
 
-/** Where the provider sends the browser back: a PUBLIC_URL origin plus this. */
+/** Where the provider sends the browser back: the origin the sign-in started at plus this. */
 export const CALLBACK_PATH = "/auth/oidc/callback";
 
-/** The callback URLs to register at the provider, one per PUBLIC_URL origin; none while OIDC is off. */
+/**
+ * The callback URLs PUBLIC_URL fixes, one per origin. None while OIDC is off,
+ * or without PUBLIC_URL, when each address the dashboard is opened at has its
+ * own and registering it at the provider is what lets it sign in.
+ */
 export function callbackUrls(settings: OidcSettings | null = envConfig.OIDC): string[] {
   return settings ? settings.publicUrls.map((origin) => `${origin}${CALLBACK_PATH}`) : [];
+}
+
+/**
+ * The page's origin, when it is the address the browser asked this server
+ * for: an http(s) Origin whose host is the request's Host. Null otherwise.
+ *
+ * Only a client other than a browser can send a pair that disagrees with the
+ * address bar, and the flow it starts is bound by cookie to that client
+ * alone; the provider redirects only to callbacks registered there.
+ */
+function pageOrigin(request: Request, origin: string | null): string | null {
+  if (origin === null) return null;
+  let url: URL;
+  try {
+    url = new URL(origin);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+  const host = request.headers.get("host") ?? new URL(request.url).host;
+  return url.host === host.toLowerCase() ? url.origin : null;
 }
 
 /** Where each kind of flow goes in the app when it worked, and back to when it did not. */
@@ -56,10 +81,11 @@ export function oidcSignInOffer(owner: string | null): { buttonText: string } | 
 /**
  * Why a flow may not start from this request, or null when it may.
  *
- * The Origin must be one of PUBLIC_URL's: the callback comes back to it, and
- * the browser-binding cookie set now is only sent back to the host it was
- * set on. It is also what keeps another site from starting a flow in
- * someone's browser.
+ * The callback comes back to the page's Origin, and the browser-binding
+ * cookie set now is only sent back to the host it was set on. With PUBLIC_URL
+ * the Origin must be one of its origins; without it, the address the browser
+ * asked for (see {@link pageOrigin}). Either way it keeps another site from
+ * starting a flow in someone's browser.
  */
 function startProblem(
   request: Request,
@@ -70,6 +96,16 @@ function startProblem(
     return { ok: false, message: "Signing in needs TLS here. Use https, or set ALLOW_LOCAL_HTTP for a private network." };
   }
   const origin = request.headers.get("origin");
+  if (settings.publicUrls.length === 0) {
+    const page = pageOrigin(request, origin);
+    if (page === null) {
+      return {
+        ok: false,
+        message: "Start the sign-in from the dashboard page. Behind a proxy that changes the Host header, set PUBLIC_URL.",
+      };
+    }
+    return { ok: true, origin: page };
+  }
   if (origin === null || !settings.publicUrls.includes(origin)) {
     const provider = settings.buttonText.replace(/^Login with /i, "");
     return { ok: false, message: `Open the dashboard at ${settings.publicUrls.join(" or ")} to sign in with ${provider}.` };
@@ -419,6 +455,8 @@ export async function oidcStatus() {
     buttonText: settings?.buttonText ?? null,
     issuer: settings?.issuer ?? null,
     callbackUrls: callbackUrls(settings),
+    // No PUBLIC_URL: every address the dashboard is opened at has its own callback.
+    anyAddress: settings !== null && settings.publicUrls.length === 0,
     link: current
       ? {
           label: current.label,

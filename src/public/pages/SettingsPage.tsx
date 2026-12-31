@@ -1,7 +1,7 @@
 import React, { useState } from "react";
 import { LockKeyhole, Copy, Check, UserRound } from "lucide-react";
 import { Card, Skeleton } from "../components/Card";
-import { startsHere, useOidcStatus, type OidcStatus } from "../lib/oidc-status";
+import { shownCallbackUrls, startsHere, useOidcStatus, type OidcStatus } from "../lib/oidc-status";
 import { toHash } from "../stores/route-store";
 
 const labelClass = "block text-xs uppercase tracking-wider text-ink-subtle mb-1.5";
@@ -29,21 +29,22 @@ function OidcSettings({ status }: { status: OidcStatus }) {
       <p className="text-xs text-ink-muted">
         Off. To sign in with Pocket ID or another OpenID Connect provider, set{" "}
         <code className="font-mono">OIDC_ENABLED=1</code>, <code className="font-mono">OIDC_ISSUER</code>,{" "}
-        <code className="font-mono">OIDC_CLIENT_ID</code>, <code className="font-mono">OIDC_CLIENT_SECRET</code> and{" "}
-        <code className="font-mono">PUBLIC_URL</code>, then restart. The README has the steps.
+        <code className="font-mono">OIDC_CLIENT_ID</code> and <code className="font-mono">OIDC_CLIENT_SECRET</code>,
+        then restart. The README has the steps.
       </p>
     );
   }
 
   const link = status.link;
+  const urls = shownCallbackUrls(status);
   return (
     <div className="space-y-4">
       <div>
         <p className={labelClass}>
-          {status.callbackUrls.length > 1 ? "Callback URLs to register at the provider" : "Callback URL to register at the provider"}
+          {urls.length > 1 ? "Callback URLs to register at the provider" : "Callback URL to register at the provider"}
         </p>
         <ul className="space-y-2">
-          {status.callbackUrls.map((url) => (
+          {urls.map((url) => (
             <li key={url} className="flex items-center gap-2">
               <code className="font-mono text-xs text-ink bg-surface border border-line rounded-lg px-3 py-2 break-all select-all flex-1">
                 {url}
@@ -60,6 +61,13 @@ function OidcSettings({ status }: { status: OidcStatus }) {
             </li>
           ))}
         </ul>
+        {status.anyAddress && (
+          <p className="text-xs text-ink-muted mt-2">
+            This is the callback for the address you are at now. Each address you open the dashboard at has its
+            own: register one for each, and sign-in works at every address registered. To allow only some, list
+            them in <code className="font-mono">PUBLIC_URL</code>.
+          </p>
+        )}
         {!startsHere(status) && (
           <p role="note" className="text-xs text-warn mt-2">
             This address ({window.location.origin}) is not in <code className="font-mono">PUBLIC_URL</code>, so OIDC

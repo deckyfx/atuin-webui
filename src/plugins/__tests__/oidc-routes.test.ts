@@ -269,6 +269,39 @@ describe("signing in", () => {
     expect(((await refused.json()) as { message: string }).message).toContain(`${PUBLIC} or ${other}`);
   });
 
+  test("without PUBLIC_URL, starts at the address the browser asked for, with its callback", async () => {
+    delete Bun.env.PUBLIC_URL;
+    // The full flow at the page's own address, the request's Host.
+    const jar = await signedIn();
+    expect((await link(jar)).status).toBe(200);
+    expect((await oidcSignIn()).status).toBe(200);
+
+    const other = "https://atuin.example.com";
+    const start = await call("POST", "/auth/oidc/login", { origin: other, host: "atuin.example.com" }, {});
+    expect(start.status).toBe(200);
+    const { url } = (await start.json()) as { url: string };
+    expect(new URL(url).searchParams.get("redirect_uri")).toBe(`${other}/auth/oidc/callback`);
+
+    const status = await call("GET", "/api/oidc", { cookie: cookieHeader(jar) });
+    expect(await status.json()).toMatchObject({ callbackUrls: [], anyAddress: true });
+  });
+
+  test("without PUBLIC_URL, refuses an Origin that is not the requested host", async () => {
+    delete Bun.env.PUBLIC_URL;
+    await link(await signedIn());
+    for (const headers of <Headers[]>[
+      { origin: "http://evil.test" },
+      {},
+      { origin: "null" },
+      { origin: "ftp://127.0.0.1:3001" },
+      { origin: "https://atuin.example.com", host: "atuin.home.lan" },
+    ]) {
+      const res = await call("POST", "/auth/oidc/login", headers, {});
+      expect(res.status).toBe(403);
+      expect(((await res.json()) as { message: string }).message).toContain("PUBLIC_URL");
+    }
+  });
+
   test("refuses a start from another origin than PUBLIC_URL", async () => {
     await link(await signedIn());
     const res = await call("POST", "/auth/oidc/login", { origin: "http://evil.test" }, {});
@@ -328,6 +361,7 @@ describe("GET /api/oidc", () => {
       enabled: true,
       buttonText: "Login with OIDC",
       callbackUrls: [`${PUBLIC}/auth/oidc/callback`],
+      anyAddress: false,
       link: { label: "ana@example.com", issuer: idp.issuer, current: true },
     });
 

@@ -636,7 +636,7 @@ function OidcLink({ status, reload }: { status: OidcStatus; reload: () => Promis
 
   const link = status.link;
   // The provider sends the browser back to the address the link started at,
-  // so it can start only at one PUBLIC_URL lists.
+  // so with PUBLIC_URL set it can start only at one it lists.
   const here = startsHere(status);
   return (
     <div className="space-y-4">

@@ -71,9 +71,16 @@ describe("OIDC", () => {
     expect(envConfig.OIDC?.buttonText).toBe("Sign in with Pocket ID");
   });
 
-  test.each(["OIDC_ISSUER", "OIDC_CLIENT_ID", "PUBLIC_URL"])("requires %s once turned on", (name) => {
+  test.each(["OIDC_ISSUER", "OIDC_CLIENT_ID"])("requires %s once turned on", (name) => {
     delete Bun.env[name];
     expect(() => envConfig.OIDC).toThrow(name);
+  });
+
+  test("takes no PUBLIC_URL as any address, a blank one too", () => {
+    delete Bun.env.PUBLIC_URL;
+    expect(envConfig.OIDC?.publicUrls).toEqual([]);
+    Bun.env.PUBLIC_URL = " , ";
+    expect(envConfig.OIDC?.publicUrls).toEqual([]);
   });
 
   test.each(["http://id.decky.win", "https://id.decky.win?x=1", "https://id.decky.win?", "https://id.decky.win#", "not a url"])(
@@ -102,8 +109,6 @@ describe("OIDC", () => {
     expect(envConfig.OIDC?.publicUrls).toEqual(["http://atuin.home.lan", "https://atuin.example.com"]);
     Bun.env.PUBLIC_URL = "http://atuin.home.lan,https://atuin.example.com/dashboard";
     expect(() => envConfig.OIDC).toThrow(/PUBLIC_URL/);
-    Bun.env.PUBLIC_URL = " , ";
-    expect(() => envConfig.OIDC).toThrow(/PUBLIC_URL is not/);
   });
 
   test("allows a plain-http issuer on this machine", () => {

@@ -1,7 +1,7 @@
 import { Elysia } from "elysia";
 import { apiPlugin } from "./plugins/routeApi";
 import { appPlugin } from "./plugins/routeApp";
-import { callbackUrls, oidcPlugin } from "./plugins/routeOidc";
+import { CALLBACK_PATH, callbackUrls, oidcPlugin } from "./plugins/routeOidc";
 import { envConfig } from "./env-config";
 import { Migrator } from "./db/migrator";
 import { startupUrl, tokenPath } from "./services/auth";
@@ -65,7 +65,11 @@ console.log(`Token file: ${tokenPath()} (mode 0600)`);
 const oidc = envConfig.OIDC;
 if (oidc) {
   console.log(
-    `Sign-in with OIDC is on (${oidc.issuer}). Register at the provider: ${callbackUrls(oidc).join(", ")}`
+    `Sign-in with OIDC is on (${oidc.issuer}). Register at the provider: ${
+      oidc.publicUrls.length > 0
+        ? callbackUrls(oidc).join(", ")
+        : `<each address the dashboard is opened at>${CALLBACK_PATH}`
+    }`
   );
 }
 if (!envConfig.IS_LOOPBACK_HOST && envConfig.ALLOW_LOCAL_HTTP) {

@@ -119,18 +119,20 @@ curl -H "Authorization: Bearer adk_…" https://<dashboard>/api/history?search=d
 
 ### Sign-in with OIDC (Pocket ID)
 
-1. Create an OIDC client with the callback `<PUBLIC_URL>/auth/oidc/callback`,
-   one per address if `PUBLIC_URL` lists several (**Settings ›
-   Authentication** shows them once OIDC is on).
+1. Create an OIDC client with the callback `<address>/auth/oidc/callback`, one
+   for each address you open the dashboard at, e.g.
+   `http://atuin.home.lan/auth/oidc/callback` (**Settings › Authentication**
+   shows it once OIDC is on).
    In Pocket ID, set **Allowed User Groups** to **Unrestrict** (only the linked
    identity can sign in anyway).
 2. Set `OIDC_ENABLED=1`, `OIDC_ISSUER`, `OIDC_CLIENT_ID`,
-   `OIDC_CLIENT_SECRET` and `PUBLIC_URL`, then restart.
+   and `OIDC_CLIENT_SECRET`, then restart.
 3. Sign in with your atuin password and choose **Profile → OIDC link → Link an
    identity**.
 
-OIDC sign-in starts only at a `PUBLIC_URL` address. The atuin password keeps
-working.
+Sign-in works at every address whose callback is registered at the provider.
+To allow only some addresses, list them in `PUBLIC_URL`; set it too behind a
+proxy that rewrites the `Host` header. The atuin password keeps working.
 
 ## Run the binary
 
@@ -166,10 +168,10 @@ Environment variables, read by [`src/env-config.ts`](src/env-config.ts);
 | `ALLOW_LOCAL_HTTP` | off | Allow sign-in over plain HTTP from private networks. |
 | `TRUST_PROXY_HEADERS` | off | Honour `X-Forwarded-Proto` / `X-Forwarded-For` from a trusted proxy. |
 | `TRUST_PROXY_HOPS` | `1` | Number of chained proxies. Must match exactly. |
-| `OIDC_ENABLED` | off | Offer OIDC sign-in; then `OIDC_ISSUER`, `OIDC_CLIENT_ID` and `PUBLIC_URL` are required. |
+| `OIDC_ENABLED` | off | Offer OIDC sign-in; then `OIDC_ISSUER` and `OIDC_CLIENT_ID` are required. |
 | `OIDC_CLIENT_SECRET` | unset | Leave unset for a public (PKCE) client. |
 | `OIDC_BUTTON_TEXT` | `Login with OIDC` | The sign-in button's text. |
-| `PUBLIC_URL` | unset | Where browsers open the dashboard, e.g. `http://atuin.home.lan`; several origins separated by commas. |
+| `PUBLIC_URL` | unset | Limit OIDC sign-in to these origins, e.g. `http://atuin.home.lan`; several separated by commas. Unset: any address. |
 | `DASHBOARD_CONFIG_DIR` | `~/.local/share/atuin-dashboard` | The dashboard's database, `api-token` and downloaded atuin. |
 
 ## How it works
