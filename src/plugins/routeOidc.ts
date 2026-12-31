@@ -327,6 +327,7 @@ export const oidcPlugin = new Elysia({ prefix: "/auth/oidc" })
         return fail("The identity provider did not sign you in", `It said: ${said.slice(0, 300)}`);
       }
       const settings = OidcConfig.current();
+      const revision = OidcConfig.revision();
       if (!settings) return fail("Sign-in with OIDC is off", "It was turned off while you were signing in.");
       // RFC 9207: a provider that names itself must be the one this flow went to.
       if (query.iss !== undefined && query.iss !== settings.issuer) {
@@ -335,8 +336,8 @@ export const oidcPlugin = new Elysia({ prefix: "/auth/oidc" })
       if (!query.code) return fail("No sign-in code", "The identity provider sent the browser back without a code.");
 
       return flow.intent === "login"
-        ? finishLogin(flow, query.code, settings, request, peer)
-        : finishLink(flow, query.code, settings);
+        ? finishLogin(flow, query.code, settings, revision, request, peer)
+        : finishLink(flow, query.code, settings, revision);
     },
     {
       query: t.Object(
@@ -361,10 +362,21 @@ export const oidcPlugin = new Elysia({ prefix: "/auth/oidc" })
  * state single-use and bound to this browser, so a failure there is not a
  * guess at a secret.
  */
+/**
+ * Whether the settings a callback read before its exchange are still the
+ * ones in force: not turned off, and neither saved again on the Settings page
+ * (any field, the client ID included) nor pointed at another issuer.
+ */
+function stillConfigured(settings: OidcSettings, revision: number): boolean {
+  const now = OidcConfig.current();
+  return now !== null && now.issuer === settings.issuer && OidcConfig.revision() === revision;
+}
+
 async function finishLogin(
   flow: OidcFlow,
   code: string,
   settings: OidcSettings,
+  revision: number,
   request: Request,
   peer: string | null | undefined
 ): Promise<Response> {
@@ -400,7 +412,9 @@ async function finishLogin(
   const owner = await Account.owner();
   const live = liveOidcLink(owner);
   const link = live && live.issuer === identity.issuer && live.subject === identity.subject ? live : null;
-  if (!OidcConfig.current()) return fail("Sign-in with OIDC is off", "It was turned off while you were signing in.");
+  if (!stillConfigured(settings, revision)) {
+    return fail("The OIDC settings changed", "They were changed while you were signing in. Start again.");
+  }
   if (!owner || !link) {
     LoginThrottle.fail(throttleKey);
     console.warn(`OIDC sign-in refused: an identity at ${identity.issuer} that is not linked to the owner.`);
@@ -422,7 +436,12 @@ async function finishLogin(
 }
 
 /** Links the identity for the owner and session that started the flow. */
-async function finishLink(flow: OidcFlow, code: string, settings: OidcSettings): Promise<Response> {
+async function finishLink(
+  flow: OidcFlow,
+  code: string,
+  settings: OidcSettings,
+  revision: number
+): Promise<Response> {
   const fail = (title: string, message: string) => callbackPage({ ok: false, title, message, ...BACK.link });
   const auth = linkAuth(flow);
   const owner = flow.owner;
@@ -434,7 +453,7 @@ async function finishLink(flow: OidcFlow, code: string, settings: OidcSettings):
     auth !== null &&
     owner !== undefined &&
     Account.stillAuthorised(auth, owner) &&
-    OidcConfig.current()?.issuer === settings.issuer;
+    stillConfigured(settings, revision);
   if (!stillAllowed()) return fail("You were signed out meanwhile", "Sign in again and start over.");
 
   let identity;

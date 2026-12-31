@@ -584,7 +584,22 @@ describe("OIDC settings changed during a sign-in", () => {
     // flows still waiting, so take it first: the save lands mid-exchange.
     const res = await call("GET", callback, { cookie: cookieHeader(cookies(start)) });
     expect(cookies(res).atuin_dashboard_session).toBeUndefined();
-    expect(await res.text()).toContain("off");
+    expect(await res.text()).toContain("changed");
+  });
+
+  test("a sign-in under way when only the client ID is saved anew issues no session", async () => {
+    const jar = await signedIn();
+    const body = { enabled: true, issuer: idp.issuer, clientId: idp.clientId, buttonText: "", publicUrl: "" };
+    await call("PUT", "/api/oidc/settings", { cookie: cookieHeader(jar) }, { ...body, password: "correct horse" });
+    await link(jar);
+    const start = await call("POST", "/auth/oidc/login", { origin: PUBLIC }, {});
+    const { url } = (await start.json()) as { url: string };
+    const callback = await atProvider(url);
+    idp.tamper.duringToken = async () => {
+      await call("PUT", "/api/oidc/settings", { cookie: cookieHeader(jar) }, { ...body, clientId: "another-client", password: "correct horse" });
+    };
+    const res = await call("GET", callback, { cookie: cookieHeader(cookies(start)) });
+    expect(cookies(res).atuin_dashboard_session).toBeUndefined();
   });
 
   test("a link under way when the provider changes links nothing", async () => {

@@ -125,8 +125,9 @@ curl -H "Authorization: Bearer adk_…" https://<dashboard>/api/history?search=d
    shows it once OIDC is on).
    In Pocket ID, set **Allowed User Groups** to **Unrestrict** (only the linked
    identity can sign in anyway).
-2. Sign in with your atuin password, open **Settings › Authentication**, fill
-   in the issuer, client ID and secret, and save (it asks for the password).
+2. Sign in with your atuin password, open **Settings › Authentication**, tick
+   **Offer sign-in with OIDC**, fill in the issuer, client ID and secret, and
+   save (it asks for the password).
    The `OIDC_*` variables below work too, until the first save there.
 3. Choose **Profile → OIDC link → Link an identity**.
 

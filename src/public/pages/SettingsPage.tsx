@@ -86,6 +86,8 @@ function OidcProvider({ status, reload }: { status: OidcStatus; reload: () => Pr
   const [asking, setAsking] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** A required field left empty or malformed, found before the password is asked for. */
+  const [fieldError, setFieldError] = useState<{ field: "issuer" | "client-id"; message: string } | null>(null);
 
   /** Saves the form; with OIDC on, `password` is the atuin password from the dialog. */
   async function save(password?: string) {
@@ -115,23 +117,60 @@ function OidcProvider({ status, reload }: { status: OidcStatus; reload: () => Pr
     }
   }
 
-  function submit(e: React.FormEvent) {
-    e.preventDefault();
-    if (enabled) {
-      setError(null);
-      setAsking(true);
-    } else {
-      void save();
+  /**
+   * What is plainly wrong with the form, field by field, so the password is
+   * not asked for in vain. The server checks it all again, and more.
+   */
+  function draftProblem(): { field: "issuer" | "client-id"; message: string } | null {
+    const typed = issuer.trim();
+    if (!typed) return { field: "issuer", message: "Enter the provider's issuer URL." };
+    let url: URL | null = null;
+    try {
+      url = new URL(typed);
+    } catch {
+      // Reported below.
     }
+    if (!url || (url.protocol !== "https:" && url.protocol !== "http:")) {
+      return { field: "issuer", message: "Enter a URL such as https://id.example.com." };
+    }
+    if (!clientId.trim()) return { field: "client-id", message: "Enter the client ID from the provider." };
+    return null;
   }
 
-  const inputClass = "w-full bg-surface border border-line rounded-lg px-3 py-2 text-sm text-ink";
+  function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!enabled) {
+      setFieldError(null);
+      void save();
+      return;
+    }
+    const problem = draftProblem();
+    setFieldError(problem);
+    if (problem) {
+      document.getElementById(`${id}-${problem.field}`)?.focus();
+      return;
+    }
+    setError(null);
+    setAsking(true);
+  }
+
+  /** Props tying a field to its error, when it has one. */
+  const invalid = (key: "issuer" | "client-id") =>
+    fieldError?.field === key ? { "aria-invalid": true, "aria-describedby": `${id}-${key}-error` } : {};
+
+  const inputClass =
+    "w-full bg-surface border border-line rounded-lg px-3 py-2 text-sm text-ink aria-[invalid=true]:border-danger/60";
   const field = (key: string, label: string, input: React.ReactNode, hint?: string) => (
     <div>
       <label htmlFor={`${id}-${key}`} className={labelClass}>
         {label}
       </label>
       {input}
+      {fieldError?.field === key && (
+        <p id={`${id}-${key}-error`} role="alert" className="text-xs text-danger mt-1">
+          {fieldError.message}
+        </p>
+      )}
       {hint && (
         <p id={`${id}-${key}-hint`} className="text-xs text-ink-subtle mt-1">
           {hint}
@@ -172,7 +211,11 @@ function OidcProvider({ status, reload }: { status: OidcStatus; reload: () => Pr
             spellCheck={false}
             placeholder="https://id.example.com"
             value={issuer}
-            onChange={(e) => setIssuer(e.target.value)}
+            onChange={(e) => {
+              setIssuer(e.target.value);
+              if (fieldError?.field === "issuer") setFieldError(null);
+            }}
+            {...invalid("issuer")}
             className={inputClass}
           />
         )}
@@ -184,7 +227,11 @@ function OidcProvider({ status, reload }: { status: OidcStatus; reload: () => Pr
             autoComplete="off"
             spellCheck={false}
             value={clientId}
-            onChange={(e) => setClientId(e.target.value)}
+            onChange={(e) => {
+              setClientId(e.target.value);
+              if (fieldError?.field === "client-id") setFieldError(null);
+            }}
+            {...invalid("client-id")}
             className={inputClass}
           />
         )}

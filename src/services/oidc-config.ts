@@ -69,6 +69,14 @@ export class OidcConfig {
     }
   }
 
+  /**
+   * Which settings are in force, changing with every save: a sign-in that
+   * read one revision and finishes under another is refused.
+   */
+  static revision(): number {
+    return savedRow()?.updatedAt ?? 0;
+  }
+
   /** The settings for the form, from the saved row or else the environment. */
   static form(): OidcForm {
     const row = savedRow();
@@ -115,7 +123,8 @@ export class OidcConfig {
    * @throws Error naming the field, when turned on with a bad value.
    */
   static save(input: OidcSave, now = Date.now()): void {
-    const keptSecret = OidcSettingsStore.get()?.clientSecret ?? Bun.env.OIDC_CLIENT_SECRET ?? "";
+    const before = OidcSettingsStore.get();
+    const keptSecret = before?.clientSecret ?? Bun.env.OIDC_CLIENT_SECRET ?? "";
     const values = {
       enabled: input.enabled,
       issuer: input.issuer.trim(),
@@ -125,6 +134,8 @@ export class OidcConfig {
       publicUrl: input.publicUrl.trim(),
     };
     if (values.enabled) parseOidcSettings(values, OIDC_FORM_NAMES);
-    OidcSettingsStore.put({ ...values, updatedAt: now });
+    // Strictly later than the save before, so two saves in one millisecond
+    // are still two revisions.
+    OidcSettingsStore.put({ ...values, updatedAt: Math.max(now, (before?.updatedAt ?? 0) + 1) });
   }
 }

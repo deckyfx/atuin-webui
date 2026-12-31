@@ -125,14 +125,14 @@ export class OidcClient {
     const url = `${issuer.replace(/\/+$/, "")}/.well-known/openid-configuration`;
     const res = await fetchFrom("the provider's configuration", url, { headers: { accept: "application/json" } });
     if (!res.ok) {
-      throw new OidcError(`The provider's configuration at ${url} answered ${res.status}: check OIDC_ISSUER.`);
+      throw new OidcError(`The provider's configuration at ${url} answered ${res.status}: check the issuer on Settings › Authentication.`);
     }
     const doc = await jsonObject("provider's configuration", res);
 
     if (doc.issuer !== issuer) {
       throw new OidcError(
         `The provider calls itself ${JSON.stringify(doc.issuer)}, not ${JSON.stringify(issuer)}. ` +
-          "Set OIDC_ISSUER to exactly its name."
+          "Set the issuer on Settings › Authentication to exactly its name."
       );
     }
     for (const key of ["authorization_endpoint", "token_endpoint", "jwks_uri"] as const) {
