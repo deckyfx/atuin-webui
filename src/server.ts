@@ -27,6 +27,11 @@ try {
 
 export { migrationError };
 
+// The OIDC settings in force: the saved ones, or else the environment's,
+// whose malformed values stop the server here, before it listens, rather
+// than at a sign-in.
+const oidc = OidcConfig.current();
+
 // A non-loopback bind is a decision, not a default. Every endpoint is
 // unauthenticated: the API deletes history on every synced machine, accepts an
 // account key, writes an executable to disk and returns command text that
@@ -63,7 +68,6 @@ void upgradeManagedAtuin().then((outcome) => {
 // reliably sees it; the visit exchanges it for a cookie and drops it.
 console.log(`Atuin Dashboard ${APP_VERSION} running at ${startupUrl()}`);
 console.log(`Token file: ${tokenPath()} (mode 0600)`);
-const oidc = OidcConfig.current();
 if (oidc) {
   console.log(
     `Sign-in with OIDC is on (${oidc.issuer}). Register at the provider: ${

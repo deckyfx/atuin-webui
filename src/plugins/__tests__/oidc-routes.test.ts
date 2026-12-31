@@ -10,6 +10,8 @@ import { apiToken } from "../../services/auth";
 import { oidcClient } from "../../services/oidc";
 import { oidcFlows } from "../../services/oidc-flows";
 import { OidcLinkStore } from "../../stores/oidc-link-store";
+import { OidcConfig } from "../../services/oidc-config";
+import { envConfig } from "../../env-config";
 import { useAccountFixture, type AccountFixture } from "../../services/__tests__/account-fixture";
 import { FakeOidcProvider } from "../../services/__tests__/fake-oidc";
 
@@ -512,6 +514,15 @@ describe("PUT /api/oidc/settings", () => {
     expect((await oidcSignIn()).status).toBe(200);
   });
 
+  test("saved settings apply even when the environment's are malformed", async () => {
+    const jar = await signedIn();
+    await save({ cookie: cookieHeader(jar) }, { ...form, issuer: idp.issuer, clientId: idp.clientId, password: "correct horse" });
+    Bun.env.OIDC_ISSUER = "not a url";
+    expect(() => envConfig.OIDC).toThrow(/OIDC_ISSUER/);
+    expect(OidcConfig.current()?.issuer).toBe(idp.issuer);
+    expect((await statusOf(jar)).enabled).toBe(true);
+  });
+
   test("refuses bad settings before asking for the password, naming the field", async () => {
     const jar = await signedIn();
     const res = await save({ cookie: cookieHeader(jar) }, { ...form, issuer: "http://id.example.com", clientId: "x" });
@@ -555,5 +566,39 @@ describe("PUT /api/oidc/settings", () => {
     const key = await call("POST", "/api/keys", { cookie: cookieHeader(jar) }, { name: "agent" });
     const { key: secret } = (await key.json()) as { key: string };
     expect((await save({ authorization: `Bearer ${secret}` }, { ...form, enabled: false })).status).toBe(403);
+  });
+});
+
+describe("OIDC settings changed during a sign-in", () => {
+  const off = { enabled: false, issuer: "", clientId: "", buttonText: "", publicUrl: "" };
+
+  test("a sign-in under way when OIDC is turned off issues no session", async () => {
+    await link(await signedIn());
+    const start = await call("POST", "/auth/oidc/login", { origin: PUBLIC }, {});
+    const { url } = (await start.json()) as { url: string };
+    const callback = await atProvider(url);
+    idp.tamper.duringToken = async () => {
+      await call("PUT", "/api/oidc/settings", { "x-dashboard-token": apiToken() }, off);
+    };
+    // The flow is held until the callback takes it; the save meanwhile clears
+    // flows still waiting, so take it first: the save lands mid-exchange.
+    const res = await call("GET", callback, { cookie: cookieHeader(cookies(start)) });
+    expect(cookies(res).atuin_dashboard_session).toBeUndefined();
+    expect(await res.text()).toContain("off");
+  });
+
+  test("a link under way when the provider changes links nothing", async () => {
+    const jar = await signedIn();
+    const start = await call("POST", "/auth/oidc/link", { origin: PUBLIC, cookie: cookieHeader(jar) }, {
+      password: "correct horse",
+    });
+    const { url } = (await start.json()) as { url: string };
+    const callback = await atProvider(url);
+    idp.tamper.duringToken = async () => {
+      Bun.env.OIDC_ISSUER = "https://id.other.example";
+    };
+    const res = await call("GET", callback, { cookie: cookieHeader({ ...jar, ...cookies(start) }) });
+    expect(res.status).not.toBe(200);
+    expect(OidcLinkStore.get()).toBeUndefined();
   });
 });

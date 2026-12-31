@@ -149,7 +149,8 @@ class EnvConfig {
     void this.PORT;
     void this.HOST;
     void this.TRUST_PROXY_HOPS;
-    void this.OIDC;
+    // OIDC is checked by server.ts once the database is up: settings saved
+    // on the Settings page make the environment's irrelevant.
 
     if (this.KEY_INLINE && this.KEY_FILE) {
       throw new Error(

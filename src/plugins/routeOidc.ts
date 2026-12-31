@@ -394,10 +394,14 @@ async function finishLogin(
   }
 
   // Resolved after the exchange, which can take a while: the owner then is
-  // the one the session is granted to.
+  // the one the session is granted to, and the settings then are the ones
+  // that count. Turned off or pointed at another provider meanwhile (the
+  // Settings page), the link no longer signs in.
   const owner = await Account.owner();
-  const link = OidcLinkStore.find(identity.issuer, identity.subject);
-  if (!owner || !link || !sameAccount(link.owner, owner)) {
+  const live = liveOidcLink(owner);
+  const link = live && live.issuer === identity.issuer && live.subject === identity.subject ? live : null;
+  if (!OidcConfig.current()) return fail("Sign-in with OIDC is off", "It was turned off while you were signing in.");
+  if (!owner || !link) {
     LoginThrottle.fail(throttleKey);
     console.warn(`OIDC sign-in refused: an identity at ${identity.issuer} that is not linked to the owner.`);
     return fail(
@@ -424,7 +428,13 @@ async function finishLink(flow: OidcFlow, code: string, settings: OidcSettings):
   const owner = flow.owner;
   // The session that started it must still be live and the owner's: signed
   // out, or the owner changed meanwhile, nothing is linked.
-  const stillAllowed = () => auth !== null && owner !== undefined && Account.stillAuthorised(auth, owner);
+  // The provider too must still be the one the flow went to: the Settings
+  // page may have turned OIDC off or changed it during the exchange.
+  const stillAllowed = () =>
+    auth !== null &&
+    owner !== undefined &&
+    Account.stillAuthorised(auth, owner) &&
+    OidcConfig.current()?.issuer === settings.issuer;
   if (!stillAllowed()) return fail("You were signed out meanwhile", "Sign in again and start over.");
 
   let identity;
@@ -452,9 +462,9 @@ async function finishLink(flow: OidcFlow, code: string, settings: OidcSettings):
     succeeded: linked,
     output: linked
       ? `Linked ${identity.label ?? "an identity"} at ${identity.issuer}.`
-      : "Not linked: the session ended or the owner changed during the sign-in.",
+      : "Not linked: the session ended, the owner changed or the provider settings changed during the sign-in.",
   });
-  if (!linked) return fail("You were signed out meanwhile", "Sign in again and start over.");
+  if (!linked) return fail("Not linked", "You were signed out, or the OIDC settings changed meanwhile. Start over.");
   return callbackPage({
     ok: true,
     title: "Linked",
